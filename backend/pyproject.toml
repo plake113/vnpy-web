@@ -36,6 +36,12 @@ data = [
     "pandas>=2.2,<3.0",
     "tushare>=1.4,<2.0",
 ]
+# 研究侧数据层：Parquet 导出 + DuckDB 查询，只在跑导出 / 研究时安装。
+# 故意只依赖 duckdb：它自带 Parquet 读写，不需要 pyarrow / pandas。
+# 不放进主依赖：Web API 与常规测试都不需要它们。
+research = [
+    "duckdb>=2.0,<3.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

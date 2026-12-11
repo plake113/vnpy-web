@@ -215,6 +215,41 @@ python scripts/import_tdx.py ... --check       # 导入后异常值统计
 - 通达信 `.lc1` 全量约 118GB / 5625 个文件 / 约 34 亿根，SQLite 不适合全量入库；
   建议按 `--symbols` 或 `--start` 选择性导入，全量请换 PostgreSQL（分区 + `COPY`）。
 
+## 研究侧数据层（Parquet + DuckDB）
+
+日频选股是「日频 + 全市场横截面」负载，和 Web API 的「单标的区间查询」是两类访问。
+研究侧不经过 PostgreSQL：1 分钟线导出成 Parquet（时间序月布局），日线物化一层，
+用 DuckDB 直接查（进程内库，不需要部署服务）。
+
+```bash
+cd backend
+pip install -e ".[research]"     # 只装一个包：duckdb（它自带 Parquet 读写）
+
+# 1) 1m → Parquet，时间序月布局（year=/month=/，文件内按 ts, symbol 排序）
+python scripts/export_parquet.py --out D:/data/1min --workers 8 \
+    --root "D:/data/1min/vipdoc_个股_2000-2026.9.30(完整版)" \
+    --root "D:/data/1min/vipdoc_场内基金_2000-2026.9.30(完整版)" \
+    --root "D:/data/1min/vipdoc_指数_2000-2026.9.30 (完整版)"
+
+# 2) 日线物化（约 4,700 万行，横截面的主表）
+python scripts/build_daily_bars.py --src D:/data/1min/parquet_v2 --out D:/data/1min/daily
+
+# 3) 查询
+python -c "from research import catalog, queries; c = catalog.connect(); print(len(queries.cross_section(c, '2026-09-29')))"
+```
+
+约定：
+
+- `research/` 是独立包：**不 import `app.*`，也不被 `app.*` import**，不破坏
+  `api → services → crud → models` 的单向依赖；
+- 数据集根目录默认 `D:/data/1min`，用环境变量 `VNPY_PARQUET_ROOT` 覆盖；
+- 时间全部 UTC；`trade_date` 是 UTC 日期（A 股交易时段 01:30–07:00 UTC，与上海同日）；
+- 日线**不复权**（源数据无公司行为信息），跨除权日的收益率需另接复权因子；
+- 导出共用 `scripts/lc1_reader.py` 的口径：垃圾前缀过滤（源数据 3.93% 是 2032–2035 年的
+  填充记录）、09:30 竞价并入首根、结束时间 → 开始时间；
+- 旧的「一标的一文件」导出（`D:/data/1min/parquet/`）**布局错误**：2,351 个文件各只有
+  一个覆盖 27 年的 row group，横截面查询 3,106 ms（时间序布局是 4.5 ms）。
+
 ## API 约定
 
 - 所有业务接口位于 `/api/v1` 下；
