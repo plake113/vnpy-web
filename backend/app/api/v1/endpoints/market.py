@@ -1,6 +1,7 @@
-"""行情 API：历史 K 线与数据概览。
+"""行情 API：历史 K 线、数据概览与实时行情订阅。
 
-只读接口，数据来自数据库（``MarketQueryService``）；实时行情推送属于后续 WebSocket 单元。
+K 线 / 概览是只读查询，数据来自数据库（``MarketQueryService``）；订阅 / 退订走
+``MarketDataService``，指令转发给网关端口，网关按批回调 tick（实时推送通道另行落地）。
 时间参数要求带时区（UTC ISO），与仓储的 UTC 边界一致。
 """
 
@@ -9,12 +10,20 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Path, Query, Response, status
 
-from app.api.deps import MarketPaginationDep, MarketQueryServiceDep
+from app.api.deps import (
+    MarketDataServiceDep,
+    MarketPaginationDep,
+    MarketQueryServiceDep,
+)
 from app.domain.enums import Interval
 from app.schemas.common import Page
-from app.schemas.market_data import BarRead, MarketOverviewRead
+from app.schemas.market_data import (
+    BarRead,
+    MarketOverviewRead,
+    SubscriptionCreate,
+)
 
 router = APIRouter()
 
@@ -41,3 +50,48 @@ async def list_bars(
 @router.get("/overview", response_model=MarketOverviewRead, summary="行情数据概览")
 async def get_market_overview(service: MarketQueryServiceDep) -> MarketOverviewRead:
     return await service.get_overview()
+
+
+# ---------------------------------------------------------------- 订阅
+
+
+@router.post(
+    "/subscriptions",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    summary="订阅行情",
+)
+async def create_subscription(
+    service: MarketDataServiceDep,
+    payload: SubscriptionCreate,
+) -> Response:
+    """订阅一个合约的行情；重复订阅由网关保证幂等。"""
+    await service.subscribe(payload.to_request(), gateway_name=payload.gateway_name)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete(
+    "/subscriptions/{instrument_key}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    summary="取消行情订阅",
+)
+async def delete_subscription(
+    service: MarketDataServiceDep,
+    instrument_key: Annotated[
+        str,
+        Path(min_length=3, max_length=128, description="合约键，例如 rb2410.SHFE"),
+    ],
+    gateway_name: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=32,
+            pattern=r"^[^.\s]+$",
+            description="数据来源网关名；不能含点号",
+        ),
+    ],
+) -> Response:
+    """取消订阅；未订阅时由网关静默返回。"""
+    await service.unsubscribe_instrument(instrument_key, gateway_name=gateway_name)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

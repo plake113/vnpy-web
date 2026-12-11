@@ -19,6 +19,8 @@ dependencies = [
     "aiosqlite>=0.20,<1.0",
     "numpy>=2.0,<3.0",
     "TA-Lib>=0.8,<0.9",
+    # Windows 没有系统时区库，zoneinfo 需要 tzdata；Linux 上装了也无副作用
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +30,11 @@ dev = [
     "httpx>=0.27,<1.0",
     "ruff>=0.5,<1.0",
     "mypy>=1.10,<2.0",
+]
+# 网络数据源：只在真正用 TuShare 时安装，主依赖保持精简
+data = [
+    "pandas>=2.2,<3.0",
+    "tushare>=1.4,<2.0",
 ]
 
 [tool.setuptools.packages.find]

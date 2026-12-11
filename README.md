@@ -16,7 +16,7 @@
 - **后端分层**：`api → services → domain / crud → models`，依赖方向单向，职责清晰；
 - **统一契约**：分页响应 `Page<T>`、错误响应 `{ error: { code, message, details }, request_id }`；
 - **可观测性**：请求级 `request_id`、访问日志、`X-Request-ID` / `X-Process-Time` 响应头、JSON 日志开关；
-- **数据库**：SQLAlchemy 2.0 异步会话 + Alembic 迁移；目标默认 PostgreSQL、SQLite 可选（当前骨架默认 SQLite，后续阶段再切换）；
+- **数据库**：SQLAlchemy 2.0 异步会话 + Alembic 迁移；默认 PostgreSQL，SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换）；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -81,7 +81,7 @@ vnpy/                            # 仓库根目录
 
 ## 本地启动
 
-### 后端（当前骨架默认 SQLite，零外部依赖；目标默认 PostgreSQL）
+### 后端（默认 PostgreSQL；SQLite 为可选本地轻量模式）
 
 ```bash
 cd backend
@@ -90,13 +90,15 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 
 cp .env.example .env          # 按需修改
+# 默认连接 postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web
+# 本地没有 PG 时，把 .env 里 DATABASE_URL 改成 sqlite+aiosqlite:///./data/app.db
 alembic upgrade head          # 建表 / 升级到最新版本
 uvicorn app.main:app --reload
 ```
 
 - API 文档：<http://localhost:8000/docs>
 - 健康检查：<http://localhost:8000/api/v1/health>、`/api/v1/health/ready`
-- SQLite 文件：`backend/data/app.db`（可在 `.env` 中切换为 PostgreSQL）
+- 数据库：默认 PostgreSQL；选 SQLite 时文件在 `backend/data/app.db`
 
 ### 前端
 
@@ -120,7 +122,7 @@ docker compose up --build
 | --- | --- |
 | 前端（Nginx） | <http://localhost:8080> |
 | 后端（FastAPI） | <http://localhost:8000/docs> |
-| PostgreSQL | `localhost:5432`，库名 `vnpy_rebuild` |
+| PostgreSQL | `localhost:5432`，库名 `vnpy-web` |
 
 后端容器启动时自动执行 `alembic upgrade head`。首次构建需要拉取依赖，耗时较长。
 
@@ -133,13 +135,20 @@ docker compose up --build
 | `APP_ENV` | `local` | `local` / `dev` / `test` / `prod` |
 | `DEBUG` | `false` | 调试开关 |
 | `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000` | 服务监听地址 |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./data/app.db` | 支持 `postgresql://` 简写并自动补 asyncpg |
+| `DATABASE_URL` | `postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web` | 支持 `postgresql://` 简写并自动补 asyncpg；SQLite 用 `sqlite+aiosqlite:///./data/app.db` |
 | `DATABASE_ECHO` | `false` | 是否打印 SQL |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔 |
 | `CORS_ALLOW_CREDENTIALS` | `true` | 是否允许携带凭据 |
+| `DATAFEED_TIMEZONE` | `Asia/Shanghai` | 数据源时间的默认时区（入库统一转 UTC） |
+| `TUSHARE_TOKEN` | 空 | TuShare token；不配置则不启用该数据源 |
+| `TUSHARE_CALLS_PER_MINUTE` | `180` | TuShare 调用限频 |
+| `XT_USERNAME` | 空 | `client` 表示连接本机迅投客户端 |
+| `XT_PASSWORD` | 空 | token 模式下的迅投研 token |
+| `XT_LISTEN_PORT` | `58610` | token 模式 xtdatacenter 监听端口 |
+| `XT_VIP_ADDRESSES` | 空 | 逗号分隔的 VIP 地址池，留空用 SDK 默认 |
 
 ### 前端（`frontend/.env.local`）
 
@@ -148,6 +157,63 @@ docker compose up --build
 | `VITE_API_BASE_URL` | `/api/v1` | API 基地址 |
 | `VITE_PROXY_TARGET` | `http://127.0.0.1:8000` | 开发代理目标 |
 | `VITE_API_DOCS_URL` | `http://localhost:8000/docs` | API 文档地址（前端可选用） |
+
+## 历史数据导入
+
+可反复查询的数据源走「适配器 → 清洗 → 幂等入库 → `/api/v1/market/bars` 查询」，
+适配器实现 `app/integrations/datafeed.py` 的 `DataFeed` 端口，SDK 懒加载，
+没装对应依赖也能正常启动与跑测试。
+
+| 数据源 | 周期 | Tick | 依赖 |
+| --- | --- | --- | --- |
+| CSV | 任意 | ✅ | 无 |
+| TuShare | 1 分钟 / 1 小时 / 日线 | ❌ | `pip install -e ".[data]"` + `TUSHARE_TOKEN` |
+| 迅投研 XT | 1 分钟 / 日线 | ✅ | 自行安装 xtquant；`XT_USERNAME=client` 或 token 模式 |
+
+```bash
+cd backend
+
+# 1) CSV：零依赖，先把管道跑通
+python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \
+    --symbol rb2410 --exchange SHFE --interval 1m
+
+# 2) 网络数据源：按已入库水位增量续跑
+python -m app.cli.market_history sync --source tushare \
+    --symbols rb2410 --exchange SHFE --interval 1m --start 2025-01-01
+
+# 3) 同理可换 --source xt（K 线 / Tick）
+```
+
+**一次性数据集**（导完就不再用）不实现端口，写成独立脚本，例如通达信 `.lc1`
+→ `bars_1m`（1 分钟线事实表，不是 `bars`）。脚本只支持 PostgreSQL，且要求的
+`--asset-type` 是必填项——品种不从目录名或代码号段推断：
+
+```bash
+cd backend
+alembic upgrade head                           # 水位表 tdx_bar1m_state 由迁移建好
+
+python scripts/import_tdx.py \
+    --root "D:/data/1min/vipdoc_个股_2000-2026.9.30(完整版)" \
+    --symbols 600000 --exchange SSE --asset-type stock   # 单只验证
+python scripts/import_tdx.py ... --all --exchanges sz --workers 8 --asset-type stock
+python scripts/import_tdx.py ... --check       # 导入后异常值统计
+```
+
+脚本走 PostgreSQL `COPY` + 临时表 + 多进程；`bars_1m` 无代理键、无审计列，
+主键 `(instrument_id, ts)` 天然去重，因此不需要「卸唯一索引 / 修 id 序列」那套前置动作。
+时间统一转 UTC 写入 `timestamptz`，与仓储 `to_utc` 口径一致；续跑水位记在
+`tdx_bar1m_state` 小表（按标的的主键等值查询，不对 `bars_1m` 的各分区做 `max(ts)` 扫描）；
+异常值/准确性检查放在导入后做。
+
+约定：
+
+- CSV 的 `datetime` 视为 K 线**开始时间**；TuShare / XT 的源时间是结束时间，适配器回退一个周期；
+- 适配器输出带时区的时间（默认 `Asia/Shanghai`），仓储统一转 UTC 存储；
+- 重复导入安全（`ON CONFLICT DO NOTHING`）；修正历史数据需"先删后导"；
+- `sync` 默认从最后一条已存 K 线续跑，`--no-resume` 强制从 `--start` 重拉；
+- 未走完的当日日线会被过滤，集合竞价会合并进开盘第一根（XT / 通达信）；
+- 通达信 `.lc1` 全量约 118GB / 5625 个文件 / 约 34 亿根，SQLite 不适合全量入库；
+  建议按 `--symbols` 或 `--start` 选择性导入，全量请换 PostgreSQL（分区 + `COPY`）。
 
 ## API 约定
 
@@ -214,10 +280,10 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- PaperGateway / 回放、下单 / 撤单写接口、回测引擎；真实柜台不接，数据源适配器 TuShare/XT 优先；
-- WebSocket / SSE 实时推送；
-- 行情图表实时更新（WebSocket 推送；图表页待重建）；
+- PaperGateway / 回放网关与回测引擎（回测不在 vnpy/vnpy 仓库，alpha 走新架构另起）；
+- 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情数据平面（分阶段实施，引擎选型待定）；
+- 历史同步的 HTTP 任务端点（当前是 CLI，配合系统计划任务运行）；
 - 前端重建（分组侧栏、行情终端与移动下单待重新设计）；
 - 任务队列（Celery / ARQ）与定时任务；
 - CI / CD 流水线与生产部署配置。

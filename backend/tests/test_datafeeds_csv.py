@@ -1,0 +1,147 @@
+"""CSV 数据源适配器测试：时间语义、清洗、过滤与配置错误。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app.domain.enums import Exchange, Interval
+from app.domain.market import HistoryRequest
+from app.integrations.datafeeds.csv import CsvDataFeed
+from app.integrations.datafeeds.errors import DataFeedConfigError
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+BAR_CSV = """datetime,symbol,exchange,open,high,low,close,volume,interval
+2026-11-17 09:32:00,rb2410,SHFE,3502,3505,3501,3504,10,1m
+2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3502,12,1m
+2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3503,13,1m
+2026-11-17 09:33:00,rb2410,SHFE,,,,,10,1m
+2026-11-17 09:30:00,IF2412,CFFEX,4000,4005,3995,4002,5,1m
+"""
+
+TICK_CSV = """datetime,symbol,exchange,last_price,bid_price_1,bid_volume_1,ask_price_1,ask_volume_1
+2026-11-17 09:30:00.500,rb2410,SHFE,3501,3500,5,3502,7
+2026-11-17 09:30:00.500,rb2410,SHFE,3503,3502,6,3504,8
+"""
+
+NO_INTERVAL_CSV = """datetime,symbol,exchange,open,high,low,close,volume
+2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3502,12
+"""
+
+
+def write_csv(tmp_path: Path, content: str, name: str = "data.csv") -> Path:
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def make_request(
+    *,
+    start: datetime = datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
+    end: datetime | None = datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
+    interval: Interval | None = Interval.MINUTE,
+) -> HistoryRequest:
+    return HistoryRequest(
+        symbol="rb2410",
+        exchange=Exchange.SHFE,
+        start=start,
+        end=end,
+        interval=interval,
+    )
+
+
+async def test_bar_query_is_sorted_deduped_and_aware(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    await feed.init()
+
+    bars = await feed.query_bar_history(make_request())
+
+    assert [bar.datetime for bar in bars] == [
+        datetime(2026, 11, 17, 9, 30, tzinfo=TZ),
+        datetime(2026, 11, 17, 9, 32, tzinfo=TZ),
+    ]
+    # 同一时间后出现的一行覆盖先出现的
+    assert bars[0].close_price == 3503
+    assert bars[0].volume == 13
+    # 时间是 aware 的上海时区
+    assert bars[0].datetime.utcoffset() is not None
+    assert bars[0].gateway_name == "CSV"
+
+
+async def test_bar_query_filters_by_time_range(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    await feed.init()
+
+    bars = await feed.query_bar_history(
+        make_request(start=datetime(2026, 11, 17, 9, 31, tzinfo=TZ))
+    )
+
+    assert [bar.datetime.minute for bar in bars] == [32]
+
+
+async def test_bar_query_ignores_other_symbols(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    await feed.init()
+
+    bars = await feed.query_bar_history(make_request())
+
+    assert {bar.instrument_key for bar in bars} == {"rb2410.SHFE"}
+
+
+async def test_interval_column_is_used_when_request_has_no_interval(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    await feed.init()
+
+    bars = await feed.query_bar_history(make_request(interval=None))
+
+    assert bars[0].interval is Interval.MINUTE
+
+
+async def test_interval_falls_back_to_request(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, NO_INTERVAL_CSV))
+    await feed.init()
+
+    bars = await feed.query_bar_history(make_request(interval=Interval.HOUR))
+
+    assert bars[0].interval is Interval.HOUR
+
+
+async def test_missing_interval_raises(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, NO_INTERVAL_CSV))
+    await feed.init()
+
+    with pytest.raises(DataFeedConfigError, match="interval"):
+        await feed.query_bar_history(make_request(interval=None))
+
+
+async def test_missing_required_column_raises(tmp_path: Path) -> None:
+    broken = BAR_CSV.replace("close,volume", "volume")
+    feed = CsvDataFeed(write_csv(tmp_path, broken))
+    await feed.init()
+
+    with pytest.raises(DataFeedConfigError, match="缺少必需列"):
+        await feed.query_bar_history(make_request())
+
+
+async def test_missing_file_raises(tmp_path: Path) -> None:
+    feed = CsvDataFeed(tmp_path / "nope.csv")
+
+    with pytest.raises(DataFeedConfigError, match="不存在"):
+        await feed.init()
+
+
+async def test_tick_query_parses_prices_and_dedupes(tmp_path: Path) -> None:
+    feed = CsvDataFeed(write_csv(tmp_path, TICK_CSV))
+    await feed.init()
+
+    ticks = await feed.query_tick_history(make_request(interval=None))
+
+    assert len(ticks) == 1
+    assert ticks[0].last_price == 3503
+    assert ticks[0].bid_price_1 == 3502
+    assert ticks[0].ask_volume_1 == 8
+    assert ticks[0].datetime == datetime(2026, 11, 17, 9, 30, 0, 500_000, tzinfo=TZ)

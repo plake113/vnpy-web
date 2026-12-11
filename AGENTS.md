@@ -14,7 +14,7 @@
 | --- | --- |
 | 后端 | Python 3.12 · FastAPI · SQLAlchemy 2.0（异步）· Alembic · Pydantic v2 |
 | 前端 | TypeScript · React 19 · Vite · React Router · axios · zustand |
-| 数据库 | 默认 PostgreSQL；SQLite 作为可选本地轻量模式（当前骨架默认 SQLite，后续阶段再切换） |
+| 数据库 | 默认 PostgreSQL；SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换，测试用内存库） |
 | 部署 | Docker Compose：PostgreSQL + 后端 + Nginx 托管前端 |
 
 仓库中的 `vnpy/` 子目录是**原始 vnpy 源码，仅供迁移参考**：不修改、不纳入版本管理
@@ -24,17 +24,16 @@
 
 - 架构骨架已完成：分层、统一响应契约、请求追踪、数据库迁移、示例 CRUD、测试、Docker；
   前端为空白模板，等待重新设计；
-- **内容审计已完成，按能力切片迁移**：不再镜像 vnpy 目录；已完成单元 1–14（`domain/` 下的
+- **内容审计已完成，按能力切片迁移**：不再镜像 vnpy 目录；已完成单元 1–14、19（`domain/` 下的
   `enums`、`base`、`market`、`contracts`、`symbols`、`orders`、`trades`、`positions`、
   `accounts`、`quotes`、`offset_converter`、`pricing`、`bar_generator`、`indicators`，`core/events.py`，
-  `integrations/` 的网关 / 数据源端口，`services/trading/` 的 OMS、运行时与持久化订阅，
-  `models/` / `crud/` 的行情与交易持久化，以及交易 / 行情 HTTP API）；
-  后端活跃规划已完成；前端为空白模板（入口与最小数据层占位），等待重新设计，
-  单元 15–17 为暂缓 / 需决策项，详见 `MIGRATION.md`；
+  `integrations/` 的网关 / 数据源端口与数据源适配器，`services/trading/` 的 OMS、运行时与持久化订阅，
+  `models/` / `crud/` 的行情与交易持久化，交易 / 行情 HTTP API，以及历史数据导入 CLI）；
+  单元 15–17 已判不迁，详见 `MIGRATION.md`；
 - vnpy 的交易、行情、网关、策略、回测等业务逻辑**大部分尚未迁移**；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时应删除或替换；
-- 尚未包含：WebSocket / SSE、任务队列、CI/CD（详见 README「尚未包含」）；
+- 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
   认证授权、多租户、合规审计**明确不做**（单用户、无认证）。
 
 ## 2. 目录职责
@@ -44,7 +43,7 @@ backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
 ├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
-├── integrations/ 外部系统端口：异步网关 Gateway / 历史数据源 DataFeed（适配器后续加入）
+├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务
 ├── models/      SQLAlchemy ORM 模型（新增后需在 models/__init__.py 注册）
 ├── schemas/     Pydantic 请求 / 响应契约

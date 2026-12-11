@@ -42,6 +42,24 @@ ensure_sqlite_directory(settings.database_url)
 
 target_metadata = Base.metadata
 
+#: 分区子表（``bars_1m_YYYYMM``）由迁移按需创建，不在 ``Base.metadata`` 里。
+#: 不排除的话，``alembic check`` / autogenerate 会把 324 个分区当成「多余的表」要求删除。
+PARTITION_TABLE_PREFIXES = ("bars_1m_",)
+
+
+def include_object(
+    object_: object,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: object | None,
+) -> bool:
+    """过滤 autogenerate 的比较范围：跳过分区子表。"""
+    is_partition_table = (
+        type_ == "table" and name is not None and name.startswith(PARTITION_TABLE_PREFIXES)
+    )
+    return not is_partition_table
+
 
 def run_migrations_offline() -> None:
     """离线模式：只生成 SQL，不连接数据库。"""
@@ -51,6 +69,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=include_object,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -61,6 +80,7 @@ def do_run_migrations(connection: Connection) -> None:
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
+        include_object=include_object,
         # SQLite 不支持大部分 ALTER，需要 batch 模式
         render_as_batch=connection.dialect.name == "sqlite",
     )

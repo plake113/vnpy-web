@@ -1,4 +1,4 @@
-"""行情 HTTP 契约：K 线、Tick 概览。
+"""行情 HTTP 契约：K 线、Tick 概览、订阅请求。
 
 响应直接由领域对象 / 仓储概览转换（``from_attributes``），字段保持 snake_case；
 ``datetime`` 统一为 UTC ISO（数据库读取时已补 UTC，序列化带 ``+00:00``）。
@@ -11,13 +11,36 @@ from datetime import datetime as Datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.domain.enums import Exchange, Interval
+from app.domain.market import SubscribeRequest
 
 __all__ = [
     "BarOverviewRead",
     "BarRead",
     "MarketOverviewRead",
+    "SubscriptionCreate",
     "TickOverviewRead",
 ]
+
+
+class SubscriptionCreate(BaseModel):
+    """行情订阅 / 退订请求。
+
+    与 ``SubscribeRequest`` 的区别是多了 ``gateway_name``：领域订阅请求不含网关名，
+    HTTP 调用方必须显式指定数据来源，不做「猜默认网关」。
+    """
+
+    gateway_name: str = Field(
+        min_length=1,
+        max_length=32,
+        pattern=r"^[^.\s]+$",
+        description="目标网关名；不能含点号（复合键分隔符）",
+    )
+    symbol: str = Field(min_length=1, max_length=64, description="合约代码（交易所本地格式）")
+    exchange: Exchange
+
+    def to_request(self) -> SubscribeRequest:
+        """转换为领域订阅请求（去掉 ``gateway_name``）。"""
+        return SubscribeRequest(symbol=self.symbol, exchange=self.exchange)
 
 
 class BarRead(BaseModel):

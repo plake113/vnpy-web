@@ -40,9 +40,12 @@ class Settings(BaseSettings):
     app_port: int = 8000
 
     # ------------------------------------------------------------------ 数据库
-    # 默认使用本地 sqlite，便于零依赖启动；容器 / 生产使用 PostgreSQL。
+    # 默认 PostgreSQL（与 docker-compose 的默认值一致）；本地无 PG 时可在 .env 里
+    # 覆盖为 SQLite 轻量模式：sqlite+aiosqlite:///./data/app.db
     # 支持简写：postgresql:// 与 postgres:// 会被自动补全 asyncpg 驱动。
-    database_url: str = "sqlite+aiosqlite:///./data/app.db"
+    database_url: str = (
+        "postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web"
+    )
     database_echo: bool = False
     database_pool_size: int = 5
     database_max_overflow: int = 10
@@ -50,6 +53,20 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ 日志
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_json: bool = False
+
+    # ------------------------------------------------------------------ 历史数据源
+    # 数据源凭证只从环境变量 / .env 注入，不落库、不进日志。
+    datafeed_timezone: str = "Asia/Shanghai"
+
+    tushare_token: str = ""
+    tushare_calls_per_minute: int = 180
+
+    #: ``client`` 表示使用本机迅投客户端；其他值配合 ``xt_password`` 走 token 模式
+    xt_username: str = ""
+    xt_password: str = ""
+    xt_listen_port: int = 58610
+    #: token 模式的 VIP 地址池，逗号分隔；留空使用 SDK 默认
+    xt_vip_addresses: str = ""
 
     # ------------------------------------------------------------------ 跨域
     # 逗号分隔的 Origin 列表
@@ -78,6 +95,15 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """把逗号分隔的 CORS 配置解析为列表。"""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def xt_vip_address_list(self) -> list[str]:
+        """把逗号分隔的迅投研 VIP 地址解析为列表（空表示用 SDK 默认）。"""
+        return [
+            address.strip()
+            for address in self.xt_vip_addresses.split(",")
+            if address.strip()
+        ]
 
     @property
     def is_sqlite(self) -> bool:

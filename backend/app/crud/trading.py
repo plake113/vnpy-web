@@ -48,7 +48,7 @@ from app.models.trading import (
     QuoteRecord,
     TradeRecord,
 )
-from app.utils.timezone import from_utc, to_utc_naive
+from app.utils.timezone import from_utc, to_utc
 
 __all__ = [
     "get_account",
@@ -76,7 +76,7 @@ _ACTIVE_STATUS_VALUES: list[str] = [status.value for status in Status if status.
 
 
 def _optional_to_db(value: datetime | None) -> datetime | None:
-    return None if value is None else to_utc_naive(value)
+    return None if value is None else to_utc(value)
 
 
 def _optional_from_db(value: datetime | None) -> datetime | None:

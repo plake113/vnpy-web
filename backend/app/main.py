@@ -26,6 +26,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
 from app.services.trading.persistence import PersistenceService
+from app.services.trading.push import EventPushService
 from app.services.trading.runtime import TradingRuntime
 
 APP_DESCRIPTION = """
@@ -42,6 +43,7 @@ TAGS_METADATA = [
     {"name": "items", "description": "示例资源（占位模块，可替换为真实业务）"},
     {"name": "market", "description": "历史行情：K 线区间查询与数据概览"},
     {"name": "trading", "description": "交易数据：委托、成交、持仓、账户、合约、报价"},
+    {"name": "ws", "description": "实时推送：控制事件（委托 / 成交 / 持仓 / 账户 / 合约 / 报价）"},
 ]
 
 
@@ -54,10 +56,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     event_bus = EventBus()
     runtime = TradingRuntime(event_bus)
     persistence = PersistenceService(event_bus, SessionLocal)
+    push = EventPushService(event_bus)
 
     app.state.event_bus = event_bus
     app.state.runtime = runtime
     app.state.persistence = persistence
+    app.state.push = push
 
     logger.info(
         "application started name=%s version=%s env=%s database=%s",
@@ -70,6 +74,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await persistence.stop()
+        await push.stop()
         await runtime.close()
         await dispose_engine()
         logger.info("application stopped")

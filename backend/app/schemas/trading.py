@@ -19,15 +19,65 @@ from app.domain.enums import (
     Product,
     Status,
 )
+from app.domain.orders import OrderRequest
 
 __all__ = [
     "AccountRead",
     "ContractRead",
+    "OrderCreate",
+    "OrderCreateResult",
     "OrderRead",
     "PositionRead",
     "QuoteRead",
     "TradeRead",
 ]
+
+
+class OrderCreate(BaseModel):
+    """下单指令。
+
+    与 ``OrderRequest`` 的唯一区别是多了 ``gateway_name``：领域请求刻意不带网关名
+    （网关在收单时确定来源），而 HTTP 调用方必须显式指定路由目标，不做「猜默认网关」。
+    """
+
+    gateway_name: str = Field(
+        min_length=1,
+        max_length=32,
+        pattern=r"^[^.\s]+$",
+        description="目标网关名；不能含点号（复合键分隔符）",
+    )
+    symbol: str = Field(min_length=1, max_length=64, description="合约代码（交易所本地格式）")
+    exchange: Exchange
+    direction: Direction
+    type: OrderType = Field(default=OrderType.LIMIT, description="委托类型，默认限价")
+    volume: float = Field(gt=0, description="委托数量")
+    price: float = Field(default=0, ge=0, description="委托价；市价单可为 0")
+    offset: Offset = Field(default=Offset.NONE, description="开平方向")
+    reference: str = Field(default="", max_length=64, description="自定义关联字段，随委托回传")
+
+    def to_request(self) -> OrderRequest:
+        """转换为领域下单指令（去掉 ``gateway_name``）。"""
+        return OrderRequest(
+            symbol=self.symbol,
+            exchange=self.exchange,
+            direction=self.direction,
+            type=self.type,
+            volume=self.volume,
+            price=self.price,
+            offset=self.offset,
+            reference=self.reference,
+        )
+
+
+class OrderCreateResult(BaseModel):
+    """下单结果。
+
+    ``order_keys`` 是列表：开平转换可能把一条请求拆成多条（平今 / 平昨、锁仓、净仓），
+    前端按返回的键逐条跟踪状态即可。
+    """
+
+    gateway_name: str
+    order_keys: list[str] = Field(description="按转换结果展开的跨网关委托键，至少一条")
 
 
 class OrderRead(BaseModel):

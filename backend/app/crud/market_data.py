@@ -32,7 +32,7 @@ from app.crud.base import insert_ignore
 from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData, TickData
 from app.models.market_data import BarRecord, TickRecord
-from app.utils.timezone import from_utc, to_utc_naive
+from app.utils.timezone import from_utc, to_utc
 
 __all__ = [
     "BarOverview",
@@ -84,7 +84,7 @@ def _bar_values(bar: BarData) -> dict[str, Any]:
         "symbol": bar.symbol,
         "exchange": bar.exchange.value,
         "interval": bar.interval.value,
-        "datetime": to_utc_naive(bar.datetime),
+        "datetime": to_utc(bar.datetime),
         "volume": bar.volume,
         "turnover": bar.turnover,
         "open_interest": bar.open_interest,
@@ -101,7 +101,7 @@ def _tick_values(tick: TickData) -> dict[str, Any]:
         "instrument_key": tick.instrument_key,
         "symbol": tick.symbol,
         "exchange": tick.exchange.value,
-        "datetime": to_utc_naive(tick.datetime),
+        "datetime": to_utc(tick.datetime),
         "last_price": tick.last_price,
         "last_volume": tick.last_volume,
         "limit_up": tick.limit_up,
@@ -208,8 +208,8 @@ async def load_bars(
         .where(
             BarRecord.instrument_key == instrument_key,
             BarRecord.interval == interval.value,
-            BarRecord.datetime >= to_utc_naive(start),
-            BarRecord.datetime <= to_utc_naive(end),
+            BarRecord.datetime >= to_utc(start),
+            BarRecord.datetime <= to_utc(end),
         )
         .order_by(BarRecord.datetime)
         .offset(offset)
@@ -233,8 +233,8 @@ async def count_bars(
     statement = select(func.count(BarRecord.id)).where(
         BarRecord.instrument_key == instrument_key,
         BarRecord.interval == interval.value,
-        BarRecord.datetime >= to_utc_naive(start),
-        BarRecord.datetime <= to_utc_naive(end),
+        BarRecord.datetime >= to_utc(start),
+        BarRecord.datetime <= to_utc(end),
     )
 
     return int(await db.scalar(statement) or 0)
@@ -301,8 +301,8 @@ async def load_ticks(
         select(TickRecord)
         .where(
             TickRecord.instrument_key == instrument_key,
-            TickRecord.datetime >= to_utc_naive(start),
-            TickRecord.datetime <= to_utc_naive(end),
+            TickRecord.datetime >= to_utc(start),
+            TickRecord.datetime <= to_utc(end),
         )
         .order_by(TickRecord.datetime)
     )

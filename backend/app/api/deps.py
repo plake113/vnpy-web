@@ -17,6 +17,8 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ServiceUnavailableError
 from app.services.item import ItemService
+from app.services.trading.market_data import MarketDataService
+from app.services.trading.orders import TradingOrderService
 from app.services.trading.queries import MarketQueryService, TradingQueryService
 from app.services.trading.runtime import TradingRuntime
 
@@ -100,4 +102,27 @@ def get_trading_query_service(
 TradingQueryServiceDep = Annotated[
     TradingQueryService,
     Depends(get_trading_query_service),
+]
+
+
+def get_trading_order_service(
+    session: SessionDep,
+    runtime: RuntimeDep,
+) -> TradingOrderService:
+    return TradingOrderService(session, runtime)
+
+
+TradingOrderServiceDep = Annotated[
+    TradingOrderService,
+    Depends(get_trading_order_service),
+]
+
+
+def get_market_data_service(runtime: RuntimeDep) -> MarketDataService:
+    return MarketDataService(runtime)
+
+
+MarketDataServiceDep = Annotated[
+    MarketDataService,
+    Depends(get_market_data_service),
 ]

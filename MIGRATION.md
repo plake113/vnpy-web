@@ -44,7 +44,7 @@
 | `event/engine.py` | 147 | `Event` + 线程版 `EventEngine`（队列、定时器、注册/注销） | 线程 + 阻塞队列；与 async 服务不匹配 | `core/events.py`（asyncio） |
 | `trader/event.py` | 14 | 事件主题字符串 | 靠字符串拼接表达 per-symbol 事件 | `core/events.py` 的 `EventTopic` |
 | `trader/gateway.py` | 278 | 抽象网关：连接、订阅、下单、撤单、查询 + 回调推送 | 同步接口、直接持有 EventEngine、线程安全约定靠文档 | `integrations/gateway.py`（异步端口 + 窄接口 sink，行情按批）✅ |
-| `trader/datafeed.py` | 74 | 抽象数据源 + 动态 import 单例 | 全局 `datafeed` 单例、运行时按名字 import | `integrations/datafeed.py`（异步只读端口 + 组合根注册）✅ |
+| `trader/datafeed.py` | 74 | 抽象数据源 + 动态 import 单例 | 全局 `datafeed` 单例、运行时按名字 import | `integrations/datafeed.py`（异步只读端口 + 组合根注册）✅；具体适配器见单元 19 |
 | `trader/converter.py` | 448 | 多空持仓跟踪、冻结量、SHFE/INE 平今平昨、锁仓/净仓转换 | 领域规则清晰，但依赖 `OmsEngine.get_contract` | `domain/offset_converter.py`（注入合约查询）✅ |
 | `trader/engine.py` | 887 | `MainEngine` + `LogEngine` / `OmsEngine` / `EmailEngine` / `WechatEngine` | 上帝对象、单例、5 种职责、阻塞线程 | `services/trading/oms.py` ✅、`services/trading/runtime.py` ✅、通知/日志后续 |
 | `trader/database.py` | 165 | 抽象数据库 + `BarOverview`/`TickOverview` + 动态驱动加载 | 全局单例、按名字 import 驱动、raw SQL 风格 | `models/market_data.py` ✅、`crud/market_data.py` ✅、`models/trading.py` ✅、`crud/trading.py` ✅、Alembic；概览转 schema |
@@ -100,7 +100,7 @@ backend/app/
 │   ├── gateway.py           # ✅ 异步网关端口 Gateway + 窄接口 EventSink（tick 批量回调）
 │   ├── datafeed.py          # ✅ 异步历史行情只读端口 DataFeed
 │   ├── gateways/            # 具体券商 / 交易所网关适配器（后续）
-│   └── datafeeds/           # 具体行情源适配器（后续）
+│   └── datafeeds/           # ✅ CSV / TuShare / 迅投研 XT（单元 19）；一次性导入见 scripts/（单元 20）
 ├── core/                    # 基础设施
 │   ├── config.py / database.py / logging.py / exceptions.py   # 已有
 │   └── events.py            # ✅ Event / EventBus / EventTopic（asyncio）
@@ -171,10 +171,12 @@ core → 不依赖业务层
 | 12 | 持久化 | `database.py` + 各领域对象 | `models/`、`crud/`、Alembic | 迁移 + 仓储测试 | ✅ |
 | 13 | 交易 / 行情 API | 新设计 | `schemas/`、`api/`、`services/` | 集成测试（HTTP） | ✅ |
 | 14 | 指标容器 | `utility.py` 的 `ArrayManager` | `domain/indicators.py` | 41 个指标与 TA-Lib 一致、窗口语义、双返回、参数校验 | ✅ |
-| 15 | 通知（邮件 / 微信） | `engine.py` 的 Email/WechatEngine、`wechat.py` | `services/notifications/` + `integrations/` | 凭证与外部服务就绪后 | ⏸ |
-| 16 | 参数优化 | `optimize.py` | 独立批处理 / 任务服务 | 依赖方案确定后 | ⏸ |
-| 17 | 研究模块（alpha） | `alpha/*` | 独立 research 模块 | — | ⏸ |
+| 15 | 通知（邮件 / 微信） | `engine.py` 的 Email/WechatEngine、`wechat.py` | — | 2026-12-09 拍板：太老，不迁 | ➖ |
+| 16 | 参数优化 | `optimize.py` | — | 2026-12-09 拍板：无策略可优化，不迁 | ➖ |
+| 17 | 研究模块（alpha） | `alpha/*` | — | 2026-12-09 拍板：已有新架构，不迁 | ➖ |
 | 18 | 前端交易终端 | `ui/`、`chart/` | `frontend/src/` | 页面 / 图表 / WebSocket；图表用 Lightweight Charts | ☐ 待重新设计 |
+| 19 | 历史数据源与入库 | 各 `vnpy_*` 数据源包（仓库外，仅作参考） | `integrations/datafeeds/`、`services/history/`、`app/cli/` | CSV / TuShare / XT 适配器、幂等入库、水位增量、CLI | ✅ |
+| 20 | 通达信一次性导入 | 无（vnpy 无此包，按实测格式实现） | `backend/scripts/import_tdx.py` | 32 字节 `lc1` 解析、垃圾前缀过滤、结束时间→开始时间、竞价合并、PG `COPY` + 多进程、按水位续跑、UTC 写入；**不做 DataFeed 端口与导入期校验**（一次性任务，异常值导入后查） | ✅ |
 
 > 前端为空白模板（入口、最小数据层与设计令牌）；重建顺序待重新规划。
 
@@ -189,9 +191,12 @@ core → 不依赖业务层
 | `rpc/` | ZeroMQ + pickle，单机工具链 | FastAPI HTTP + WebSocket |
 | `trader/locale/` | gettext 桌面国际化 | 前端 i18n |
 | `BaseEngine` / `LogEngine` | 桌面插件 / 日志引擎抽象 | 普通 service / 标准 logging |
+| `trader/app.py`（`BaseApp`） | Qt widget + module path 描述符，仓库内无实现者 | 待官方模块迁移时再设计插件清单 |
+| `engine.py` 的 EmailEngine / WechatEngine、`wechat.py` | 2026-12-09 拍板：太老 | 不迁；告警后续用通知集成另做 |
+| `optimize.py` | 2026-12-09 拍板：无策略可优化 | 不迁；参数优化随策略引擎另起 |
+| `alpha/` | 2026-12-09 拍板：已有新架构 | 不迁；research 模块另起 |
 | `.vntrader` 文件、`load_json`、`save_json`、图标路径 | 本地文件状态 | DB / 环境配置 / 前端资源 |
 | `virtual` 装饰器 | 无实际语义 | 移除 |
-| `alpha/` | 研究栈（polars/torch） | 后续独立模块 |
 
 ## 7. 风险与待确认
 
@@ -238,6 +243,14 @@ core → 不依赖业务层
 | 2026-11-19 | 前端：store / hook 占位 | 新增 `api/health.ts`（健康检查类型 + 两个薄调用）、`stores/appStore.ts`（toast / 连接状态）、`stores/preferencesStore.ts`（主题 / 配色 / 侧栏）、`hooks/useApiHealth.ts`（返回 unknown 的占位 hook）；无业务逻辑 | `npm run typecheck` / `npm run build` |
 | 2026-11-20 | 单元 14：指标容器 | `utility.py` 的 `ArrayManager` → `domain/indicators.py`：41 个指标薄封装 TA-Lib（数值与 vnpy 一致）、定长滚动窗口 / `inited` / 双返回语义、周期与 matype 前置校验；`pyproject.toml` 新增 `numpy` + `TA-Lib` | ruff / mypy / 116 个测试（全套 418 个） |
 | 2026-11-20 | 范围拍板 | 单用户/无认证；只做 Paper/回放；官方模块内部注册；PostgreSQL 默认、SQLite 可选；策略服务端 workspace + worker；Excel RTD/第三方插件不做；数据账号自备、不再分发 | 维护者确认 |
+| 2026-12-09 | 单元 15/16/17 改判 | 通知（邮件/微信）太老、参数优化无策略可优化、alpha 走新架构：三项从 ⏸ 改为 ➖ 不迁；`app.py` / `BaseEngine` 随插件生态一并判不迁 | 维护者确认 |
+| 2026-12-09 | 单元 19：历史数据源与入库 | 新增 `integrations/datafeeds/`（CSV / TuShare / 迅投研 XT，SDK 懒加载、可选 extras）、`services/history/ingest.py`（aware 校验、interval 回填、幂等入库、按 overview 水位增量）、`app/cli/market_history.py`（`import-csv` / `sync`）；时间语义统一（源结束时间 → 领域开始时间），限频与重试收在 `datafeeds/common.py`；`pyproject.toml` 新增 `tzdata` 与可选 `data` extras | ruff / mypy（78 文件）/ 494 个测试；CSV CLI 冒烟：重复导入后 `bars` 仍 2 行、时间为 UTC |
+| 2026-12-09 | 数据库默认口径统一 | `Settings.database_url` 默认改为 PostgreSQL（与 docker-compose 一致）；SQLite 降为可选本地模式，通过 `DATABASE_URL` 覆盖；`AGENTS.md` / `README.md` / `backend/.env.example` 三处措辞同步 | pytest / ruff / mypy 通过；`alembic` 相关命令自此需要先有可用 PG 实例 |
+| 2026-12-09 | 切换 PostgreSQL 的实测修复 | 在本地 PG 17 建 `vnpy` 角色与 `vnpy_rebuild` 库并跑完迁移，发现两处只在 PG 暴露的问题：① `0001` 建 `items` 时缺列注释，`alembic check` 报 `modify_comment` 漂移 → 新增 `0004_item_column_comments`（PG 专用、SQLite 跳过）；② 仓储把 naive UTC 写进 `timestamptz`，PG 按会话时区（Asia/Shanghai）解释导致整体偏移 8 小时 → `utils.timezone.to_utc_naive` 改为 `to_utc`（写 UTC aware），补 `tests/test_utils_timezone.py` | 498 个测试；`alembic check` 无漂移；PG 上 CSV 导入两次仍 2 行，`extract(epoch)` 与期望瞬时一致 |
+| 2026-12-09 | 单元 20：通达信一次性导入 | 新增 `backend/scripts/import_tdx.py`：解析 `.lc1`（32 字节记录、循环缓冲垃圾前缀、结束时间→开始时间、09:30 竞价并入首根）、PG `COPY` 临时表 + `INSERT ... ON CONFLICT DO NOTHING`、多进程按文件并行、按水位续跑、时间转 UTC 写 `timestamptz`；**刻意不实现 `DataFeed` 端口、导入期不做 OHLC 校验**（一次性任务，异常值后查） | 3 个脚本测试；实测：单进程 131.18 万根 16.4 秒（约 8 万行/秒）、8 进程 998 万根 72 秒（约 13.8 万行/秒）、续跑跳过文件 0.2 秒；核对单日 240 根、最早 2004-01-02 |
+| 2026-12-10 | 单元 20 补丁：批量装载模式 | `bars.id` 是 int4 自增，导到 21.47 亿行触发 `SequenceGeneratorLimitExceededError`；且唯一索引在 21 亿行时把写入拖到 ~8 万行/秒。新增 `--prepare`（id 序列切负数区间 + 卸唯一索引 + 回填 `tdx_import_state` 水位表）、`--fast`（直接 COPY，事务内同步更新水位）、`--rebuild-index`（导完重建唯一索引与约束）。教训：卸索引后 `max(datetime)` 水位查询会全表扫描 343GB（33.5 万行耗时 350 秒），改查状态表后恢复 | 小文件快速装载验证通过；长期方案：id 改 bigint 或按年分区（需额外磁盘） |
+| 2026-12-10 | 存储改判：`bars_1m` 事实表 + 证券主数据 | 上一行的「修序列 + 卸索引」只是绕过 `bars` 的结构缺陷，改为新增两张**独立**表：① 1 分钟线事实表 `bars_1m`（整型 `instrument_id`、复合主键 `(instrument_id, ts)`、无代理键 / 无审计列、`numeric` 价格、PG 按月 324 分区，迁移 `0005_bars_1m`）；② `instruments` 升级为 security master（MIC 而非 vnpy 枚举、`asset_class` + `instrument_type` 两级分类、部分唯一索引 `(mic, symbol) WHERE delist_date IS NULL`、生命周期可空、`source` 留痕，迁移 `0006_reference_data` 重建表）。`import_tdx.py` 改导 `bars_1m`，随之删除 `--prepare` / `--fast` / `--rebuild-index` 与卸索引 / 修序列前置动作；新增 `scripts/sync_instruments.py` / `scripts/sync_names_tencent.py` 补简称与上市日 | 设计依据 `docs/design/2026-12-10-分钟线存储设计.md`、`docs/research/2026-12-10-*`；`alembic/env.py` 加 `include_object` 跳过分区子表（否则 324 个分区被 autogenerate 当成待删表） |
+| 2026-12-11 | 水位表收编进迁移 | `tdx_bar1m_state` 原由 `import_tdx.py` 运行时 `CREATE TABLE IF NOT EXISTS` 兜底，违反「运行时不手工 DDL 建表」，后果是 `alembic check` 把它报成 `remove_table` 漂移。新增模型 `TdxBar1mStateRecord` 与迁移 `0007_tdx_state`（表已存在则不重建、保留水位；`COMMENT ON` 补注释，SQLite 跳过），脚本改为启动时用 `to_regclass` 检查表存在、缺表直接提示先 `alembic upgrade head`；README 修正已失效的 `--prepare` / `--fast` / `--rebuild-index` 说明、补 `--asset-type` 必填与「导的是 `bars_1m`」 | ruff / mypy / pytest / `alembic check` 无漂移 |
 
 ## 9. 架构学习笔记
 
@@ -303,15 +316,19 @@ core → 不依赖业务层
 
 ## 10. 下一步
 
-**单元 1–14 已完成；单元 18 前端待重新设计**；其余为暂缓 / 需决策项：
+**单元 1–14、19 已完成；单元 15/16/17 已判不迁；单元 18 前端待重新设计。**
 
 | 方向 | 前置 / 阻塞 | 说明 |
 | --- | --- | --- |
-| 单元 15：通知 | 邮件 / 微信凭证与外部服务 | `services/notifications/` + `integrations/` |
-| 单元 16：参数优化 | deap / 进程隔离方案 | 独立批处理，不进 API 进程 |
-| 单元 17：研究模块（alpha） | polars / torch 等重依赖 | 独立 research 模块 |
-| 单元 18：前端交易终端 | 空白模板（仅入口 + 最小数据层 + 设计令牌）；以 `docs/demo/terminal-full.html` 为 UI 基线，外壳 / 行情终端 / 移动下单待重新设计 | 重建顺序与组件拆分待定 |
-| 单元 7 补全 | 包装 vnpy 网关时需要 `query_history` / `get_default_setting` 兼容面 | 待补 |
+| 单元 18：前端交易终端 | 空白模板（仅入口 + 最小数据层 + 设计令牌）；以 `docs/demo/terminal-full.html` 为 UI 基线 | 重建顺序与组件拆分待定 |
+| Paper / 回放网关 | 撮合规则与回放时钟待拍板；写接口与数据源已就绪 | `integrations/gateways/`、`integrations/datafeeds/replay` |
+| tick 推送 / 行情数据平面 | 推送协议与丢弃策略待定 | WebSocket 当前只推控制事件 |
+| 历史同步 HTTP 任务端点 | 需要任务表或队列 | 当前用 CLI + 系统计划任务 |
 | 事件载荷契约（草稿） | 维护者此前决定放到整个迁移之后 | 大对象 / 载荷边界待定 |
 
-建议下一步：先重新设计前端外壳与行情页（以 terminal-full 为基线），再补行情数据源与 Paper / 回放交易链路。
+`gateway.py` 的三个差异按「设计替代」处理，不再追求接口完全对齐：
+`query_history` 由 `DataFeed` 端口承接、`get_default_setting` 由 `default_setting` 属性承接、
+`exchanges` 暂无替代（原消费者是已被替换的 Qt 交易所下拉），待前端需要时再补。
+
+建议下一步：实现 Paper 网关（撮合 + 账户），让已就绪的下单 / 推送 / 数据源串成可演示链路；
+随后重建前端外壳与行情页。
