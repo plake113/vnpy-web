@@ -42,8 +42,10 @@ ensure_sqlite_directory(settings.database_url)
 
 target_metadata = Base.metadata
 
-#: 分区子表（``bars_1m_YYYYMM``）由迁移按需创建，不在 ``Base.metadata`` 里。
-#: 不排除的话，``alembic check`` / autogenerate 会把 324 个分区当成「多余的表」要求删除。
+#: 分区子表（``<表名>_YYYYMM``）由迁移按需创建，不在 ``Base.metadata`` 里。
+#: 不排除的话，``alembic check`` / autogenerate 会把几百个分区当成「多余的表」要求删除。
+#: 目前唯一的实例 ``bars_1m_*`` 已在 ``0008_drop_bars_1m`` 里删除（数据迁到 Parquet），
+#: 这里保留过滤逻辑，给以后再用声明式分区的表兜底。
 PARTITION_TABLE_PREFIXES = ("bars_1m_",)
 
 

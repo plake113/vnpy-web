@@ -11,13 +11,7 @@ from __future__ import annotations
 
 from app.models.base import Base, TimestampMixin
 from app.models.item import Item
-from app.models.market_data import (
-    Bar1mRecord,
-    BarRecord,
-    InstrumentRecord,
-    TdxBar1mStateRecord,
-    TickRecord,
-)
+from app.models.market_data import BarRecord, InstrumentRecord, TickRecord
 from app.models.trading import (
     AccountRecord,
     ContractRecord,
@@ -29,7 +23,6 @@ from app.models.trading import (
 
 __all__ = [
     "AccountRecord",
-    "Bar1mRecord",
     "BarRecord",
     "Base",
     "ContractRecord",
@@ -38,7 +31,6 @@ __all__ = [
     "OrderRecord",
     "PositionRecord",
     "QuoteRecord",
-    "TdxBar1mStateRecord",
     "TickRecord",
     "TimestampMixin",
     "TradeRecord",

@@ -184,26 +184,21 @@ python -m app.cli.market_history sync --source tushare \
 # 3) 同理可换 --source xt（K 线 / Tick）
 ```
 
-**一次性数据集**（导完就不再用）不实现端口，写成独立脚本，例如通达信 `.lc1`
-→ `bars_1m`（1 分钟线事实表，不是 `bars`）。脚本只支持 PostgreSQL，且要求的
-`--asset-type` 是必填项——品种不从目录名或代码号段推断：
+**一次性数据集**（导完就不再用）不实现端口，写成独立脚本。通达信 `.lc1` 的
+全量历史走下面「研究侧数据层」的 `export_parquet.py`，**不再导入 PostgreSQL**：
+48 亿行的 1m 事实表已经迁到 Parquet，PG 里只保留本节的增量同步（小体量、多周期）。
 
 ```bash
 cd backend
-alembic upgrade head                           # 水位表 tdx_bar1m_state 由迁移建好
-
-python scripts/import_tdx.py \
+python scripts/export_parquet.py --out D:/data/1min --stage raw --workers 12 \
     --root "D:/data/1min/vipdoc_个股_2000-2026.9.30(完整版)" \
-    --symbols 600000 --exchange SSE --asset-type stock   # 单只验证
-python scripts/import_tdx.py ... --all --exchanges sz --workers 8 --asset-type stock
-python scripts/import_tdx.py ... --check       # 导入后异常值统计
+    --root "D:/data/1min/vipdoc_场内基金_2000-2026.9.30(完整版)" \
+    --root "D:/data/1min/vipdoc_指数_2000-2026.9.30 (完整版)"
 ```
 
-脚本走 PostgreSQL `COPY` + 临时表 + 多进程；`bars_1m` 无代理键、无审计列，
-主键 `(instrument_id, ts)` 天然去重，因此不需要「卸唯一索引 / 修 id 序列」那套前置动作。
-时间统一转 UTC 写入 `timestamptz`，与仓储 `to_utc` 口径一致；续跑水位记在
-`tdx_bar1m_state` 小表（按标的的主键等值查询，不对 `bars_1m` 的各分区做 `max(ts)` 扫描）；
-异常值/准确性检查放在导入后做。
+解码器在 `scripts/lc1_reader.py`，由导出脚本与历史的 PG 导入脚本共用同一套口径
+（垃圾前缀过滤、09:30 竞价合并、结束时间 → 开始时间）；PG 导入脚本已在
+`0008_drop_bars_1m` 之后删除，需要回 PG 时按迁移历史重建表再跑。
 
 约定：
 

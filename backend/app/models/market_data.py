@@ -1,4 +1,4 @@
-"""历史行情 ORM 模型：K 线（bars / bars_1m）、标的维表（instruments）与 Tick（ticks）。
+"""历史行情 ORM 模型：K 线（bars）、证券主数据（instruments）与 Tick（ticks）。
 
 来源：vnpy 4.5.0 ``vnpy/trader/database.py`` 的 ``BarOverview`` / ``TickOverview`` 与
 ``vnpy_sqlite`` 的表结构（MIT License，© Xiaoyou Chen）。
@@ -14,19 +14,10 @@
 - 唯一键保证幂等写入：``bars`` 为 ``(instrument_key, interval, datetime)``，
   ``ticks`` 为 ``(instrument_key, datetime)``。
 
-两套 K 线表（2026-12 新增，见 docs/design/2026-12-10-分钟线存储设计.md）：
-
-- ``bars``：vnpy 口径的通用表，保留给实时 / 小体量数据，含 ``interval`` 与审计列；
-- ``bars_1m``：2000–2026 历史 1 分钟线的**事实表**。整型标的键、月度分区、
-  复合主键 ``(instrument_id, ts)``、无代理键、无审计列——50 亿行量级下
-  ``bars`` 的文本唯一键与 ``serial`` 主键都撑不住。
-
-``created_at`` / ``updated_at`` 来自 :class:`~app.models.base.TimestampMixin`；
-``bars_1m`` 是「一次写入、永不修改」的不可变数据，因此**不带**审计列。
-
-``tdx_bar1m_state`` 是通达信一次性导入的**续跑水位表**（:class:`TdxBar1mStateRecord`）：
-它不属于行情事实，但必须被迁移托管——脚本只读写、不建表。放在这里是为了让
-``alembic check`` 与模型保持一致的两个事实来源只有一处。
+**历史 1 分钟线不在这里**：48 亿行的 1m 事实表已经迁到 Parquet
+（``D:/data/1min/parquet_v2``，时间序月布局）+ DuckDB，查询走 ``backend/research/``。
+PostgreSQL 里只保留小体量的通用表（``bars`` / ``ticks``）与证券主数据，理由见
+``docs/design/2026-12-11-日频选股数据层执行清单.md``。
 """
 
 from __future__ import annotations
@@ -36,7 +27,6 @@ from decimal import Decimal
 
 from sqlalchemy import (
     CHAR,
-    BigInteger,
     CheckConstraint,
     Date,
     DateTime,
@@ -45,7 +35,6 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
-    PrimaryKeyConstraint,
     SmallInteger,
     String,
     UniqueConstraint,
@@ -56,13 +45,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
 
-__all__ = [
-    "Bar1mRecord",
-    "BarRecord",
-    "InstrumentRecord",
-    "TdxBar1mStateRecord",
-    "TickRecord",
-]
+__all__ = ["BarRecord", "InstrumentRecord", "TickRecord"]
 
 
 class InstrumentRecord(Base):
@@ -178,100 +161,6 @@ class InstrumentRecord(Base):
 
     def __repr__(self) -> str:  # pragma: no cover - 仅调试用
         return f"<InstrumentRecord {self.mic}.{self.symbol} {self.instrument_type}>"
-
-
-class Bar1mRecord(Base):
-    """一根历史 1 分钟 K 线（不可变事实表）。
-
-    设计约束（均有实测依据，见设计文档）：
-
-    - **无代理键**：``(instrument_id, ts)`` 即主键，天然幂等去重；
-    - **无审计列**：50 亿行 × 16 B 是纯开销，批次信息放导入任务表；
-    - **价格用 numeric**：``float4`` 只有 7 位有效数字，``float8`` 无法对账；
-    - **分区键 ``ts`` 必须在主键里**（PostgreSQL 对分区表的硬性要求）。
-
-    PostgreSQL 上由迁移建成分区表（``PARTITION BY RANGE (ts)``，按月）；
-    SQLite（测试用）上是同构的普通表。
-    """
-
-    __tablename__ = "bars_1m"
-    __table_args__ = (
-        PrimaryKeyConstraint("instrument_id", "ts", name="pk_bars_1m"),
-        {"postgresql_partition_by": "RANGE (ts)"},
-    )
-
-    instrument_id: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        comment="标的 ID",
-    )
-    ts: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        comment="分钟开始时间（UTC）",
-    )
-
-    open: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False, comment="开盘价")
-    high: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False, comment="最高价")
-    low: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False, comment="最低价")
-    close: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False, comment="收盘价")
-
-    volume: Mapped[int] = mapped_column(
-        BigInteger,
-        nullable=False,
-        comment="成交量（股 / 份）；指数可能为伪值",
-    )
-    amount: Mapped[Decimal] = mapped_column(
-        Numeric(20, 4),
-        nullable=False,
-        comment="成交额（元）；原始 float32 只有约 7 位有效数字",
-    )
-
-    def __repr__(self) -> str:  # pragma: no cover - 仅调试用
-        return f"<Bar1mRecord {self.instrument_id} {self.ts.isoformat()}>"
-
-
-class TdxBar1mStateRecord(Base):
-    """通达信 ``.lc1`` 一次性导入的续跑水位（每标的一行）。
-
-    为什么单独一张小表：续跑要知道「这只标的已经导到哪一根」。若改查
-    ``bars_1m`` 的 ``max(ts)``，324 个分区每个都要扫一次索引，8,800 个文件就是
-    几十万次索引扫描；这里是一张主键等值查询的小表。
-
-    **表结构归 Alembic**（迁移 ``0007_tdx_state``）：这一行曾经由
-    ``backend/scripts/import_tdx.py`` 在运行时 ``CREATE TABLE IF NOT EXISTS`` 兜底，
-    会让 ``alembic check`` 把它报成「库里多出来的表」。脚本现在只读写、不建表，
-    缺表时直接报错提示先跑 ``alembic upgrade head``。
-    """
-
-    __tablename__ = "tdx_bar1m_state"
-    __table_args__ = {"comment": "通达信 .lc1 一次性导入的续跑水位（每标的一行）"}
-
-    instrument_id: Mapped[int] = mapped_column(
-        Integer,
-        primary_key=True,
-        comment="标的 ID（instruments.id）",
-    )
-    last_ts: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        comment="该标的已写入 bars_1m 的最后一根 K 线开始时间（UTC）",
-    )
-    rows: Mapped[int] = mapped_column(
-        BigInteger,
-        nullable=False,
-        server_default=text("0"),
-        comment="累计写入行数（含重复导入被忽略的部分，仅作参考）",
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-        comment="本条水位的最后更新时间",
-    )
-
-    def __repr__(self) -> str:  # pragma: no cover - 仅调试用
-        return f"<TdxBar1mStateRecord {self.instrument_id} {self.last_ts.isoformat()}>"
 
 
 class BarRecord(Base, TimestampMixin):
