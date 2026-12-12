@@ -20,7 +20,7 @@ row group，谓词下推彻底失效；换成按月、文件内按 ``ts`` 排序
 再让 DuckDB 把它转成 Parquet——代价是一次约 300 GB 的临时写入（按标的删除，
 峰值只有几十 MB），换来零额外依赖。
 
-**口径**与 ``import_tdx.py`` 完全共用 ``scripts/lc1_reader.py``：垃圾前缀过滤、
+**口径**全部来自 ``scripts/lc1_reader.py``：垃圾前缀过滤、
 09:30 竞价并入首根、结束时间 → 开始时间。少一条就会凭空多出约 1.98 亿行。
 
 用法::
@@ -68,8 +68,8 @@ from scripts.lc1_reader import (  # noqa: E402
 __all__ = ["export_symbol", "main", "pack_months"]
 
 #: CSV 的列定义（raw 阶段的中间格式）。
-#: 价格保留 4 位小数、成交额 2 位——与 ``import_tdx.py`` 写 ``numeric(12,4)`` /
-#: ``numeric(20,4)`` 的口径一致，避免 float32 的二进制尾巴污染数值。
+#: 价格保留 4 位小数、成交额 2 位——与原 PostgreSQL 导入（``numeric(12,4)`` /
+#: ``numeric(20,4)``）的口径一致；PG 副本已删除，保留这套口径便于与旧数据对账。
 CSV_COLUMNS: dict[str, str] = {
     "symbol": "VARCHAR",
     "exchange": "VARCHAR",

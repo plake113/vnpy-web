@@ -118,9 +118,8 @@ catch {
 
 Write-Host ""
 Write-Host "搬迁完成。下一步：" -ForegroundColor Green
-Write-Host "  1) 连库确认数据与行数（backend 下）："
-Write-Host "     .venv\Scripts\python.exe scripts\import_tdx.py --root ... --check"
+Write-Host "  1) 连库确认（backend 下）："
+Write-Host "     .venv\Scripts\python.exe scripts\init_db.py --dry-run"
 Write-Host "  2) 确认无误后删除旧目录，释放 C 盘空间："
 Write-Host "     Remove-Item -Recurse -Force '$Source'"
-Write-Host "  3) 继续导入（脚本会按水位续跑）："
-Write-Host "     .venv\Scripts\python.exe scripts\import_tdx.py --root ... --all --exchanges sh --workers 8"
+Write-Host "  3) 行情数据现在走 Parquet（不写 PG），见 scripts/export_parquet.py"
