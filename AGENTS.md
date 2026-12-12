@@ -32,7 +32,7 @@
   单元 15–17 已判不迁，详见 `MIGRATION.md`；
 - vnpy 的交易、行情、网关、策略、回测等业务逻辑**大部分尚未迁移**；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
-  落地第一个真实业务模块时应删除或替换；
+  落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
   认证授权、多租户、合规审计**明确不做**（单用户、无认证）。
 
@@ -66,8 +66,8 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-当前文档只保留 README / AGENTS / MIGRATION 与 UI 基线 `docs/demo/terminal-full.html`。
-新的重大取舍先写决策记录（目录按需重建）。
+文档现状：根目录 README / AGENTS / MIGRATION；`docs/agents/`（协作约定）、`docs/design/`（设计）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+新的重大取舍先写一条决策记录（目录按需重建）。
 
 ## 3. 后端约定
 
@@ -93,7 +93,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
   （当前为最小占位：client / health / types / errors / stores / useApiHealth，其余待重建时补齐）。
 - 用户可见反馈通过 `useAppStore().pushToast(message, tone)`，不要每个页面各写一套提示
   （store 已占位，视图待重建时补齐）。
-- 保持当前轻量依赖（React / Router / axios / zustand）；引入 UI 库、数据请求库或 Redux 前必须先征得同意。
+- 默认保持轻量依赖（React / Router / axios / zustand）；引入 UI 库、数据请求库或 Redux 时先说明理由。
 - 使用路径别名 `@/`；页面级逻辑放 hooks；前端业务目录（`api/`、`hooks/`、`stores/`、`types/`、
   `utils/`、`pages/`、`components/`、`routes/`、`styles/`）在重建外壳时恢复。
 - 新增页面（外壳重建后）：`pages/XxxPage.tsx` → `routes/index.tsx` 注册 → 需要时在导航配置中增加入口。
@@ -103,7 +103,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 ## 5. 迁移原则
 
 1. **按能力切片迁移，不搬目录**：`MIGRATION.md` 是唯一台账；一个单元可以来自同一源文件的一部分
-   （例如 `object.py` 拆成多个单元），每个单元 ≤2 个目标模块，实现 + 测试 + 更新台账后再继续。
+   （例如 `object.py` 拆成多个单元），单元尽量小（参考 ≤2 个目标模块），实现 + 测试 + 更新台账后再继续。
 2. **先理解再迁移**：阅读 `vnpy/` 中对应模块，明确字段、事件流与业务规则，再按 Web 架构重切；
    不要照搬 PySide6 组件、线程模型、全局单例、gettext 与文件状态。
 3. **Web 原生设计**：以 FastAPI 异步服务、REST/WebSocket、数据库持久化为中心重新组织；
@@ -111,25 +111,22 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 4. **不擅自引入 vnpy 依赖**：`backend/pyproject.toml` 当前不依赖 vnpy；数值依赖只允许进入
    `domain/indicators.py`（`numpy` / `TA-Lib` 是数值依赖例外）；若确需复用某个纯 Python 模块，
    先说明原因与方案，再改动依赖。
-5. **控制范围**：当前仓库是迁移底座。除非任务明确要求，不要主动实现交易、行情、回测等业务逻辑；
-   保持骨架可运行、可测试。
+5. **控制范围**：默认不主动实现交易、行情、回测等业务逻辑，任务明确要求时再做；保持骨架可运行、可测试。
 6. **保持契约稳定**：改动统一错误结构、分页结构或认证方式属于架构级变更，需要同步更新前后端、
    README 与测试。
-7. **记录架构决策**：分层、事件模型、网关/持久化方向等重大变更先写决策记录
-   （目录按需重建），并同步 `MIGRATION.md` / `README.md`；
-   已接受的决策不直接改写，用新记录说明演进。
 
 ## 6. 常用命令
 
 ```bash
-# 后端（当前工作区已初始化 backend/.venv；全新克隆请先按 README 安装依赖）
+# 后端（当前工作区已初始化 backend/.venv）
+# Windows 工作区：解释器与工具在 .venv/Scripts/；Linux / macOS 换成 .venv/bin/
 cd backend
-.venv/bin/python scripts/init_db.py         # 按 schema.sql 建表（幂等）
-.venv/bin/python scripts/gen_schema.py --check  # schema.sql 与模型是否一致
-.venv/bin/uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
-.venv/bin/pytest
-.venv/bin/ruff check .
-.venv/bin/mypy app
+.venv/Scripts/python scripts/init_db.py            # 按 schema.sql 建表（幂等）
+.venv/Scripts/python scripts/gen_schema.py --check # schema.sql 与模型是否一致
+.venv/Scripts/uvicorn.exe app.main:app --reload     # http://127.0.0.1:8000/docs
+.venv/Scripts/pytest.exe
+.venv/Scripts/ruff.exe check .
+.venv/Scripts/mypy.exe app
 
 # 前端
 cd frontend
@@ -174,4 +171,4 @@ The five canonical triage roles keep their default label strings. See [docs/agen
 
 ### Domain docs
 
-single-context: one root `GLOSSARY.md` shared by the whole repo, ADRs in `docs/adr/`. See [docs/agents/domain.md](docs/agents/domain.md).
+single-context: 全仓共用一份根目录 `GLOSSARY.md`，决策记录放 `docs/adr/`；两者都按需创建（当前未建立）。 See [docs/agents/domain.md](docs/agents/domain.md).
