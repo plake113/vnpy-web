@@ -9,7 +9,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
-    """所有 ORM 模型的基类，``Base.metadata`` 为 Alembic 的目标元数据。"""
+    """所有 ORM 模型的基类，``Base.metadata`` 是 schema.sql 的生成来源。"""
 
 
 class TimestampMixin:

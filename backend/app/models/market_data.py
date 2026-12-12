@@ -5,7 +5,7 @@
 
 与桌面版的差异：
 
-- 不再由数据库驱动动态建表；这里声明 SQLAlchemy 2.0 模型，表结构由 Alembic 迁移管理；
+- 不再由数据库驱动动态建表；这里声明 SQLAlchemy 2.0 模型，结构事实见 `backend/schema.sql`；
 - 业务键使用 ``instrument_key``（跨网关复合键统一 ``*_key``），
   ``symbol`` / ``exchange`` 保留为冗余列，便于直接阅读与后续按交易所查询；
 - 时间列统一存 **UTC**（时间基准统一）：写入时由仓储把

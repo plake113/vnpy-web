@@ -47,7 +47,7 @@
 | `trader/datafeed.py` | 74 | 抽象数据源 + 动态 import 单例 | 全局 `datafeed` 单例、运行时按名字 import | `integrations/datafeed.py`（异步只读端口 + 组合根注册）✅；具体适配器见单元 19 |
 | `trader/converter.py` | 448 | 多空持仓跟踪、冻结量、SHFE/INE 平今平昨、锁仓/净仓转换 | 领域规则清晰，但依赖 `OmsEngine.get_contract` | `domain/offset_converter.py`（注入合约查询）✅ |
 | `trader/engine.py` | 887 | `MainEngine` + `LogEngine` / `OmsEngine` / `EmailEngine` / `WechatEngine` | 上帝对象、单例、5 种职责、阻塞线程 | `services/trading/oms.py` ✅、`services/trading/runtime.py` ✅、通知/日志后续 |
-| `trader/database.py` | 165 | 抽象数据库 + `BarOverview`/`TickOverview` + 动态驱动加载 | 全局单例、按名字 import 驱动、raw SQL 风格 | `models/market_data.py` ✅、`crud/market_data.py` ✅、`models/trading.py` ✅、`crud/trading.py` ✅、Alembic；概览转 schema |
+| `trader/database.py` | 165 | 抽象数据库 + `BarOverview`/`TickOverview` + 动态驱动加载 | 全局单例、按名字 import 驱动、raw SQL 风格 | `models/market_data.py` ✅、`crud/market_data.py` ✅、`models/trading.py` ✅、`crud/trading.py` ✅、`backend/schema.sql`；概览转 schema |
 | `trader/setting.py` | 43 | 全局 `SETTINGS` dict + JSON 覆盖 | 全局可变配置、文件路径、桌面字体设置 | `core/config.py`（pydantic-settings） |
 | `trader/logger.py` | 59 | loguru 控制台 / 文件日志 | loguru、桌面目录、全局配置 | `core/logging.py`（标准库 logging） |
 | `trader/utility.py` | 1304 | 符号解析、`.vntrader` 文件、价格取整、`BarGenerator`、`ArrayManager`（TA-Lib） | 5 类无关职责堆在一个文件 | `domain/symbols.py` ✅、`pricing.py` ✅、`bar_generator.py` ✅、`indicators.py` ✅（TA-Lib）；路径/图标/`virtual` 丢弃 |
@@ -133,7 +133,7 @@ core → 不依赖业务层
    全局单例、运行时按字符串 import、把回调直接塞进 EventEngine。
 4. **OMS 定位**：`OmsService` 订阅事件、维护实时缓存并提供查询；持久化单独做。多 worker 下
    每个进程各有一份缓存，需要 DB 作为事实来源或 Redis 广播——这是部署前必须明确的决策。
-5. **持久化**：SQLAlchemy 2.0 异步 + Alembic；不再有 `BaseDatabase` 动态驱动；历史 bar/tick、
+5. **持久化**：SQLAlchemy 2.0 异步 + `schema.sql`（结构唯一事实）；不再有 `BaseDatabase` 动态驱动；历史 bar/tick、
    委托、成交、持仓、账户、合约按需建表；时间统一 UTC aware，出网关 / 入 API 时转换。
 6. **领域对象**：继续用 dataclass，不带 ORM / Pydantic 依赖；API 边界用 Pydantic schema，
    数据库用 ORM 模型。三层之间显式转换，避免一个类横跨三种职责。
@@ -168,7 +168,7 @@ core → 不依赖业务层
 | 9 | 行情加工 | `utility.py` 的取整 / `BarGenerator` | `domain/pricing.py`、`domain/bar_generator.py` | 价格取整、Tick→1m→多周期 | ✅ |
 | 10 | OMS 服务 | `engine.py` 的 `OmsEngine` | `services/trading/oms.py` | 事件驱动缓存、查询、活跃委托 | ✅ |
 | 11 | 交易运行时 | `engine.py` 的 `MainEngine` | `services/trading/runtime.py` | Fake 网关生命周期、下单/撤单路由 | ✅ |
-| 12 | 持久化 | `database.py` + 各领域对象 | `models/`、`crud/`、Alembic | 迁移 + 仓储测试 | ✅ |
+| 12 | 持久化 | `database.py` + 各领域对象 | `models/`、`crud/`、`schema.sql` | 仓储测试 | ✅ |
 | 13 | 交易 / 行情 API | 新设计 | `schemas/`、`api/`、`services/` | 集成测试（HTTP） | ✅ |
 | 14 | 指标容器 | `utility.py` 的 `ArrayManager` | `domain/indicators.py` | 41 个指标与 TA-Lib 一致、窗口语义、双返回、参数校验 | ✅ |
 | 15 | 通知（邮件 / 微信） | `engine.py` 的 Email/WechatEngine、`wechat.py` | — | 2026-12-09 拍板：太老，不迁 | ➖ |
@@ -252,6 +252,7 @@ core → 不依赖业务层
 | 2026-12-10 | 存储改判：`bars_1m` 事实表 + 证券主数据 | 上一行的「修序列 + 卸索引」只是绕过 `bars` 的结构缺陷，改为新增两张**独立**表：① 1 分钟线事实表 `bars_1m`（整型 `instrument_id`、复合主键 `(instrument_id, ts)`、无代理键 / 无审计列、`numeric` 价格、PG 按月 324 分区，迁移 `0005_bars_1m`）；② `instruments` 升级为 security master（MIC 而非 vnpy 枚举、`asset_class` + `instrument_type` 两级分类、部分唯一索引 `(mic, symbol) WHERE delist_date IS NULL`、生命周期可空、`source` 留痕，迁移 `0006_reference_data` 重建表）。`import_tdx.py` 改导 `bars_1m`，随之删除 `--prepare` / `--fast` / `--rebuild-index` 与卸索引 / 修序列前置动作；新增 `scripts/sync_instruments.py` / `scripts/sync_names_tencent.py` 补简称与上市日 | 设计依据 `docs/design/2026-12-10-分钟线存储设计.md`、`docs/research/2026-12-10-*`；`alembic/env.py` 加 `include_object` 跳过分区子表（否则 324 个分区被 autogenerate 当成待删表） |
 | 2026-12-11 | 水位表收编进迁移 | `tdx_bar1m_state` 原由 `import_tdx.py` 运行时 `CREATE TABLE IF NOT EXISTS` 兜底，违反「运行时不手工 DDL 建表」，后果是 `alembic check` 把它报成 `remove_table` 漂移。新增模型 `TdxBar1mStateRecord` 与迁移 `0007_tdx_state`（表已存在则不重建、保留水位；`COMMENT ON` 补注释，SQLite 跳过），脚本改为启动时用 `to_regclass` 检查表存在、缺表直接提示先 `alembic upgrade head`；README 修正已失效的 `--prepare` / `--fast` / `--rebuild-index` 说明、补 `--asset-type` 必填与「导的是 `bars_1m`」 | ruff / mypy / pytest / `alembic check` 无漂移 |
 | 2026-12-12 | 删除 PG 的 1m 事实表 | 1m 全量历史迁到 Parquet（`D:/data/1min/parquet_v2`，时间序月布局 57.68 GB / 4,812,867,515 行）+ DuckDB，逐月行数与 PG 精确对账通过（Parquet 多 0.0275%，PG 导入曾按水位续跑）；`0008_drop_bars_1m` 删除 `bars_1m`（559.6 GB / 324 分区）与水位表 `tdx_bar1m_state`，模型 `Bar1mRecord` / `TdxBar1mStateRecord` 与 `scripts/import_tdx.py` 一并移除；解码器保留在 `scripts/lc1_reader.py`，导出与日线物化由 `scripts/export_parquet.py` / `scripts/build_daily_bars.py` 接手 | 对账：抽样 3 个月精确行数 + 3 个「标的 × 交易日」240/240 根 OHLCV 逐根一致；ruff / mypy(78) / pytest / `alembic check` |
+| 2026-12-12 | 去掉数据库迁移机制 | 维护者不认可「删表必须写迁移历史」这条规则：整套删除 Alembic（`backend/alembic/`、`alembic.ini`、依赖、Dockerfile 的 `alembic upgrade head`、`alembic_version` 表），改为 **`backend/schema.sql` 作为唯一事实**（由 `app/models` 元数据渲染）+ `scripts/init_db.py` 幂等建库；改表 = 改模型 + 重新生成 schema.sql + 对运行中的库执行 ALTER | 在临时 schema 里执行 schema.sql，与现有库的 10 张表及列集合逐表比对一致；ruff / mypy / pytest |
 
 ## 9. 架构学习笔记
 

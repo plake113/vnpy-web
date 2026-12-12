@@ -105,7 +105,6 @@ def configure_logging(settings: Settings) -> None:
                 "handlers": [],
                 "propagate": True,
             },
-            "alembic": {"level": "INFO", "handlers": [], "propagate": True},
         },
     }
 

@@ -32,7 +32,7 @@ settings = get_settings()
 
 
 def ensure_sqlite_directory(database_url: str) -> None:
-    """sqlite 文件所在目录不存在时自动创建（Alembic 迁移也会复用）。"""
+    """sqlite 文件所在目录不存在时自动创建（建库脚本也会复用）。"""
     url = make_url(database_url)
     if url.get_backend_name() != "sqlite":
         return

@@ -16,7 +16,7 @@
 前提：事件里的时间必须是 aware（仓储边界规则）。网关 / 数据源适配器负责在入口把交易所
 本地时间转成 UTC；当前 Fake 测试数据已是 aware。
 
-服务自身不创建表、不做迁移；表结构由单元 12 的 Alembic 迁移管理。
+服务自身不创建表；表结构由 `backend/schema.sql` 定义。
 """
 
 from __future__ import annotations

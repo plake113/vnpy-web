@@ -1,7 +1,7 @@
 # vnpy Web 迁移项目 · 全栈架构骨架
 
 将 vnpy（VeighNa）量化交易框架从桌面端迁移为 Web 系统：
-**Python 后端（FastAPI + SQLAlchemy 异步 + Alembic）+ TypeScript 前端（React 19 + Vite）**。
+**Python 后端（FastAPI + SQLAlchemy 异步）+ TypeScript 前端（React 19 + Vite）**。
 原始 vnpy 源码位于 `vnpy/`，仅作迁移参考。
 
 当前阶段：架构骨架已就绪，vnpy 核心内容审计完成，已完成领域对象、异步事件总线、网关 / 数据源端口、
@@ -16,7 +16,7 @@
 - **后端分层**：`api → services → domain / crud → models`，依赖方向单向，职责清晰；
 - **统一契约**：分页响应 `Page<T>`、错误响应 `{ error: { code, message, details }, request_id }`；
 - **可观测性**：请求级 `request_id`、访问日志、`X-Request-ID` / `X-Process-Time` 响应头、JSON 日志开关；
-- **数据库**：SQLAlchemy 2.0 异步会话 + Alembic 迁移；默认 PostgreSQL，SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换）；
+- **数据库**：SQLAlchemy 2.0 异步会话 + `backend/schema.sql`（当前结构的唯一事实）；默认 PostgreSQL，SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换）；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -35,11 +35,9 @@ vnpy/                            # 仓库根目录
 ├── docs/
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
-│   ├── alembic.ini
-│   ├── alembic/
-│   │   ├── env.py               # 异步迁移环境，URL 来自应用配置
-│   │   ├── script.py.mako
-│   │   └── versions/            # 迁移脚本
+│   ├── schema.sql               # 当前数据库结构（唯一事实）
+│   ├── scripts/
+│   │   └── init_db.py           # 按 schema.sql 建库（幂等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
 │   │   ├── api/
@@ -92,7 +90,7 @@ pip install -e ".[dev]"
 cp .env.example .env          # 按需修改
 # 默认连接 postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web
 # 本地没有 PG 时，把 .env 里 DATABASE_URL 改成 sqlite+aiosqlite:///./data/app.db
-alembic upgrade head          # 建表 / 升级到最新版本
+python scripts/init_db.py    # 按 schema.sql 建表（幂等）
 uvicorn app.main:app --reload
 ```
 
@@ -124,7 +122,7 @@ docker compose up --build
 | 后端（FastAPI） | <http://localhost:8000/docs> |
 | PostgreSQL | `localhost:5432`，库名 `vnpy-web` |
 
-后端容器启动时自动执行 `alembic upgrade head`。首次构建需要拉取依赖，耗时较长。
+后端容器启动时自动执行 `python scripts/init_db.py` 按 schema.sql 建表。首次构建需要拉取依赖，耗时较长。
 
 ## 环境变量
 
@@ -198,7 +196,7 @@ python scripts/export_parquet.py --out D:/data/1min --stage raw --workers 12 \
 
 解码器在 `scripts/lc1_reader.py`，由导出脚本与历史的 PG 导入脚本共用同一套口径
 （垃圾前缀过滤、09:30 竞价合并、结束时间 → 开始时间）；PG 导入脚本已在
-`0008_drop_bars_1m` 之后删除，需要回 PG 时按迁移历史重建表再跑。
+删表时一并删除；需要回 PG 时按 `schema.sql` 的对应表结构重建再跑。
 
 约定：
 
@@ -279,11 +277,11 @@ python -c "from research import catalog, queries; c = catalog.connect(); print(l
 3. `app/crud/order.py`：继承 `CRUDBase[Order, OrderCreate, OrderUpdate]` 并扩展查询；
 4. `app/services/order.py`：业务规则与事务（`commit` / `rollback` 只出现在这一层）；
 5. `app/api/v1/endpoints/orders.py`：路由，并在 `app/api/v1/router.py` 注册；
-6. 生成并执行迁移：
+6. 同步结构事实：
 
    ```bash
-   alembic revision --autogenerate -m "create orders"
-   alembic upgrade head
+   python scripts/init_db.py     # 幂等执行 schema.sql（新表会被创建）
+   # 已在运行的库：手工执行对应 ALTER
    ```
 
 7. 前端：`types/order.ts` → `api/orders.ts` → `hooks/useOrders.ts` → `pages/OrdersPage.tsx` →
@@ -292,7 +290,7 @@ python -c "from research import catalog, queries; c = catalog.connect(); print(l
 `items` 模块就是按上述链路实现的完整示例，接入真实业务后可直接删除：
 
 - 后端：`models/item.py`、`schemas/item.py`、`crud/item.py`、`services/item.py`、
-  `api/v1/endpoints/items.py`、`get_item_service`（`api/deps.py`）、`alembic/versions/0001_initial_items.py`；
+  `api/v1/endpoints/items.py`、`get_item_service`（`api/deps.py`）、`backend/schema.sql` 里的 `items` 表；
 - 前端：数据层、页面、导航与路由项尚未重建；外壳重建后如需示例页，按上面的链路自行接入。
 
 ## 测试与质量

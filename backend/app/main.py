@@ -35,7 +35,7 @@ vnpy 重构项目后端骨架。
 - 分层：api -> services -> crud -> models
 - 统一错误结构与分页结构
 - 请求级 request_id 与结构化日志
-- Alembic 数据库迁移
+- 数据库结构由 schema.sql 定义（scripts/init_db.py 建库）
 """
 
 TAGS_METADATA = [

@@ -9,9 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml ./
+COPY schema.sql ./
 COPY app ./app
-COPY alembic.ini ./
-COPY alembic ./alembic
+COPY scripts ./scripts
 
 RUN pip install --upgrade pip && pip install .
 
@@ -23,5 +23,5 @@ USER appuser
 
 EXPOSE 8000
 
-# 启动前执行迁移，保证表结构最新
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+# 启动前按 schema.sql 建表（幂等），结构定义只有这一份
+CMD ["sh", "-c", "python scripts/init_db.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"]

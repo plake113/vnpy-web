@@ -1,6 +1,6 @@
 """vnpy-rebuild 后端应用包。
 
-技术栈：FastAPI + SQLAlchemy 2.0（异步）+ Alembic + Pydantic v2。
+技术栈：FastAPI + SQLAlchemy 2.0（异步）+ Pydantic v2。
 
 分层约定（自外向内）：
 

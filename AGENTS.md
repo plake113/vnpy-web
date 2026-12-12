@@ -12,7 +12,7 @@
 
 | 层 | 技术选型 |
 | --- | --- |
-| 后端 | Python 3.12 · FastAPI · SQLAlchemy 2.0（异步）· Alembic · Pydantic v2 |
+| 后端 | Python 3.12 · FastAPI · SQLAlchemy 2.0（异步）· Pydantic v2 |
 | 前端 | TypeScript · React 19 · Vite · React Router · axios · zustand |
 | 数据库 | 默认 PostgreSQL；SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换，测试用内存库） |
 | 部署 | Docker Compose：PostgreSQL + 后端 + Nginx 托管前端 |
@@ -22,7 +22,7 @@
 
 ### 当前阶段
 
-- 架构骨架已完成：分层、统一响应契约、请求追踪、数据库迁移、示例 CRUD、测试、Docker；
+- 架构骨架已完成：分层、统一响应契约、请求追踪、数据库结构（`schema.sql`）、示例 CRUD、测试、Docker；
   前端为空白模板，等待重新设计；
 - **内容审计已完成，按能力切片迁移**：不再镜像 vnpy 目录；已完成单元 1–14、19（`domain/` 下的
   `enums`、`base`、`market`、`contracts`、`symbols`、`orders`、`trades`、`positions`、
@@ -75,8 +75,10 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 - 业务异常继承 `AppException`（或 `NotFoundError` / `ConflictError` 等），由全局处理器统一返回：
   `{ "error": { "code", "message", "details" }, "request_id": "..." }`。
 - 列表接口统一使用 `Page<T>`：`items / total / page / page_size / pages`。
-- 新增表必须写 Alembic 迁移（`alembic revision --autogenerate`）；运行时与部署**禁止**依赖
-  `Base.metadata.create_all` / 手工 DDL 建表（测试用内存库初始化除外）；迁移必须可 downgrade。
+- 数据库结构只有**一个事实来源**：`backend/schema.sql`（由 `app/models` 的 SQLAlchemy 元数据渲染）。
+  改表 = 改模型 + 重新生成 `schema.sql` + 对已在运行的库执行对应 `ALTER`，不需要迁移历史。
+  建库走 `python scripts/init_db.py`（PostgreSQL 执行 schema.sql，幂等；SQLite 本地模式用
+  `Base.metadata.create_all`）；运行时不依赖 `create_all` 建正式库。
 - 配置只从 `app.core.config.Settings`（环境变量 / `backend/.env`）读取，不硬编码密钥或环境差异。
 - 新 endpoint 在 `app/api/v1/router.py` 注册；跨 endpoint 复用的依赖放到 `app/api/deps.py`。
 - 字段命名遵循 vnpy 领域术语（gateway / contract / order / trade / position / tick / bar / strategy），
@@ -122,12 +124,11 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 ```bash
 # 后端（当前工作区已初始化 backend/.venv；全新克隆请先按 README 安装依赖）
 cd backend
-.venv/bin/alembic upgrade head
+.venv/bin/python scripts/init_db.py         # 按 schema.sql 建表（幂等）
 .venv/bin/uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 .venv/bin/pytest
 .venv/bin/ruff check .
 .venv/bin/mypy app
-.venv/bin/alembic check                      # 模型与迁移是否有漂移
 
 # 前端
 cd frontend
@@ -141,7 +142,7 @@ docker compose up --build                    # 前端 http://localhost:8080
 
 ## 7. 质量门槛
 
-- 后端改动后至少执行：`ruff check .`、`mypy app`、`pytest`；涉及模型时再执行 `alembic check`。
+- 后端改动后至少执行：`ruff check .`、`mypy app`、`pytest`；涉及模型时同步 `backend/schema.sql`。
 - 前端改动后至少执行：`npm run typecheck`、`npm run build`。
 - 新增接口 / 业务规则必须有测试；测试使用独立的 SQLite 内存库，不依赖本地数据库服务。
 - 修改后如做了端到端验证，应停掉自己启动的开发服务，避免端口占用。
