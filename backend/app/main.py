@@ -41,7 +41,11 @@ vnpy 重构项目后端骨架。
 TAGS_METADATA = [
     {"name": "health", "description": "存活 / 就绪探针"},
     {"name": "items", "description": "示例资源（占位模块，可替换为真实业务）"},
-    {"name": "market", "description": "历史行情：K 线区间查询与数据概览"},
+    {
+        "name": "market",
+        "description": "行情（在线 / 增量）：K 线区间查询与数据概览；"
+        "1 分钟全历史在 Parquet（backend/research）",
+    },
     {"name": "trading", "description": "交易数据：委托、成交、持仓、账户、合约、报价"},
     {"name": "ws", "description": "实时推送：控制事件（委托 / 成交 / 持仓 / 账户 / 合约 / 报价）"},
 ]

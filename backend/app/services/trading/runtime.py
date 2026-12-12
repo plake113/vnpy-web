@@ -225,7 +225,7 @@ class TradingRuntime(EventSink):
         """撤销报价；网关不支持时抛 ``NotImplementedError``。"""
         await self.get_gateway(gateway_name).cancel_quote(request)
 
-    # ------------------------------------------------------------------ 历史行情
+    # ------------------------------------------------------------------ 外部数据源查询
 
     async def query_bar_history(
         self,

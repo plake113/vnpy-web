@@ -11,7 +11,8 @@ SDK 一律懒加载，未安装对应依赖时只在实例化后的 ``init`` 阶
 ``DataFeedUnavailableError``，不影响应用启动与测试。
 
 一次性批量导入（如通达信 ``.lc1`` 历史数据）**不放在这里**：那类任务只跑一次、
-不提供运行时查询，写成独立脚本即可，见 ``backend/scripts/import_tdx.py``。
+不提供运行时查询，写成独立脚本即可，见 ``backend/scripts/export_parquet.py``
+（导出为 Parquet 供 DuckDB 查询；PostgreSQL 只保留在线 / 增量行情）。
 """
 
 from __future__ import annotations

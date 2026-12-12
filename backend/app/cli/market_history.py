@@ -1,4 +1,4 @@
-"""历史行情命令行：把数据源的数据导入 ``bars`` / ``ticks``。
+"""行情导入命令行（增量）：把数据源的数据写进 PostgreSQL 的 ``bars`` / ``ticks``。
 
 为什么先用 CLI 而不是 HTTP：历史回填是长任务，当前没有任务队列；
 CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（入库幂等），
@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     """构造命令行解析器（独立函数便于测试参数）。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.cli.market_history",
-        description="历史行情导入：CSV / TuShare / 迅投研 / 通达信",
+        description="行情增量导入：CSV / TuShare / 迅投研（1m 全历史走 export_parquet.py）",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

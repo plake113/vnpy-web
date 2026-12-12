@@ -7,6 +7,12 @@ CRUD 层只负责数据库读写，不包含业务规则、不提交事务；
 from __future__ import annotations
 
 from app.crud.base import CRUDBase
+from app.crud.instruments import (
+    ensure_instrument,
+    get_instrument,
+    list_instruments,
+    save_instruments,
+)
 from app.crud.item import CRUDItem, item_crud
 from app.crud.market_data import (
     BarOverview,
@@ -50,8 +56,11 @@ __all__ = [
     "count_bars",
     "delete_bars",
     "delete_ticks",
+    "ensure_instrument",
     "get_account",
     "get_bar_overview",
+    "get_instrument",
+    "list_instruments",
     "get_contract",
     "get_order",
     "get_position",
@@ -69,6 +78,7 @@ __all__ = [
     "load_trades",
     "save_accounts",
     "save_bars",
+    "save_instruments",
     "save_contracts",
     "save_orders",
     "save_positions",

@@ -1,4 +1,4 @@
-"""历史行情 ORM 模型：K 线（bars）、证券主数据（instruments）与 Tick（ticks）。
+"""行情 ORM 模型：K 线（bars，在线 / 增量）、证券主数据（instruments）与 Tick（ticks）。
 
 来源：vnpy 4.5.0 ``vnpy/trader/database.py`` 的 ``BarOverview`` / ``TickOverview`` 与
 ``vnpy_sqlite`` 的表结构（MIT License，© Xiaoyou Chen）。

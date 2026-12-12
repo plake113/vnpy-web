@@ -93,7 +93,7 @@ def _require_aware(name: str, value: datetime) -> None:
 
 
 class MarketQueryService:
-    """历史行情查询。"""
+    """行情查询（PostgreSQL 里的在线 / 增量数据；1m 全历史在 Parquet）。"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session

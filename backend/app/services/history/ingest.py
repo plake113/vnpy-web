@@ -1,4 +1,4 @@
-"""历史行情入库：把数据源返回的批次写进 ``bars`` / ``ticks``。
+"""行情增量入库：把数据源返回的批次写进 PostgreSQL 的 ``bars`` / ``ticks``。
 
 职责边界（与 vnpy 的差异）：原 ``vnpy_*`` 包只负责"查询并返回列表"，
 落库由调用方（如 ``vnpy_sqlite`` 的 ``Database.save_bar_data``）另行完成；

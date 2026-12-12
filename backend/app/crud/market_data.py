@@ -1,4 +1,4 @@
-"""历史行情仓储：K 线 / Tick 的幂等写入、区间查询、删除与概览。
+"""行情仓储（在线 / 增量）：K 线 / Tick 的幂等写入、区间查询、删除与概览。
 
 来源：vnpy 4.5.0 ``vnpy/trader/database.py`` 的 ``BaseDatabase`` / ``BarOverview`` /
 ``TickOverview``（MIT License，© Xiaoyou Chen）。
@@ -10,9 +10,13 @@
 - 时间边界：写入 / 查询只接受 **aware** ``datetime``，内部统一转 UTC 存储（时间基准统一）；
   读取时补回 UTC。naive 时间抛 ``ValueError``，由网关入口 / 数据服务负责按交易所时区转换，
   仓储不做隐式猜测；
-- 幂等写入：依赖 ``bars`` / ``ticks`` 的唯一键 ``ON CONFLICT DO NOTHING``。历史行情视为
+- 幂等写入：依赖 ``bars`` / ``ticks`` 的唯一键 ``ON CONFLICT DO NOTHING``。行情视为
   不可变数据；需要修正时先删除再写。目前支持 SQLite 与 PostgreSQL 两种方言；
 - 概览返回 :class:`BarOverview` / :class:`TickOverview` 只读数据类，API 层再转 schema。
+
+**范围**：这里只存 PostgreSQL 里的在线 / 增量行情（数据源同步、实时落库）。
+2004–2026 的 1 分钟全历史已迁到 Parquet（``D:/data/1min/parquet_v2``），
+由 ``backend/research/`` 用 DuckDB 查询，不再进入这两张表。
 
 K 线唯一键是 ``(instrument_key, interval, datetime)``，因此写入的 ``BarData`` 必须带
 ``interval``；``TickData`` 没有周期，唯一键是 ``(instrument_key, datetime)``。

@@ -12,8 +12,8 @@
   不重复推送）。等连接级订阅（WS 的 ``subscribe`` 叠加在服务端订阅之上）落地时，
   再引入按连接的 registry；现在多一层计数只会变成与网关状态不同步的第二事实来源。
 
-历史行情查询暂留在 ``services/trading/queries.py``（``MarketQueryService``），
-等 ``DataFeed`` 落库链路落地时一并搬进本模块。
+行情查询在 ``services/trading/queries.py``（``MarketQueryService``），查询的是
+PostgreSQL 里的在线 / 增量数据；1 分钟全历史已迁到 Parquet，不在本模块范围。
 """
 
 from __future__ import annotations

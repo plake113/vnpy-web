@@ -159,8 +159,9 @@ docker compose up --build
 ## 历史数据导入
 
 可反复查询的数据源走「适配器 → 清洗 → 幂等入库 → `/api/v1/market/bars` 查询」，
-适配器实现 `app/integrations/datafeed.py` 的 `DataFeed` 端口，SDK 懒加载，
-没装对应依赖也能正常启动与跑测试。
+写入的是 PostgreSQL 的 `bars` / `ticks`（在线 / 增量数据）；**全量 1 分钟历史不进 PG**，
+走下面的「研究侧数据层」导出成 Parquet。适配器实现 `app/integrations/datafeed.py`
+的 `DataFeed` 端口，SDK 懒加载，没装对应依赖也能正常启动与跑测试。
 
 | 数据源 | 周期 | Tick | 依赖 |
 | --- | --- | --- | --- |
