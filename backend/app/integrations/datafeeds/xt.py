@@ -7,8 +7,8 @@
   并明确「多 worker 需把 xtquant 放到独立进程」的约束（见 :meth:`init` 文档）；
 - 原实现 ``init`` 失败只返回 ``False``；这里抛
   :class:`~app.integrations.datafeeds.errors.DataFeedQueryError`；
-- 原实现 ``datetime.fromtimestamp(...)`` 依赖本机时区；这里显式按 UTC 解释再转
-  ``Asia/Shanghai``，跨时区部署不会整体偏移；
+- 原实现 ``datetime.fromtimestamp(...)`` 依赖本机时区；这里显式按 UTC 解释再转构造参数
+  指定的时区（默认取 ``Settings.datafeed_timezone``），跨时区部署不会整体偏移；
 - 原实现读全局 ``SETTINGS["datafeed.username/password"]``；这里读
   ``Settings.xt_username`` / ``xt_password``（用户名 ``client`` 表示用本机客户端）。
 
@@ -96,7 +96,7 @@ class XtDataFeed(DataFeed):
         username: str | None = None,
         password: str | None = None,
         *,
-        timezone: str = "Asia/Shanghai",
+        timezone: str | None = None,
         listen_port: int | None = None,
         vip_addresses: list[str] | None = None,
         now_provider: Callable[[], datetime] | None = None,
@@ -105,6 +105,7 @@ class XtDataFeed(DataFeed):
 
         :param username: ``client`` 表示用本机迅投客户端；其他值走 token 模式
         :param password: token 模式下是迅投 token；``client`` 模式下不使用
+        :param timezone: 时间列时区；为空时读 ``Settings.datafeed_timezone``
         :param now_provider: 取「当前时间」的函数，默认按 ``timezone`` 取系统时间；
             供测试固定「当日日线是否走完」的判断
         """
@@ -115,7 +116,7 @@ class XtDataFeed(DataFeed):
         addresses = vip_addresses if vip_addresses is not None else settings.xt_vip_address_list
         self._vip_addresses = list(addresses)
 
-        self._tz = ZoneInfo(timezone)
+        self._tz = ZoneInfo(timezone or settings.datafeed_timezone)
         self._now = now_provider or (lambda: datetime.now(self._tz))
         self._xtdata: Any = None
         self._xtdc: Any = None

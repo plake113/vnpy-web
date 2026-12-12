@@ -5,6 +5,10 @@
 - ``request_id``：优先复用上游传入的 ``X-Request-ID``，否则生成 UUID；
 - 结构化访问日志：方法、路径、状态码、耗时、客户端；
 - 响应头 ``X-Request-ID`` / ``X-Process-Time``，便于前端与链路上追踪。
+
+未捕获异常产生的 500 由最外层 ``ServerErrorMiddleware`` 生成，不经过这里的成功分支；
+因此追踪信息先写进 ``request.state``，由 :mod:`app.core.exceptions` 的全局处理器补回
+响应头与 ``request_id``（那时 contextvar 已被 ``finally`` 重置）。
 """
 
 from __future__ import annotations
@@ -32,6 +36,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
         token = set_request_id(request_id)
         started_at = time.perf_counter()
+
+        # 异常分支的响应由更外层的 ServerErrorMiddleware 生成，等它拿到控制器时
+        # contextvar 已被 finally 重置；把追踪信息留到 request.state 供全局处理器取用。
+        request.state.request_id = request_id
+        request.state.started_at = started_at
 
         try:
             response = await call_next(request)

@@ -7,6 +7,8 @@ HTTP 测试用依赖覆盖注入测试运行时；这里单独验证真实 ``lif
 
 from __future__ import annotations
 
+from httpx import ASGITransport, AsyncClient
+
 from app.main import create_app, lifespan
 from app.services.trading.persistence import PersistenceService
 from app.services.trading.runtime import TradingRuntime
@@ -31,3 +33,24 @@ def test_openapi_contains_market_and_trading_paths() -> None:
     assert "/api/v1/orders/{order_key}" in paths
     for resource in ("trades", "positions", "accounts", "contracts", "quotes"):
         assert f"/api/v1/{resource}" in paths
+
+
+async def test_unhandled_error_keeps_trace_headers() -> None:
+    """兜底 500 由最外层 ServerErrorMiddleware 生成，也必须带追踪头与 request_id。"""
+    app = create_app()
+
+    @app.get("/boom", include_in_schema=False)
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/boom", headers={"X-Request-ID": "trace-boom"})
+
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "trace-boom"
+    assert float(response.headers["X-Process-Time"]) >= 0
+
+    body = response.json()
+    assert body["error"]["code"] == "INTERNAL_SERVER_ERROR"
+    assert body["request_id"] == "trace-boom"

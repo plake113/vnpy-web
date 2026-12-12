@@ -20,12 +20,18 @@
 
 行情边界：``on_ticks`` 目前只更新 OMS 的最新快照；批量行情数据平面尚未落地，
 接入点保留在该方法内，落地后在这里投递缓冲区而不是逐条发布。
+
+时间边界：网关给出的是交易所本地墙钟时间（naive）。sink 入口在这里补成 aware 并归一到
+UTC（MIGRATION §4.5「出网关时转换」），因此 OMS 缓存、事件总线订阅者与持久化拿到的都是
+aware 时间，仓储层不需要再猜来源时区。
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from app.core.events import EventBus, EventTopic, Topics
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
@@ -39,6 +45,7 @@ from app.domain.trades import TradeData
 from app.integrations.datafeed import DataFeed
 from app.integrations.gateway import EventSink, Gateway, SettingValue
 from app.services.trading.oms import OmsService
+from app.utils.timezone import ensure_aware
 
 __all__ = [
     "DataFeedConflictError",
@@ -89,8 +96,14 @@ class TradingRuntime(EventSink):
     但关闭后不应再使用。非线程安全，所有方法都在事件循环内调用。
     """
 
-    def __init__(self, event_bus: EventBus) -> None:
+    def __init__(self, event_bus: EventBus, *, timezone: str) -> None:
+        """绑定事件总线与时间边界。
+
+        :param timezone: 网关 / 数据源给出时间的时区（如 ``Asia/Shanghai``）；
+            sink 收到 naive 时间时按它补时区并归一到 UTC
+        """
         self._event_bus = event_bus
+        self._timezone = ZoneInfo(timezone)
         self._oms = OmsService(event_bus)
         self._gateways: dict[str, Gateway] = {}
         self._datafeeds: dict[str, DataFeed] = {}
@@ -246,19 +259,24 @@ class TradingRuntime(EventSink):
     # ------------------------------------------------------------------ EventSink
 
     async def on_ticks(self, ticks: Sequence[TickData]) -> None:
-        """接收一批行情：写入 OMS 最新快照。
+        """接收一批行情：补时区后写入 OMS 最新快照。
 
         行情数据平面落地后在此投递缓冲区，而不是逐条发布到
         ``EventBus``；当前只保留最新快照。
         """
+        for tick in ticks:
+            tick.datetime = ensure_aware(tick.datetime, self._timezone).astimezone(UTC)
+
         self._oms.update_ticks(ticks)
 
     async def on_order(self, order: OrderData) -> None:
-        """发布委托事件，范围为 ``order_key``。"""
+        """补时区后发布委托事件，范围为 ``order_key``。"""
+        order.datetime = self._to_utc(order.datetime)
         await self._publish(Topics.ORDER, order.order_key, order)
 
     async def on_trade(self, trade: TradeData) -> None:
-        """发布成交事件，范围为 ``trade_key``。"""
+        """补时区后发布成交事件，范围为 ``trade_key``。"""
+        trade.datetime = self._to_utc(trade.datetime)
         await self._publish(Topics.TRADE, trade.trade_key, trade)
 
     async def on_position(self, position: PositionData) -> None:
@@ -274,12 +292,24 @@ class TradingRuntime(EventSink):
         await self._publish(Topics.CONTRACT, contract.instrument_key, contract)
 
     async def on_quote(self, quote: QuoteData) -> None:
-        """发布报价事件，范围为 ``quote_key``。"""
+        """补时区后发布报价事件，范围为 ``quote_key``。"""
+        quote.datetime = self._to_utc(quote.datetime)
         await self._publish(Topics.QUOTE, quote.quote_key, quote)
 
     async def on_log(self, gateway_name: str, message: str, level: int = logging.INFO) -> None:
         """把网关日志写入标准库日志（带上网关名）。"""
         logger.log(level, "[%s] %s", gateway_name, message)
+
+    def _to_utc(self, moment: datetime | None) -> datetime | None:
+        """把网关给出的落地时间补成 UTC aware；``None`` 原样返回。
+
+        就地改写入参对象的 ``datetime``：网关交出的是一次性快照，保持同一对象能让
+        OMS 缓存与订阅者看到一致的时间，也避免为每个事件多复制一份对象。
+        """
+        if moment is None:
+            return None
+
+        return ensure_aware(moment, self._timezone).astimezone(UTC)
 
     async def _publish(self, topic: EventTopic, scope: str, data: object) -> None:
         """发布一条带范围的控制事件；全局订阅者由总线负责扇出。"""

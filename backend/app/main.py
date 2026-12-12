@@ -58,7 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
 
     event_bus = EventBus()
-    runtime = TradingRuntime(event_bus)
+    runtime = TradingRuntime(event_bus, timezone=settings.datafeed_timezone)
     persistence = PersistenceService(event_bus, SessionLocal)
     push = EventPushService(event_bus)
 

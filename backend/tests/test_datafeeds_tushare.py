@@ -81,7 +81,11 @@ def make_request(
 
 
 async def test_missing_token_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = types.SimpleNamespace(tushare_token="", tushare_calls_per_minute=180)
+    settings = types.SimpleNamespace(
+        tushare_token="",
+        tushare_calls_per_minute=180,
+        datafeed_timezone="Asia/Shanghai",
+    )
     monkeypatch.setattr("app.integrations.datafeeds.tushare.get_settings", lambda: settings)
 
     feed = TushareDataFeed(token=None)

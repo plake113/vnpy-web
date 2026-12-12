@@ -101,16 +101,17 @@ class TushareDataFeed(DataFeed):
         self,
         token: str | None = None,
         *,
-        timezone: str = "Asia/Shanghai",
+        timezone: str | None = None,
         calls_per_minute: int = 180,
     ) -> None:
         """绑定凭证与时区；SDK 在 ``init`` 时懒加载。
 
         :param token: TuShare token；为空时读 ``Settings.tushare_token``
+        :param timezone: 时间列时区；为空时读 ``Settings.datafeed_timezone``
         """
         settings = get_settings()
         self._token = token or settings.tushare_token
-        self._tz = ZoneInfo(timezone)
+        self._tz = ZoneInfo(timezone or settings.datafeed_timezone)
         self._limiter = RateLimiter(calls_per_minute)
         self._ts: Any = None
         self._inited = False

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -229,7 +229,7 @@ def bus() -> EventBus:
 
 @pytest.fixture
 def runtime(bus: EventBus) -> TradingRuntime:
-    return TradingRuntime(bus)
+    return TradingRuntime(bus, timezone="Asia/Shanghai")
 
 
 async def test_add_gateway_and_lookup(runtime: TradingRuntime) -> None:
@@ -337,6 +337,43 @@ async def test_ticks_only_update_oms_snapshot(
 
     assert runtime.oms.get_tick("rb2410.SHFE") is tick
     assert received == []
+
+
+async def test_sink_normalizes_naive_datetimes_to_utc(runtime: TradingRuntime) -> None:
+    """网关给的是交易所本地 naive 时间；sink 入口补成 UTC aware，且不换对象。"""
+    tick = make_tick()
+    order = OrderData(
+        gateway_name="FAKE",
+        symbol="rb2410",
+        exchange=Exchange.SHFE,
+        order_id="0001",
+        datetime=datetime(2024, 1, 2, 9, 30),
+    )
+
+    await runtime.on_ticks([tick])
+    await runtime.on_order(order)
+
+    # Asia/Shanghai 09:30 == UTC 01:30
+    assert tick.datetime == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
+    assert order.datetime == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
+    # 就地补齐，OMS 缓存仍是同一个对象
+    assert runtime.oms.get_tick("rb2410.SHFE") is tick
+    assert runtime.oms.get_order("FAKE.0001") is order
+
+
+async def test_sink_keeps_aware_datetimes_unchanged(runtime: TradingRuntime) -> None:
+    """已经带时区的时间不被改写（同一瞬时，不做二次换算）。"""
+    order = OrderData(
+        gateway_name="FAKE",
+        symbol="rb2410",
+        exchange=Exchange.SHFE,
+        order_id="0002",
+        datetime=datetime(2024, 1, 2, 1, 30, tzinfo=UTC),
+    )
+
+    await runtime.on_order(order)
+
+    assert order.datetime == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
 
 
 async def test_on_log_writes_standard_logger(

@@ -9,7 +9,7 @@
 2. **清洗顺序**：缺字段补 0 → 丢弃空 ``open`` → 按 (合约, 时间) 去重 → 升序。
    顺序固定才能保证同一份数据多次导入结果一致。
 3. **时区**：供应商给的是交易所本地 naive 时间；适配器负责补成 aware
-   （默认 ``Asia/Shanghai``），UTC 转换留给仓储边界（``utils.timezone``）。
+   （默认取 ``Settings.datafeed_timezone``），UTC 转换留给仓储边界（``utils.timezone``）。
 4. **限频与重试**：原实现完全没有，靠人工控制；这里提供
    :class:`RateLimiter` 与 :func:`with_retry`，由适配器在调用外部 SDK 时使用。
 
@@ -25,7 +25,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 from typing import TypeVar
-from zoneinfo import ZoneInfo
 
 from app.domain.enums import Interval
 from app.domain.market import BarData, TickData
@@ -34,6 +33,7 @@ from app.integrations.datafeeds.errors import (
     DataFeedQueryError,
     DataFeedUnavailableError,
 )
+from app.utils.timezone import ensure_aware
 
 __all__ = [
     "INTERVAL_DELTA",
@@ -76,14 +76,6 @@ def bar_start(value: datetime, interval: Interval) -> datetime:
         raise DataFeedConfigError(f"不支持的 K 线周期：{interval!r}")
 
     return value - delta
-
-
-def ensure_aware(value: datetime, tz: ZoneInfo) -> datetime:
-    """把时间补成 ``tz`` 时区的 aware 值；已带时区的先归一到 ``tz``。"""
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=tz)
-
-    return value.astimezone(tz)
 
 
 def parse_datetime(text: str) -> datetime:

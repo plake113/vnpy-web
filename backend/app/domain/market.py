@@ -8,8 +8,9 @@
 - ``vt_symbol`` 改为 :attr:`~app.domain.base.InstrumentKeyMixin.instrument_key` 只读派生属性
   （键名统一为 ``*_key``）；
 - 去掉 ``__post_init__`` 里的动态属性赋值，字段全部由 dataclass 声明，便于静态检查；
-- 时间字段语义暂与原版一致（网关给出的 naive ``datetime``，通常已是交易所所在时区）；
-  统一为 UTC aware 放在持久化单元处理，避免现在改动网关适配层的约定；
+- 时间字段与原版一致：网关给出交易所本地墙钟时间（naive）。补时区不在领域层做，
+  由 :class:`~app.services.trading.runtime.TradingRuntime` 在 sink 入口补成 UTC aware
+  （MIGRATION §4.5「出网关时转换」），领域对象因此不依赖配置；
 - 字段名、默认值、精度（``float``）保持不变，网关适配层不需要额外映射。
 
 ``TickData`` 的 5 档买卖盘用平铺字段表达（与 vnpy 一致）；如后续需要统一遍历，
@@ -39,7 +40,7 @@ class TickData(InstrumentKeyMixin, BaseData):
     :param gateway_name: 数据来源网关
     :param symbol: 合约代码（交易所本地格式）
     :param exchange: 交易所
-    :param datetime: 交易所时间；naive，时区约定见模块说明
+    :param datetime: 交易所时间；网关给 naive，进入运行时后为 UTC aware（见模块说明）
     :param localtime: 网关补充的本地时间，核心不写入；保留以兼容原字段
     """
 

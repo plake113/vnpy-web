@@ -44,7 +44,7 @@ async def engine() -> AsyncIterator[AsyncEngine]:
 @pytest.fixture
 def runtime() -> TradingRuntime:
     """交易运行时（空网关）；HTTP 测试通过依赖覆盖注入。"""
-    return TradingRuntime(EventBus())
+    return TradingRuntime(EventBus(), timezone="Asia/Shanghai")
 
 
 @pytest.fixture

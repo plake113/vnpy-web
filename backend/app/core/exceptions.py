@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from http import HTTPStatus
 from typing import Any
 
@@ -110,10 +111,12 @@ def _error_response(
     code: str,
     message: str,
     details: Any = None,
+    *,
+    request_id: str | None = None,
 ) -> JSONResponse:
     payload = ErrorResponse(
         error=ErrorDetail(code=code, message=message, details=details),
-        request_id=get_request_id(),
+        request_id=request_id or get_request_id(),
     ).model_dump(mode="json")
     return JSONResponse(status_code=status_code, content=payload)
 
@@ -151,14 +154,31 @@ async def _handle_validation_error(
 
 
 async def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+    """兜底 500：补回中间件没机会写的追踪头与 ``request_id``。
+
+    这个处理器由 ``ServerErrorMiddleware`` 调用，位于请求上下文中间件之外，
+    此时 contextvar 已被重置；追踪信息从 ``request.state`` 取回。
+    """
     logger.exception(
         "unhandled exception: %s %s", request.method, request.url.path
     )
-    return _error_response(
+
+    request_id: str | None = getattr(request.state, "request_id", None)
+    response = _error_response(
         status.HTTP_500_INTERNAL_SERVER_ERROR,
         "INTERNAL_SERVER_ERROR",
         "服务器内部错误，请稍后重试",
+        request_id=request_id,
     )
+
+    started_at: float | None = getattr(request.state, "started_at", None)
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+    if started_at is not None:
+        elapsed_ms = (time.perf_counter() - started_at) * 1000
+        response.headers["X-Process-Time"] = f"{elapsed_ms:.2f}"
+
+    return response
 
 
 def register_exception_handlers(app: FastAPI) -> None:

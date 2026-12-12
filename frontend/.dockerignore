@@ -1,7 +1,8 @@
 node_modules
 dist
 .git
-.env.local
-.env.*.local
+# 凭据文件一律不进镜像层：Vite 在所有 mode 下都会读 .env / .env.local
+.env
+.env.*
 *.log
 .DS_Store

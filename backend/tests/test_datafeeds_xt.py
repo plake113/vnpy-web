@@ -70,6 +70,7 @@ def patch_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         xt_password="",
         xt_listen_port=58610,
         xt_vip_address_list=[],
+        datafeed_timezone="Asia/Shanghai",
     )
     monkeypatch.setattr("app.integrations.datafeeds.xt.get_settings", lambda: settings)
 

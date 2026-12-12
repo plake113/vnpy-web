@@ -10,7 +10,7 @@
   :class:`~app.integrations.datafeeds.errors.DataFeedConfigError`；
 - **时间语义显式声明**：CSV 的 ``datetime`` 就是 K 线**开始时间**，不做「结束时间减周期」
   的换算（TuShare / XT 的源数据是结束时间，它们各自负责换算）；
-- 时区由构造参数决定（默认 ``Asia/Shanghai``）：列里带时区就用列里的，不带按参数补；
+- 时区由构造参数决定（默认取 ``Settings.datafeed_timezone``）：列里带时区就用列里的，不带按参数补；
 - 一次读完整文件再过滤：CLI 导入的场景下单文件规模可控；
   超大文件应改成分片读取，留待真正需要时再做。
 
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.core.config import get_settings
 from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData, HistoryRequest, TickData
 from app.integrations.datafeed import DataFeed
@@ -107,10 +108,13 @@ class CsvDataFeed(DataFeed):
         "last_price",
     )
 
-    def __init__(self, path: str | Path, *, timezone: str = "Asia/Shanghai") -> None:
-        """绑定文件路径与时区；不读文件，``init`` 时才校验存在性。"""
+    def __init__(self, path: str | Path, *, timezone: str | None = None) -> None:
+        """绑定文件路径与时区；不读文件，``init`` 时才校验存在性。
+
+        :param timezone: 时间列时区；为空时读 ``Settings.datafeed_timezone``
+        """
         self._path = Path(path)
-        self._tz = ZoneInfo(timezone)
+        self._tz = ZoneInfo(timezone or get_settings().datafeed_timezone)
         self._headers: list[str] | None = None
 
     # ------------------------------------------------------------------ 生命周期
