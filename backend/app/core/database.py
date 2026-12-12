@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import make_url
+from sqlalchemy import make_url, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -75,6 +75,14 @@ async def get_db() -> AsyncIterator[AsyncSession]:
     """FastAPI 依赖：为单次请求提供数据库会话。"""
     async with SessionLocal() as session:
         yield session
+
+
+async def ping_database(session: AsyncSession) -> None:
+    """执行最小查询确认连接可用（就绪探针与运维检查复用）。
+
+    :raises SQLAlchemyError: 连接不可用（由调用方决定降级策略）
+    """
+    await session.execute(text("SELECT 1"))
 
 
 async def dispose_engine() -> None:

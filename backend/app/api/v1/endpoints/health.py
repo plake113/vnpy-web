@@ -7,10 +7,10 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import APIRouter
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import SessionDep, SettingsDep
+from app.core.database import ping_database
 from app.schemas.health import HealthResponse, ReadinessResponse
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ async def readiness(db: SessionDep) -> ReadinessResponse:
     """检查数据库连通性，返回 ``ready`` / ``degraded``。"""
     database: Literal["ok", "unavailable"] = "ok"
     try:
-        await db.execute(text("SELECT 1"))
+        await ping_database(db)
     except SQLAlchemyError:
         logger.exception("readiness check failed: database unavailable")
         database = "unavailable"
