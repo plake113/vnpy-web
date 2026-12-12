@@ -1,6 +1,6 @@
 -- vnpy-web 当前数据库结构（PostgreSQL）。
 -- 这是**唯一事实**：表、列、约束、索引、注释都以此为准。
--- 生成方式：由 app/models 的 SQLAlchemy 元数据渲染（见 scripts/init_db.py）。
+-- 生成方式：python scripts/gen_schema.py（来源 app/models 的 SQLAlchemy 元数据）。
 -- 建库：python scripts/init_db.py（或 psql "$DATABASE_URL" -f schema.sql）。
 
 CREATE TABLE IF NOT EXISTS accounts (

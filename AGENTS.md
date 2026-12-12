@@ -76,7 +76,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
   `{ "error": { "code", "message", "details" }, "request_id": "..." }`。
 - 列表接口统一使用 `Page<T>`：`items / total / page / page_size / pages`。
 - 数据库结构只有**一个事实来源**：`backend/schema.sql`（由 `app/models` 的 SQLAlchemy 元数据渲染）。
-  改表 = 改模型 + 重新生成 `schema.sql` + 对已在运行的库执行对应 `ALTER`，不需要迁移历史。
+  改表 = 改模型 + `python scripts/gen_schema.py` 重新生成 `schema.sql` + 对已在运行的库执行对应 `ALTER`，不需要迁移历史。
   建库走 `python scripts/init_db.py`（PostgreSQL 执行 schema.sql，幂等；SQLite 本地模式用
   `Base.metadata.create_all`）；运行时不依赖 `create_all` 建正式库。
 - 配置只从 `app.core.config.Settings`（环境变量 / `backend/.env`）读取，不硬编码密钥或环境差异。
@@ -125,6 +125,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 # 后端（当前工作区已初始化 backend/.venv；全新克隆请先按 README 安装依赖）
 cd backend
 .venv/bin/python scripts/init_db.py         # 按 schema.sql 建表（幂等）
+.venv/bin/python scripts/gen_schema.py --check  # schema.sql 与模型是否一致
 .venv/bin/uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 .venv/bin/pytest
 .venv/bin/ruff check .

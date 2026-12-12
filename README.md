@@ -280,7 +280,8 @@ python -c "from research import catalog, queries; c = catalog.connect(); print(l
 6. 同步结构事实：
 
    ```bash
-   python scripts/init_db.py     # 幂等执行 schema.sql（新表会被创建）
+   python scripts/gen_schema.py   # 从模型重新生成 schema.sql（唯一事实）
+   python scripts/init_db.py      # 幂等执行 schema.sql（新表会被创建）
    # 已在运行的库：手工执行对应 ALTER
    ```
 
