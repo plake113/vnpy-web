@@ -24,7 +24,7 @@ from app.domain.trades import TradeData
 
 def make_contract(
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
     *,
     net_position: bool = False,
 ) -> ContractData:
@@ -51,7 +51,7 @@ def make_position(
     yd_volume: float = 4,
     *,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
 ) -> PositionData:
     return PositionData(
         gateway_name="FAKE",
@@ -73,7 +73,7 @@ def make_order(
     traded: float = 0,
     status: Status = Status.SUBMITTING,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
 ) -> OrderData:
     return OrderData(
         gateway_name="FAKE",
@@ -95,7 +95,7 @@ def make_request(
     volume: float,
     *,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
 ) -> OrderRequest:
     return OrderRequest(
         symbol=symbol,
@@ -114,7 +114,7 @@ def make_trade(
     volume: float,
     *,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
 ) -> TradeData:
     return TradeData(
         gateway_name="FAKE",
@@ -136,19 +136,19 @@ def offsets_and_volumes(requests: list[OrderRequest]) -> list[tuple[Offset, floa
 def test_is_convert_required_by_contract() -> None:
     converter = make_converter(
         make_contract(),
-        make_contract("IF2412", Exchange.CFFEX, net_position=True),
+        make_contract("IF2412", Exchange.CCFX, net_position=True),
     )
 
-    assert converter.is_convert_required("rb2410.SHFE")
-    assert not converter.is_convert_required("IF2412.CFFEX")
-    assert not converter.is_convert_required("unknown.SHFE")
+    assert converter.is_convert_required("rb2410.XSGE")
+    assert not converter.is_convert_required("IF2412.CCFX")
+    assert not converter.is_convert_required("unknown.XSGE")
 
 
 def test_update_position_splits_today_and_yesterday() -> None:
     converter = make_converter(make_contract())
 
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
     assert (holding.long_pos, holding.long_yd, holding.long_td) == (10, 4, 6)
 
     converter.update_position(make_position(Direction.SHORT, volume=7, yd_volume=2))
@@ -170,7 +170,7 @@ def test_net_position_contract_is_not_tracked() -> None:
 def test_update_trade_applies_open_and_close_today() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     converter.update_trade(make_trade(Direction.LONG, Offset.OPEN, 2))
     assert (holding.long_pos, holding.long_td, holding.long_yd) == (12, 8, 4)
@@ -180,13 +180,13 @@ def test_update_trade_applies_open_and_close_today() -> None:
 
 
 def test_update_trade_close_spills_to_yesterday_on_non_shfe() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     converter.update_position(
         make_position(
-            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CFFEX
+            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CCFX
         )
     )
-    holding = converter.holdings["IF2412.CFFEX"]
+    holding = converter.holdings["IF2412.CCFX"]
 
     # 非 SHFE / INE 的平仓按今仓优先：6 手今仓平完，再从昨仓平 2 手
     converter.update_trade(
@@ -195,7 +195,7 @@ def test_update_trade_close_spills_to_yesterday_on_non_shfe() -> None:
             Offset.CLOSE,
             8,
             symbol="IF2412",
-            exchange=Exchange.CFFEX,
+            exchange=Exchange.CCFX,
         )
     )
 
@@ -205,7 +205,7 @@ def test_update_trade_close_spills_to_yesterday_on_non_shfe() -> None:
 def test_update_trade_close_reduces_yesterday_on_shfe() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     # SHFE 的 CLOSE 视为平昨；平今必须显式 CLOSETODAY
     converter.update_trade(make_trade(Direction.SHORT, Offset.CLOSE, 3))
@@ -216,7 +216,7 @@ def test_update_trade_close_reduces_yesterday_on_shfe() -> None:
 def test_frozen_volume_counts_only_unfilled_close_orders() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     holding.update_order(make_order(Direction.SHORT, Offset.OPEN, 3, order_id="1"))
     assert holding.long_pos_frozen == 0
@@ -231,7 +231,7 @@ def test_frozen_volume_counts_only_unfilled_close_orders() -> None:
 def test_buy_close_freezes_short_position() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.SHORT, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     holding.update_order(make_order(Direction.LONG, Offset.CLOSE, 5))
 
@@ -242,7 +242,7 @@ def test_buy_close_freezes_short_position() -> None:
 def test_frozen_volume_is_capped_by_position() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     holding.update_order(make_order(Direction.SHORT, Offset.CLOSE, 12))
 
@@ -254,7 +254,7 @@ def test_frozen_volume_is_capped_by_position() -> None:
 def test_inactive_order_releases_frozen_volume() -> None:
     converter = make_converter(make_contract())
     converter.update_position(make_position(Direction.LONG, volume=10, yd_volume=4))
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
 
     holding.update_order(make_order(Direction.SHORT, Offset.CLOSE, 5, order_id="9"))
     assert holding.long_pos_frozen == 5
@@ -273,7 +273,7 @@ def test_update_order_request_reserves_frozen_volume() -> None:
 
     converter.update_order_request(make_request(Direction.SHORT, Offset.CLOSE, 5), "FAKE.0001")
 
-    holding = converter.holdings["rb2410.SHFE"]
+    holding = converter.holdings["rb2410.XSGE"]
     assert set(holding.active_orders) == {"FAKE.0001"}
     assert holding.long_td_frozen == 5
 
@@ -342,9 +342,9 @@ def test_open_request_passes_through_unchanged() -> None:
 
 
 def test_non_shfe_close_is_not_split() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     request = make_request(
-        Direction.SHORT, Offset.CLOSE, 3, symbol="IF2412", exchange=Exchange.CFFEX
+        Direction.SHORT, Offset.CLOSE, 3, symbol="IF2412", exchange=Exchange.CCFX
     )
 
     requests = converter.convert_order_request(request)
@@ -354,15 +354,15 @@ def test_non_shfe_close_is_not_split() -> None:
 
 
 def test_lock_mode_opens_opposite_when_today_volume_exists() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     converter.update_position(
         make_position(
-            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CFFEX
+            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CCFX
         )
     )
 
     requests = converter.convert_order_request(
-        make_request(Direction.SHORT, Offset.CLOSE, 3, symbol="IF2412", exchange=Exchange.CFFEX),
+        make_request(Direction.SHORT, Offset.CLOSE, 3, symbol="IF2412", exchange=Exchange.CCFX),
         lock=True,
     )
 
@@ -370,15 +370,15 @@ def test_lock_mode_opens_opposite_when_today_volume_exists() -> None:
 
 
 def test_lock_mode_closes_yesterday_then_opens_on_non_shfe() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     converter.update_position(
         make_position(
-            Direction.LONG, volume=3, yd_volume=3, symbol="IF2412", exchange=Exchange.CFFEX
+            Direction.LONG, volume=3, yd_volume=3, symbol="IF2412", exchange=Exchange.CCFX
         )
     )
 
     requests = converter.convert_order_request(
-        make_request(Direction.SHORT, Offset.CLOSE, 8, symbol="IF2412", exchange=Exchange.CFFEX),
+        make_request(Direction.SHORT, Offset.CLOSE, 8, symbol="IF2412", exchange=Exchange.CCFX),
         lock=True,
     )
 
@@ -447,15 +447,15 @@ def test_net_mode_shfe_partial_close_within_position() -> None:
 
 
 def test_net_mode_non_shfe_closes_then_opens() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     converter.update_position(
         make_position(
-            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CFFEX
+            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CCFX
         )
     )
 
     requests = converter.convert_order_request(
-        make_request(Direction.SHORT, Offset.CLOSE, 12, symbol="IF2412", exchange=Exchange.CFFEX),
+        make_request(Direction.SHORT, Offset.CLOSE, 12, symbol="IF2412", exchange=Exchange.CCFX),
         net=True,
     )
 
@@ -466,15 +466,15 @@ def test_net_mode_non_shfe_closes_then_opens() -> None:
 
 
 def test_net_mode_non_shfe_close_within_position() -> None:
-    converter = make_converter(make_contract("IF2412", Exchange.CFFEX))
+    converter = make_converter(make_contract("IF2412", Exchange.CCFX))
     converter.update_position(
         make_position(
-            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CFFEX
+            Direction.LONG, volume=10, yd_volume=4, symbol="IF2412", exchange=Exchange.CCFX
         )
     )
 
     requests = converter.convert_order_request(
-        make_request(Direction.SHORT, Offset.CLOSE, 8, symbol="IF2412", exchange=Exchange.CFFEX),
+        make_request(Direction.SHORT, Offset.CLOSE, 8, symbol="IF2412", exchange=Exchange.CCFX),
         net=True,
     )
 
@@ -523,6 +523,6 @@ def test_stale_frozen_volume_does_not_inflate_close_volume() -> None:
 def test_position_holding_uses_contract_identity() -> None:
     holding = PositionHolding(make_contract())
 
-    assert holding.instrument_key == "rb2410.SHFE"
-    assert holding.exchange is Exchange.SHFE
+    assert holding.instrument_key == "rb2410.XSGE"
+    assert holding.exchange is Exchange.XSGE
     assert holding.active_orders == {}

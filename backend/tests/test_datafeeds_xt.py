@@ -78,7 +78,7 @@ def patch_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 def make_request(
     *,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
     interval: Interval | None = Interval.MINUTE,
     start: datetime = datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
     end: datetime = datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
@@ -176,7 +176,7 @@ async def test_stock_auction_bar_is_merged_into_first_bar(
     feed = XtDataFeed(username="client")
 
     bars = await feed.query_bar_history(
-        make_request(symbol="600000", exchange=Exchange.SSE)
+        make_request(symbol="600000", exchange=Exchange.XSHG)
     )
 
     assert len(bars) == 1

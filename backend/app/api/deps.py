@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, Query, Request
@@ -17,6 +18,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ServiceUnavailableError
 from app.services.item import ItemService
+from app.services.market_store import MarketStore
 from app.services.trading.market_data import MarketDataService
 from app.services.trading.orders import TradingOrderService
 from app.services.trading.queries import MarketQueryService, TradingQueryService
@@ -85,8 +87,23 @@ def get_runtime(request: Request) -> TradingRuntime:
 RuntimeDep = Annotated[TradingRuntime, Depends(get_runtime)]
 
 
-def get_market_query_service(session: SessionDep) -> MarketQueryService:
-    return MarketQueryService(session)
+# ---------------------------------------------------------------- 行情库依赖
+@lru_cache(maxsize=1)
+def get_market_store() -> MarketStore:
+    """行情库单例：Parquet 数据集 + 一个 DuckDB 连接，进程内只建一次。
+
+    数据集根目录来自 ``Settings.market_root``（环境变量 ``MARKET_ROOT``）。
+    DuckDB 是进程内库、连接不跨进程复用，因此用一个模块级 ``lru_cache`` 而不是
+    ``app.state``：测试可以用 ``dependency_overrides`` 换成 ``tmp_path`` 下的微型数据集。
+    """
+    return MarketStore(get_settings().market_root)
+
+
+MarketStoreDep = Annotated[MarketStore, Depends(get_market_store)]
+
+
+def get_market_query_service(store: MarketStoreDep) -> MarketQueryService:
+    return MarketQueryService(store)
 
 
 MarketQueryServiceDep = Annotated[MarketQueryService, Depends(get_market_query_service)]

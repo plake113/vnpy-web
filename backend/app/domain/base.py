@@ -60,7 +60,7 @@ class InstrumentKeyMixin:
 
     @property
     def instrument_key(self) -> str:
-        """跨交易所唯一的合约键，例如 ``rb2410.SHFE``（原 ``vt_symbol``）。"""
+        """跨交易所唯一的合约键，例如 ``rb2410.XSGE``（原 ``vt_symbol``）。"""
         return build_instrument_key(self.symbol, self.exchange)
 
 

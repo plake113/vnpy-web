@@ -35,7 +35,7 @@ vnpy 重构项目后端骨架。
 - 分层：api -> services -> crud -> models
 - 统一错误结构与分页结构
 - 请求级 request_id 与结构化日志
-- 数据库结构由 schema.sql 定义（scripts/init_db.py 建库）
+- 数据库结构由 schema.sql 定义（python -m app.cli.db 建库）
 """
 
 TAGS_METADATA = [
@@ -43,8 +43,7 @@ TAGS_METADATA = [
     {"name": "items", "description": "示例资源（占位模块，可替换为真实业务）"},
     {
         "name": "market",
-        "description": "行情（在线 / 增量）：K 线区间查询与数据概览；"
-        "1 分钟全历史在 Parquet（backend/research）",
+        "description": "行情：K 线区间查询与行情库概览（Parquet + DuckDB，价格区间左闭右开）",
     },
     {"name": "trading", "description": "交易数据：委托、成交、持仓、账户、合约、报价"},
     {"name": "ws", "description": "实时推送：控制事件（委托 / 成交 / 持仓 / 账户 / 合约 / 报价）"},
@@ -74,6 +73,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.app_env,
         describe_database(),
     )
+    # 行情库在仓库外（`MARKET_ROOT`）：目录不存在时 API 不会报错，只会返回空数据，
+    # 是部署里最难查的一类故障（容器忘挂卷就是这么表现的），所以启动时显式告警。
+    if not settings.market_root.is_dir():
+        logger.warning(
+            "行情库目录不存在：%s —— /api/v1/market/* 将返回空数据；"
+            "容器里请把宿主机的行情库挂到 MARKET_ROOT",
+            settings.market_root,
+        )
+    else:
+        logger.info("行情库：%s", settings.market_root)
     try:
         yield
     finally:

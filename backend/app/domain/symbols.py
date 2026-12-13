@@ -6,11 +6,11 @@
 
 命名与格式约定（复合键一律 ``*_key``，不使用 ``vt_`` 前缀）：
 
-- ``instrument_key`` = ``"{symbol}.{exchange.value}"``，例如 ``rb2410.SHFE``；
+- ``instrument_key`` = ``"{symbol}.{exchange.value}"``，例如 ``rb2410.XSGE``；
 - 解析用 ``rsplit(".", 1)``：合约代码本身允许包含点号（如 ``BTC.USDT``），
   只有最后一段是交易所代码；
-- 交易所代码必须是 :class:`Exchange` 的成员（例如 ``EUREX`` 的代码是 ``EUX``），
-  否则抛 ``ValueError``；
+- 交易所代码必须是 :class:`Exchange` 的成员，且它就是 ISO 10383 的 MIC
+  （例如上海证券交易所是 ``XSHG``），否则抛 ``ValueError``；
 - ``gateway_name`` 约定不含点号，否则 ``order_key`` / ``position_key`` 等复合键
   会产生解析歧义；网关注册时应调用 :func:`validate_gateway_name`；
 - ``gateway_key`` = ``"{gateway_name}.{local_id}"``（``order_key`` / ``trade_key`` /
@@ -36,10 +36,10 @@ __all__ = [
 
 
 def build_instrument_key(symbol: str, exchange: Exchange) -> str:
-    """拼接跨交易所唯一的合约键，例如 ``rb2410.SHFE``。
+    """拼接跨交易所唯一的合约键，例如 ``rb2410.XSGE``。
 
-    只做拼接，不校验 ``symbol``；交易所代码取 ``exchange.value`` 而不是枚举名
-    （``Exchange.EUREX`` → ``EUX``）。
+    只做拼接，不校验 ``symbol``；交易所段取 ``exchange.value``，即 ISO 10383 的 MIC
+    （``Exchange.XSHG`` → ``XSHG``），和成员名一致。
     """
     return f"{symbol}.{exchange.value}"
 
@@ -90,7 +90,7 @@ def parse_gateway_key(gateway_key: str) -> tuple[str, str]:
 
 
 def parse_instrument_key(instrument_key: str) -> tuple[str, Exchange]:
-    """把合约键解析为 ``(symbol, exchange)``，例如 ``("rb2410", Exchange.SHFE)``。
+    """把合约键解析为 ``(symbol, exchange)``，例如 ``("rb2410", Exchange.XSGE)``。
 
     :raises ValueError: 缺少分隔符、合约代码或交易所代码为空、交易所代码未知
     """

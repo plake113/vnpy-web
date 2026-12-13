@@ -1,7 +1,7 @@
 -- vnpy-web 当前数据库结构（PostgreSQL）。
 -- 这是**唯一事实**：表、列、约束、索引、注释都以此为准。
 -- 生成方式：python scripts/gen_schema.py（来源 app/models 的 SQLAlchemy 元数据）。
--- 建库：python scripts/init_db.py（或 psql "$DATABASE_URL" -f schema.sql）。
+-- 建库：python -m app.cli.db（或 psql "$DATABASE_URL" -f schema.sql）。
 
 CREATE TABLE IF NOT EXISTS accounts (
 	id SERIAL NOT NULL, 
@@ -18,35 +18,6 @@ CREATE TABLE IF NOT EXISTS accounts (
 COMMENT ON COLUMN accounts.account_id IS '网关本地资金账号';
 COMMENT ON COLUMN accounts.created_at IS '创建时间';
 COMMENT ON COLUMN accounts.updated_at IS '更新时间';
-
-CREATE TABLE IF NOT EXISTS bars (
-	id SERIAL NOT NULL, 
-	gateway_name VARCHAR(64) NOT NULL, 
-	instrument_key VARCHAR(128) NOT NULL, 
-	symbol VARCHAR(64) NOT NULL, 
-	exchange VARCHAR(16) NOT NULL, 
-	interval VARCHAR(16) NOT NULL, 
-	datetime TIMESTAMP WITH TIME ZONE NOT NULL, 
-	volume FLOAT NOT NULL, 
-	turnover FLOAT NOT NULL, 
-	open_interest FLOAT NOT NULL, 
-	open_price FLOAT NOT NULL, 
-	high_price FLOAT NOT NULL, 
-	low_price FLOAT NOT NULL, 
-	close_price FLOAT NOT NULL, 
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	PRIMARY KEY (id), 
-	CONSTRAINT uq_bars_instrument_interval_datetime UNIQUE (instrument_key, interval, datetime)
-);
-COMMENT ON COLUMN bars.gateway_name IS '数据来源网关';
-COMMENT ON COLUMN bars.instrument_key IS '合约键，例如 rb2410.SHFE';
-COMMENT ON COLUMN bars.symbol IS '合约代码（冗余列）';
-COMMENT ON COLUMN bars.exchange IS '交易所代码（冗余列）';
-COMMENT ON COLUMN bars.interval IS 'K 线周期机器码';
-COMMENT ON COLUMN bars.datetime IS 'K 线时间（UTC）';
-COMMENT ON COLUMN bars.created_at IS '创建时间';
-COMMENT ON COLUMN bars.updated_at IS '更新时间';
 
 CREATE TABLE IF NOT EXISTS contracts (
 	id SERIAL NOT NULL, 
@@ -76,7 +47,7 @@ CREATE TABLE IF NOT EXISTS contracts (
 	CONSTRAINT uq_contracts_instrument_key UNIQUE (instrument_key)
 );
 COMMENT ON COLUMN contracts.gateway_name IS '数据来源网关';
-COMMENT ON COLUMN contracts.instrument_key IS '合约键，例如 rb2410.SHFE';
+COMMENT ON COLUMN contracts.instrument_key IS '合约键，例如 rb2410.XSGE';
 COMMENT ON COLUMN contracts.exchange IS '交易所代码';
 COMMENT ON COLUMN contracts.name IS '合约中文名';
 COMMENT ON COLUMN contracts.product IS '品种机器码';
@@ -111,8 +82,8 @@ CREATE TABLE IF NOT EXISTS instruments (
 );
 CREATE INDEX IF NOT EXISTS ix_instruments_asset_class ON instruments (asset_class);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_instruments_active_code ON instruments (mic, symbol) WHERE delist_date IS NULL;
-COMMENT ON COLUMN instruments.id IS '标的 ID（行情事实表引用，不使用代理主键语义）';
-COMMENT ON COLUMN instruments.mic IS '交易所 MIC（ISO 10383）：XSHG / XSHE / XBSE';
+COMMENT ON COLUMN instruments.id IS '标的 ID（交易侧引用，不使用代理主键语义）';
+COMMENT ON COLUMN instruments.mic IS '交易所 MIC（ISO 10383）：XSHG / XSHE / BJSE';
 COMMENT ON COLUMN instruments.symbol IS '交易所内代码';
 COMMENT ON COLUMN instruments.asset_class IS '资产大类：EQUITY / FUND / INDEX / BOND';
 COMMENT ON COLUMN instruments.instrument_type IS '细分品种：COMMON_STOCK / ETF / LOF / EQUITY_INDEX / CONVERTIBLE_BOND';
@@ -221,57 +192,6 @@ CREATE TABLE IF NOT EXISTS quotes (
 );
 COMMENT ON COLUMN quotes.created_at IS '创建时间';
 COMMENT ON COLUMN quotes.updated_at IS '更新时间';
-
-CREATE TABLE IF NOT EXISTS ticks (
-	id SERIAL NOT NULL, 
-	gateway_name VARCHAR(64) NOT NULL, 
-	instrument_key VARCHAR(128) NOT NULL, 
-	symbol VARCHAR(64) NOT NULL, 
-	exchange VARCHAR(16) NOT NULL, 
-	datetime TIMESTAMP WITH TIME ZONE NOT NULL, 
-	last_price FLOAT NOT NULL, 
-	last_volume FLOAT NOT NULL, 
-	limit_up FLOAT NOT NULL, 
-	limit_down FLOAT NOT NULL, 
-	open_price FLOAT NOT NULL, 
-	high_price FLOAT NOT NULL, 
-	low_price FLOAT NOT NULL, 
-	pre_close FLOAT NOT NULL, 
-	volume FLOAT NOT NULL, 
-	turnover FLOAT NOT NULL, 
-	open_interest FLOAT NOT NULL, 
-	bid_price_1 FLOAT NOT NULL, 
-	bid_price_2 FLOAT NOT NULL, 
-	bid_price_3 FLOAT NOT NULL, 
-	bid_price_4 FLOAT NOT NULL, 
-	bid_price_5 FLOAT NOT NULL, 
-	ask_price_1 FLOAT NOT NULL, 
-	ask_price_2 FLOAT NOT NULL, 
-	ask_price_3 FLOAT NOT NULL, 
-	ask_price_4 FLOAT NOT NULL, 
-	ask_price_5 FLOAT NOT NULL, 
-	bid_volume_1 FLOAT NOT NULL, 
-	bid_volume_2 FLOAT NOT NULL, 
-	bid_volume_3 FLOAT NOT NULL, 
-	bid_volume_4 FLOAT NOT NULL, 
-	bid_volume_5 FLOAT NOT NULL, 
-	ask_volume_1 FLOAT NOT NULL, 
-	ask_volume_2 FLOAT NOT NULL, 
-	ask_volume_3 FLOAT NOT NULL, 
-	ask_volume_4 FLOAT NOT NULL, 
-	ask_volume_5 FLOAT NOT NULL, 
-	created_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	updated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, 
-	PRIMARY KEY (id), 
-	CONSTRAINT uq_ticks_instrument_datetime UNIQUE (instrument_key, datetime)
-);
-COMMENT ON COLUMN ticks.gateway_name IS '数据来源网关';
-COMMENT ON COLUMN ticks.instrument_key IS '合约键，例如 rb2410.SHFE';
-COMMENT ON COLUMN ticks.symbol IS '合约代码（冗余列）';
-COMMENT ON COLUMN ticks.exchange IS '交易所代码（冗余列）';
-COMMENT ON COLUMN ticks.datetime IS 'Tick 时间（UTC）';
-COMMENT ON COLUMN ticks.created_at IS '创建时间';
-COMMENT ON COLUMN ticks.updated_at IS '更新时间';
 
 CREATE TABLE IF NOT EXISTS trades (
 	id SERIAL NOT NULL, 

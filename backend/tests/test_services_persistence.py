@@ -55,7 +55,7 @@ def make_order(order_id: str = "0001", *, status: Status = Status.NOTTRADED) -> 
     return OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         type=OrderType.LIMIT,
         direction=Direction.LONG,
@@ -72,7 +72,7 @@ def make_trade() -> TradeData:
     return TradeData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0001",
         trade_id="T001",
         direction=Direction.LONG,
@@ -87,7 +87,7 @@ def make_position() -> PositionData:
     return PositionData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         volume=10,
         frozen=2,
@@ -110,13 +110,13 @@ def make_contract() -> ContractData:
     return ContractData(
         gateway_name="FAKE",
         symbol="IO2412",
-        exchange=Exchange.CFFEX,
+        exchange=Exchange.CCFX,
         name="IO2412-C-4000",
         product=Product.OPTION,
         size=300,
         pricetick=0.2,
         option_strike=4000,
-        option_underlying_key="IF2412.CFFEX",
+        option_underlying_key="IF2412.CCFX",
         option_type=OptionType.CALL,
     )
 
@@ -125,7 +125,7 @@ def make_quote() -> QuoteData:
     return QuoteData(
         gateway_name="FAKE",
         symbol="IO2412",
-        exchange=Exchange.CFFEX,
+        exchange=Exchange.CCFX,
         quote_id="Q001",
         bid_price=3900,
         bid_volume=2,
@@ -207,9 +207,9 @@ async def test_all_control_events_are_persisted(
     await persistence.flush()
 
     async with session_factory() as session:
-        assert await get_position(session, "FAKE.rb2410.SHFE.LONG") == position
+        assert await get_position(session, "FAKE.rb2410.XSGE.LONG") == position
         assert await get_account(session, "FAKE.ACC001") == account
-        assert await get_contract(session, "IO2412.CFFEX") == contract
+        assert await get_contract(session, "IO2412.CCFX") == contract
         assert await get_quote(session, "FAKE.Q001") == quote
 
 

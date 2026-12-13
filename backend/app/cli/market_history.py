@@ -1,25 +1,26 @@
-"""行情导入命令行（增量）：把数据源的数据写进 PostgreSQL 的 ``bars`` / ``ticks``。
+"""行情导入命令行：把数据源的数据写进行情库（Parquet + DuckDB）的 delta 区。
 
-为什么先用 CLI 而不是 HTTP：历史回填是长任务，当前没有任务队列；
-CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（入库幂等），
+为什么用 CLI 而不是 HTTP：历史回填是长任务，当前没有任务队列；
+CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（按天幂等），
 也不需要为长任务在 API 进程里自造任务表。
+
+导入只写 ``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``；把 delta 并回
+``ts_major`` 是另一件事（``python scripts/merge_delta.py`` / 见 README）。
 
 用法::
 
     # 本地 CSV（零依赖）
     python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \\
-        --symbol rb2410 --exchange SHFE --interval 1m
+        --symbol rb2410 --exchange XSGE --interval 1m
 
     # TuShare（需要 TUSHARE_TOKEN）
     python -m app.cli.market_history sync --source tushare \\
-        --symbols rb2410 --exchange SHFE --interval 1m \\
+        --symbols rb2410 --exchange XSGE --interval 1m \\
         --start 2025-01-01 --end 2025-02-01
 
     # 迅投研（XT_USERNAME=client 或 XT_USERNAME/XT_PASSWORD）
     python -m app.cli.market_history sync --source xt \\
-        --symbols rb2410 --exchange SHFE --interval 1m --start 2025-01-01
-
-``sync`` 默认按已入库的最后一条 K 线增量续跑；``--no-resume`` 强制从 ``--start`` 重拉。
+        --symbols rb2410 --exchange XSGE --interval 1m --start 2025-01-01
 """
 
 from __future__ import annotations
@@ -28,13 +29,12 @@ import argparse
 import asyncio
 import logging
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.core.config import get_settings
-from app.core.database import SessionLocal, dispose_engine
 from app.core.exceptions import AppException
 from app.domain.enums import Exchange, Interval
 from app.domain.market import HistoryRequest
@@ -42,26 +42,26 @@ from app.integrations.datafeed import DataFeed
 from app.integrations.datafeeds import CsvDataFeed, TushareDataFeed, XtDataFeed
 from app.integrations.datafeeds.common import ensure_aware, parse_datetime
 from app.services.history.ingest import HistoryIngestService, SyncReport
+from app.services.market_store import MarketStore
 
 __all__ = ["build_parser", "main", "run_import_csv", "run_sync"]
 
-SessionFactory = Callable[[], Any]
-
-_INTERVAL_CHOICES = [interval.value for interval in Interval if interval is not Interval.TICK]
+#: 行情库只有这两种周期；小时线由 1m 聚合得到，不在入库链路里生成。
+_INTERVAL_CHOICES = [Interval.MINUTE.value, Interval.DAILY.value]
 
 
 def build_parser() -> argparse.ArgumentParser:
     """构造命令行解析器（独立函数便于测试参数）。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.cli.market_history",
-        description="行情增量导入：CSV / TuShare / 迅投研（1m 全历史走 export_parquet.py）",
+        description="行情增量导入：CSV / TuShare / 迅投研 → Parquet 行情库 delta 区",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     import_csv = subparsers.add_parser("import-csv", help="从本地 CSV 导入")
     import_csv.add_argument("--file", required=True, help="CSV 文件路径")
     import_csv.add_argument("--symbol", required=True, help="合约代码，例如 rb2410")
-    import_csv.add_argument("--exchange", required=True, help="交易所代码，例如 SHFE")
+    import_csv.add_argument("--exchange", required=True, help="交易所的 ISO 10383 MIC，例如 XSGE")
     import_csv.add_argument(
         "--interval",
         default=Interval.MINUTE.value,
@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--kind",
         default="bar",
         choices=["bar", "tick"],
-        help="导入类型，默认 bar",
+        help="导入类型，默认 bar（tick 落盘暂未实现，会明确报错）",
     )
     import_csv.add_argument("--timezone", default=None, help="CSV 时间列时区，默认取配置")
     import_csv.add_argument("--start", default=None, help="起始时间（含），可省略")
@@ -81,20 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
     sync = subparsers.add_parser("sync", help="从网络数据源同步 K 线")
     sync.add_argument("--source", required=True, choices=["tushare", "xt"], help="数据源")
     sync.add_argument("--symbols", required=True, help="逗号分隔的合约代码")
-    sync.add_argument("--exchange", required=True, help="交易所代码，例如 SHFE")
+    sync.add_argument("--exchange", required=True, help="交易所的 ISO 10383 MIC，例如 XSGE")
     sync.add_argument(
         "--interval",
         default=Interval.MINUTE.value,
         choices=_INTERVAL_CHOICES,
-        help="K 线周期",
+        help="K 线周期（行情库只有 1m / d）",
     )
     sync.add_argument("--start", required=True, help="起始时间（含）")
     sync.add_argument("--end", default=None, help="结束时间（含），默认现在")
-    sync.add_argument(
-        "--no-resume",
-        action="store_true",
-        help="不按已入库水位续跑，强制从 --start 重拉",
-    )
 
     return parser
 
@@ -109,15 +104,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    """在同一个事件循环里执行命令并释放连接池。"""
     try:
         return await _dispatch(args)
     except AppException as exc:
-        # 配置错误 / 依赖缺失等可预期失败：给可读提示，不打印 traceback
+        # 配置错误 / 依赖缺失 / tick 未实现等可预期失败：给可读提示，不打印 traceback
         print(f"失败（{exc.code}）：{exc.message}", file=sys.stderr)
         return 2
-    finally:
-        await dispose_engine()
 
 
 async def _dispatch(args: argparse.Namespace) -> int:
@@ -134,7 +126,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
 async def run_import_csv(
     args: argparse.Namespace,
     *,
-    session_factory: SessionFactory | None = None,
+    market_store: MarketStore | None = None,
 ) -> int:
     """执行 CSV 导入并打印摘要。"""
     settings = get_settings()
@@ -155,17 +147,16 @@ async def run_import_csv(
         interval=interval,
     )
 
-    async with _session(session_factory) as session:
-        service = HistoryIngestService(session)
-        if args.kind == "tick":
-            result = await service.ingest_ticks(datafeed, request)
-        else:
-            result = await service.ingest_bars(datafeed, request)
+    service = HistoryIngestService(market_store or _default_store())
+    if args.kind == "tick":
+        result = await service.ingest_ticks(datafeed, request)
+    else:
+        result = await service.ingest_bars(datafeed, request)
 
     print(
         f"导入完成：{result.instrument_key} "
         f"{result.interval.value if result.interval else 'tick'} "
-        f"{result.fetched} 条（重复已忽略）"
+        f"{result.fetched} 条（写入 delta；同一天重导会覆盖当天）"
     )
     return 0
 
@@ -176,7 +167,7 @@ async def run_import_csv(
 async def run_sync(
     args: argparse.Namespace,
     *,
-    session_factory: SessionFactory | None = None,
+    market_store: MarketStore | None = None,
 ) -> int:
     """执行多合约同步并打印摘要；有失败合约时返回 1。"""
     settings = get_settings()
@@ -202,16 +193,15 @@ async def run_sync(
         if symbol.strip()
     ]
 
-    async with _session(session_factory) as session:
-        service = HistoryIngestService(session)
-        report = await service.sync_bars(datafeed, requests, resume=not args.no_resume)
+    service = HistoryIngestService(market_store or _default_store())
+    report = await service.sync_bars(datafeed, requests)
 
     _print_report(report)
     return 1 if report.failures else 0
 
 
 def _print_report(report: SyncReport) -> None:
-    print(f"同步完成：{len(report.results)} 个合约，共 {report.total_fetched} 条（重复已忽略）")
+    print(f"同步完成：{len(report.results)} 个合约，共 {report.total_fetched} 条（写入 delta）")
     for result in report.results:
         print(
             f"  {result.instrument_key} {result.fetched} 条 "
@@ -224,16 +214,16 @@ def _print_report(report: SyncReport) -> None:
 # ---------------------------------------------------------------------------- 工具
 
 
+def _default_store() -> MarketStore:
+    return MarketStore(get_settings().market_root)
+
+
 def _build_datafeed(source: str, settings: Any) -> DataFeed:
     if source == "tushare":
         return TushareDataFeed(calls_per_minute=settings.tushare_calls_per_minute)
     if source == "xt":
         return XtDataFeed()
     raise SystemExit(f"未知数据源：{source}")
-
-
-def _session(factory: SessionFactory | None) -> Any:
-    return (factory or SessionLocal)()
 
 
 def _parse_exchange(text: str) -> Exchange:
@@ -260,4 +250,3 @@ def _fmt(value: datetime | None) -> str:
 
 if __name__ == "__main__":  # pragma: no cover - 入口
     raise SystemExit(main())
-

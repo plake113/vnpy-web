@@ -11,7 +11,6 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY schema.sql ./
 COPY app ./app
-COPY scripts ./scripts
 
 RUN pip install --upgrade pip && pip install .
 
@@ -23,5 +22,6 @@ USER appuser
 
 EXPOSE 8000
 
-# 启动前按 schema.sql 建表（幂等），结构定义只有这一份
-CMD ["sh", "-c", "python scripts/init_db.py && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+# 启动前按 schema.sql 建表（幂等），结构定义只有这一份。
+# 建库入口在 app.cli 里（同属本包），镜像不需要拷贝 scripts/。
+CMD ["sh", "-c", "python -m app.cli.db && uvicorn app.main:app --host 0.0.0.0 --port 8000"]

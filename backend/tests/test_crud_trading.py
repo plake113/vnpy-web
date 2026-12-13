@@ -61,7 +61,7 @@ def make_contract(**overrides: object) -> ContractData:
     values: dict[str, object] = {
         "gateway_name": "FAKE",
         "symbol": "IO2412",
-        "exchange": Exchange.CFFEX,
+        "exchange": Exchange.CCFX,
         "name": "IO2412-C-4000",
         "product": Product.OPTION,
         "size": 300,
@@ -72,7 +72,7 @@ def make_contract(**overrides: object) -> ContractData:
         "net_position": False,
         "history_data": True,
         "option_strike": 4000,
-        "option_underlying_key": "IF2412.CFFEX",
+        "option_underlying_key": "IF2412.CCFX",
         "option_type": OptionType.CALL,
         "option_listed": dt(day=1),
         "option_expiry": dt(day=30),
@@ -87,7 +87,7 @@ def make_order(**overrides: object) -> OrderData:
     values: dict[str, object] = {
         "gateway_name": "FAKE",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "order_id": "0001",
         "type": OrderType.LIMIT,
         "direction": Direction.LONG,
@@ -107,7 +107,7 @@ def make_trade(**overrides: object) -> TradeData:
     values: dict[str, object] = {
         "gateway_name": "FAKE",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "order_id": "0001",
         "trade_id": "T001",
         "direction": Direction.LONG,
@@ -124,7 +124,7 @@ def make_position(**overrides: object) -> PositionData:
     values: dict[str, object] = {
         "gateway_name": "FAKE",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "direction": Direction.LONG,
         "volume": 10,
         "frozen": 2,
@@ -151,7 +151,7 @@ def make_quote(**overrides: object) -> QuoteData:
     values: dict[str, object] = {
         "gateway_name": "FAKE",
         "symbol": "IO2412",
-        "exchange": Exchange.CFFEX,
+        "exchange": Exchange.CCFX,
         "quote_id": "Q001",
         "bid_price": 3900,
         "bid_volume": 2,
@@ -172,13 +172,13 @@ async def test_contract_roundtrip_and_upsert(db_session: AsyncSession) -> None:
 
     await save_contracts(db_session, [contract])
 
-    loaded = await get_contract(db_session, "IO2412.CFFEX")
+    loaded = await get_contract(db_session, "IO2412.CCFX")
     assert loaded == contract
 
     updated = replace(contract, name="IO2412-C-4100", pricetick=0.4)
     await save_contracts(db_session, [updated])
 
-    reloaded = await get_contract(db_session, "IO2412.CFFEX")
+    reloaded = await get_contract(db_session, "IO2412.CCFX")
     assert reloaded is not None
     assert reloaded.name == "IO2412-C-4100"
     assert reloaded.pricetick == 0.4
@@ -190,7 +190,7 @@ async def test_contract_optional_fields_and_naive_time_rejection(
 ) -> None:
     plain = make_contract(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         product=Product.FUTURES,
         option_strike=None,
         option_underlying_key=None,
@@ -202,7 +202,7 @@ async def test_contract_optional_fields_and_naive_time_rejection(
         max_volume=None,
     )
     await save_contracts(db_session, [plain])
-    assert await get_contract(db_session, "rb2410.SHFE") == plain
+    assert await get_contract(db_session, "rb2410.XSGE") == plain
 
     naive = make_contract(option_listed=datetime(2024, 1, 1))
     with pytest.raises(ValueError, match="带时区"):
@@ -246,13 +246,13 @@ async def test_load_orders_filters_by_instrument_and_active(
                 order_id="0003",
                 status=Status.SUBMITTING,
                 symbol="IF2412",
-                exchange=Exchange.CFFEX,
+                exchange=Exchange.CCFX,
             ),
         ],
     )
 
-    rub_bars = await load_orders(db_session, instrument_key="rb2410.SHFE")
-    active_rub = await load_orders(db_session, instrument_key="rb2410.SHFE", active_only=True)
+    rub_bars = await load_orders(db_session, instrument_key="rb2410.XSGE")
+    active_rub = await load_orders(db_session, instrument_key="rb2410.XSGE", active_only=True)
     all_active = await load_orders(db_session, active_only=True)
 
     assert [order.order_key for order in rub_bars] == ["FAKE.0001", "FAKE.0002"]
@@ -276,12 +276,12 @@ async def test_trade_insert_is_ignored_on_duplicate_key(
 async def test_position_upsert_latest_snapshot(db_session: AsyncSession) -> None:
     position = make_position()
     await save_positions(db_session, [position])
-    assert await get_position(db_session, "FAKE.rb2410.SHFE.LONG") == position
+    assert await get_position(db_session, "FAKE.rb2410.XSGE.LONG") == position
 
     updated = replace(position, volume=3, frozen=0)
     await save_positions(db_session, [updated])
 
-    reloaded = await get_position(db_session, "FAKE.rb2410.SHFE.LONG")
+    reloaded = await get_position(db_session, "FAKE.rb2410.XSGE.LONG")
     assert reloaded is not None
     assert reloaded.volume == 3
     assert len(await load_positions(db_session)) == 1
@@ -349,9 +349,9 @@ async def test_unknown_keys_return_none_and_empty_saves_are_noops(
     await save_accounts(db_session, [])
     await save_quotes(db_session, [])
 
-    assert await get_contract(db_session, "none.CFFEX") is None
+    assert await get_contract(db_session, "none.CCFX") is None
     assert await get_order(db_session, "none.1") is None
     assert await get_trade(db_session, "none.1") is None
-    assert await get_position(db_session, "none.CFFEX.LONG") is None
+    assert await get_position(db_session, "none.CCFX.LONG") is None
     assert await get_account(db_session, "none.ACC") is None
     assert await get_quote(db_session, "none.Q") is None

@@ -1,0 +1,815 @@
+﻿"""行情库（Parquet + DuckDB）的唯一入口：读历史、写增量、合并。
+
+**为什么不再用 PostgreSQL 存行情**：1 分钟全历史是 48 亿行 / 50 GB 量级，按月分区的
+``bars`` 只能靠逐行 ``INSERT`` / ``COPY`` 维护 B-tree，查询还得扫宽表；同样的数据放
+Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` 统计裁剪，实测最近窗口
+约 0.3 秒。代价是**没有事务、没有行级更新**——所以写入只走「整块落盘 + 原子替换」，
+不提供 UPDATE。
+
+布局（``Settings.market_root``，默认 ``D:/data/market``）::
+
+    {root}/1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线，文件内按 (ts, symbol)
+    {root}/1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区，待 merge 并回 ts_major
+    {root}/d/ts_major/data.parquet                       # 日线单文件，ts 为交易日 00:00 UTC
+    {root}/d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
+    {root}/_meta/{schema.json, month=YYYY-MM.json}       # 数据集自带的行数 / 时间范围
+
+约定：
+
+- **时间全 UTC**：Parquet 的 ``ts`` 列是 naive TIMESTAMP，语义是 UTC 墙钟。查询时把
+  aware 时间转成 naive UTC 再比较——用 ``TIMESTAMPTZ`` 会让 DuckDB 逐行 cast，
+  row group 统计裁剪直接失效（实测一分钟横截面 55 秒 → 0.05 秒）；
+- **区间半开**：``[start, end)``。左闭右开才让「按天 / 按月切片」不重不漏，
+  ``/api/v1/market/bars`` 的 ``end`` 因此是**不含**的（见 README）；
+- **按月份挑文件**：不把 ``year=*`` 全量交给 DuckDB 再 ``WHERE`` 过滤——那样它仍会打开
+  273 个文件；这里先按时间区间算出候选月文件列表，再作为参数传给 ``read_parquet``；
+- **mic 只在 Parquet 里**：``1m`` / ``d`` 都带 ``mic`` 列（ISO 10383），查询不 JOIN
+  主数据表，跨交易所同名代码（``000001.XSHG`` / ``000001.XSHE``）也能区分；
+- **不缓存查询结果**：``MarketStore`` 只缓存证券主数据（``instruments``，万级以内），
+  行情按需读盘，避免 50 GB 数据集的内存驻留。
+
+并发：DuckDB 的调用是**阻塞**的，本模块因此同步实现；service 层用
+``asyncio.to_thread`` 包一层，不在事件循环里直接跑。连接本身不是线程安全的，
+所有调用在模块内用一把 ``threading.Lock`` 串行化。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import duckdb
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.domain.enums import Exchange, Interval
+from app.domain.market import BarData
+from app.domain.symbols import parse_instrument_key
+from app.models.market_data import InstrumentRecord
+from app.utils.timezone import to_utc
+
+__all__ = ["BarOverview", "MarketStore", "MergeReport"]
+
+logger = logging.getLogger(__name__)
+
+#: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``。
+_MINUTE_COLUMNS: tuple[str, ...] = (
+    "mic",
+    "symbol",
+    "ts",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+)
+_DAILY_COLUMNS: tuple[str, ...] = (*_MINUTE_COLUMNS, "bar_count")
+
+#: 行情库只保存这两种周期；``Interval.HOUR`` / ``WEEKLY`` / ``TICK`` 没有对应布局。
+_LAYOUTS: dict[Interval, str] = {
+    Interval.MINUTE: "1m",
+    Interval.DAILY: "d",
+}
+
+#: 合并时写临时文件的后缀；``*.parquet`` 的 glob 不会匹配到它。
+_TMP_SUFFIX = ".parquet.tmp"
+
+#: ``symbol_year`` 分桶布局的桶键长度（与 ``scripts/build_symbol_layout.py`` 一致）。
+_BUCKET_CHARS = 2
+
+#: 跨度超过这么多个月就走 symbol 布局；短跨度走 ts_major（月份裁剪更快）。
+_SYMBOL_LAYOUT_MONTHS = 3
+
+
+def _months_spanned(start: datetime, end: datetime) -> int:
+    """闭区间跨了多少个自然月（1 号到 2 号 = 1）。"""
+    return (end.year - start.year) * 12 + (end.month - start.month) + 1
+
+
+@dataclass(frozen=True, slots=True)
+class BarOverview:
+    """行情库的月份级概览。
+
+    ``month`` 是 ``YYYY-MM``；日线只有一条，``month`` 固定为 ``"d"``。
+    ``rows`` / ``first_ts`` / ``last_ts`` 全部来自 ``_meta``（见 :meth:`MarketStore.overview`）。
+    """
+
+    month: str
+    rows: int
+    first_ts: datetime
+    last_ts: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MergeReport:
+    """一次 delta 合并的结果 / 计划。
+
+    :param month: 被合并的月份（``YYYY-MM``）或 ``"d"``（日线）
+    :param dry_run: ``True`` 表示只计算、没写盘
+    :param target: 合并目标 Parquet 文件
+    :param delta_files: 参与本次合并的 delta 文件
+    :param delta_rows: delta 行数
+    :param merged_rows: 合并后目标文件的行数（``dry_run`` 时为预计值）
+    """
+
+    month: str
+    dry_run: bool
+    target: Path
+    delta_files: tuple[Path, ...]
+    delta_rows: int
+    merged_rows: int
+
+
+class MarketStore:
+    """Parquet 行情库的读写入口（进程内单例，见 ``app.api.deps.get_market_store``）。
+
+    :param market_root: 行情库根目录（``Settings.market_root``）
+    :param threads: DuckDB 线程数；查询本身的并行度
+    :param memory_limit: DuckDB 内存上限（超出后落临时文件）
+    :param timeout_s: 单次查询的超时秒数；超时通过 ``conn.interrupt()`` 中断
+    """
+
+    def __init__(
+        self,
+        market_root: Path,
+        *,
+        threads: int = 4,
+        memory_limit: str = "2GB",
+        merge_memory_limit: str = "8GB",
+        timeout_s: float = 5.0,
+    ) -> None:
+        self._root = Path(market_root)
+        self._timeout_s = timeout_s
+        self._lock = threading.RLock()  # 可重入：merge 内部会调用同样取锁的 _query
+        self._memory_limit = memory_limit
+        self._merge_memory_limit = merge_memory_limit
+        self._conn = duckdb.connect()
+        # 时间列是 naive UTC；会话时区固定 UTC，避免 timestamptz 转换带来的隐式偏移。
+        self._conn.execute("SET TimeZone='UTC'")
+        self._conn.execute(f"SET threads={int(threads)}")
+        self._conn.execute(f"SET memory_limit='{memory_limit}'")
+        # DuckDB 默认把溢写文件放在进程 CWD 的 .tmp/（实测一次全历史查询可溢出 GB 级），
+        # 落到仓库里既脏又不会被 .gitignore 收走；改放系统临时目录下的专属子目录。
+        self._temp_dir = Path(tempfile.gettempdir()) / "vnpy-market-duckdb"
+        self._temp_dir.mkdir(parents=True, exist_ok=True)
+        self._conn.execute(f"SET temp_directory='{_sql_path(self._temp_dir)}'")
+        self._instruments: list[InstrumentRecord] = []
+
+    # ------------------------------------------------------------------ 生命周期
+
+    def close(self) -> None:
+        """关闭 DuckDB 连接（进程退出 / 测试清理用）。"""
+        with self._lock:
+            self._conn.close()
+
+    # ------------------------------------------------------------------ 读：K 线
+
+    def bars(
+        self,
+        instrument_key: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[BarData]:
+        """查单个标的的 K 线，区间 **``[start, end)``**，按时间升序。
+
+        :param instrument_key: 合约键，例如 ``rb2410.XSGE``
+        :param interval: ``Interval.MINUTE``（读 ``1m/ts_major``）或
+            ``Interval.DAILY``（读 ``d/ts_major``）
+        :param limit: 最多返回几根；``None`` 表示区间内全部
+        :raises ValueError: 合约键非法、时间不是 aware、周期没有对应布局
+        """
+        symbol, exchange = parse_instrument_key(instrument_key)
+        self._layout(interval)
+        start_utc = to_utc(start)
+        end_utc = to_utc(end)
+        if start_utc >= end_utc:
+            return []
+
+        files = self._bar_files(symbol, exchange.value, interval, start_utc, end_utc)
+        if not files:
+            return []
+
+        sql = (
+            "SELECT ts, open, high, low, close, volume, amount"
+            " FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
+            " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)"
+            " ORDER BY ts"
+        )
+        params: list[Any] = [
+            files,
+            symbol,
+            exchange.value,
+            _naive_utc(start_utc),
+            _naive_utc(end_utc),
+        ]
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([int(limit), int(offset)])
+        elif offset:
+            sql += " OFFSET ?"
+            params.append(int(offset))
+
+        return [
+            _row_to_bar(row, symbol, exchange, interval) for row in self._query(sql, params)
+        ]
+
+    def _bar_files(
+        self,
+        symbol: str,
+        mic: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+    ) -> list[str]:
+        """单标的查询该读哪些文件：短跨度走月份文件，长跨度走 ``symbol_year`` 分桶。
+
+        分桶布局文件内按 ``(symbol, ts)`` 排序，单标的可裁到 1 个 row group（实测 20 年
+        0.13 秒 vs ``ts_major`` 的 11 秒）；短跨度靠月份裁剪更快（最近 240 根约 0.1 秒）。
+        **覆盖不完整时不切布局**——静默返回半份数据比慢一点更糟。
+        """
+        files = self._files_between(interval, start, end)
+        long_range = _months_spanned(start, end) > _SYMBOL_LAYOUT_MONTHS
+        if interval is Interval.MINUTE and long_range:
+            symbol_files = self._symbol_files_between(mic, symbol, start, end)
+            expected = (end - timedelta(microseconds=1)).year - start.year + 1
+            if len(symbol_files) == expected:
+                files = symbol_files
+        return files
+
+    def count_bars(
+        self,
+        instrument_key: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+    ) -> int:
+        """区间内的 K 线根数（分页用的精确 ``total``）。
+
+        只读 ``count(*)``：DuckDB 靠 row group 统计裁剪，实测 20 年也只要约 0.13 秒，
+        比「取回全部行再 ``len()``」便宜三个数量级。
+        """
+        symbol, exchange = parse_instrument_key(instrument_key)
+        self._layout(interval)
+        start_utc = to_utc(start)
+        end_utc = to_utc(end)
+        if start_utc >= end_utc:
+            return 0
+
+        files = self._bar_files(symbol, exchange.value, interval, start_utc, end_utc)
+        if not files:
+            return 0
+
+        rows = self._query(
+            "SELECT count(*) FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
+            " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)",
+            [files, symbol, exchange.value, _naive_utc(start_utc), _naive_utc(end_utc)],
+        )
+        return int(rows[0][0]) if rows else 0
+
+    def cross_section(
+        self,
+        moment: datetime,
+        *,
+        interval: Interval = Interval.MINUTE,
+        limit: int | None = None,
+    ) -> list[BarData]:
+        """某一时刻的**全市场**横截面（跨 mic），按 ``symbol`` 升序。
+
+        分钟线的 ``moment`` 必须是整分钟（``ts`` 精确比较）；日线取交易日
+        ``00:00 UTC``。区间外 / 非交易时点返回空列表。
+
+        :raises ValueError: 时间不是 aware、周期没有对应布局
+        """
+        self._layout(interval)
+        moment_utc = to_utc(moment)
+        files = self._files_between(interval, moment_utc, moment_utc + timedelta(minutes=1))
+        if not files:
+            return []
+
+        sql = (
+            "SELECT mic, symbol, open, high, low, close, volume, amount"
+            " FROM read_parquet(?) WHERE ts = CAST(? AS TIMESTAMP) ORDER BY symbol"
+        )
+        params: list[Any] = [files, _naive_utc(moment_utc)]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+
+        return [
+            _row_to_bar(row[2:], row[1], Exchange(row[0]), interval, moment=moment_utc)
+            for row in self._query(sql, params)
+        ]
+
+    # ------------------------------------------------------------------ 读：概览
+
+    def overview(self) -> list[BarOverview]:
+        """月份级概览：读 ``_meta/month=YYYY-MM.json``，日线单独一条 ``month="d"``。
+
+        ``_meta`` 是数据集生成时算好的（``scripts/build_meta.py``），
+        这里只汇总、不扫数据——48 亿行扫一遍要好几分钟。日线没有月份文件，
+        用 Parquet 的行级元数据（``sum(row_group_num_rows)`` + ``ts`` 的统计值）现算。
+        """
+        meta_dir = self._root / "_meta"
+        items: list[BarOverview] = []
+        if meta_dir.is_dir():
+            for path in sorted(meta_dir.glob("month=*.json")):
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                items.append(
+                    BarOverview(
+                        month=str(payload["month"]),
+                        rows=int(payload["rows"]),
+                        first_ts=_parse_meta_ts(payload["first_ts"]),
+                        last_ts=_parse_meta_ts(payload["last_ts"]),
+                    )
+                )
+
+        daily = self._daily_overview()
+        if daily is not None:
+            items.append(daily)
+
+        return items
+
+    # ------------------------------------------------------------------ 读：证券主数据
+
+    def instruments(self) -> list[InstrumentRecord]:
+        """已缓存的证券主数据；没加载过时返回空列表（先调 :meth:`refresh_instruments`）。"""
+        return list(self._instruments)
+
+    async def refresh_instruments(
+        self, session: AsyncSession | None = None
+    ) -> list[InstrumentRecord]:
+        """从 PostgreSQL 读一次 ``instruments`` 全表并缓存。
+
+        :param session: 复用调用方的会话（测试 / CLI）；``None`` 时自建一个短会话
+
+        主数据是万级以内的小表，缓存后行情查询完全不碰 PostgreSQL——这也是
+        「行情数据链与 ORM 解耦」的落点：Web API 只读 Parquet，主数据只用于标的元信息。
+        """
+        if session is not None:
+            self._instruments = await _load_instruments(session)
+        else:
+            # 延迟导入：store 不依赖 Web 组合根，CLI / 脚本可以用自建会话
+            from app.core.database import SessionLocal
+
+            async with SessionLocal() as own_session:
+                self._instruments = await _load_instruments(own_session)
+
+        return list(self._instruments)
+
+    # ------------------------------------------------------------------ 写：增量
+
+    def append_delta(self, rows: Sequence[BarData], *, interval: Interval) -> int:
+        """把一批 K 线写进 ``_delta/{1m|d}/date=YYYY-MM-DD/``，返回写入行数。
+
+        **按数据日期分区**：一批数据可能跨天，按 ``ts`` 的 UTC 日期分组，每天一个目录、
+        一个 part 文件。**同一天重复导入先删当天目录**（幂等）：行情是不可变数据，
+        重导同一天视为覆盖，不做逐行去重。
+
+        :returns: 写入文件的**总行数**（等于 ``len(rows)``）
+        :raises ValueError: 周期没有对应布局、K 线没带周期 / 周期不符、时间不是 aware
+        """
+        self._layout(interval)
+        if not rows:
+            return 0
+
+        groups: dict[date, list[BarData]] = {}
+        for bar in rows:
+            if bar.interval is not None and bar.interval is not interval:
+                raise ValueError(
+                    f"K 线周期 {bar.interval.value} 与写入周期 {interval.value} 不符"
+                )
+            groups.setdefault(to_utc(bar.datetime).date(), []).append(bar)
+
+        written = 0
+        for day, day_rows in sorted(groups.items()):
+            directory = self._delta_dir(interval) / f"date={day.isoformat()}"
+            if directory.exists():
+                shutil.rmtree(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            part = directory / f"part-{uuid.uuid4().hex}.parquet"
+            written += self._write_part(interval, day_rows, part)
+
+        return written
+
+    # ------------------------------------------------------------------ 写：合并
+
+    def merge(self, month: str, *, dry_run: bool = False) -> MergeReport:
+        """把某个时间范围的 delta 并回 ``ts_major``，原子替换目标文件。
+
+        - ``month="YYYY-MM"``：合并 ``1m/_delta/date=YYYY-MM-*/part-*.parquet`` 到
+          ``1m/ts_major/year=YYYY/month=MM/data.parquet``；
+        - ``month="d"``：合并 ``d/_delta`` 的全部 part 到 ``d/ts_major/data.parquet``。
+
+        去重键是 ``(mic, symbol, ts)``，delta 优先（新数据覆盖旧值），输出按
+        ``(ts, symbol)`` 排序——与 ``ts_major`` 的布局约定一致。**先写 ``.tmp`` 再
+        ``os.replace``**，读者要么看到旧文件、要么看到新文件，不会看到半成品。
+
+        ``dry_run=True`` 只计算并返回 :class:`MergeReport`，不落盘。
+
+        delta 文件合并后**保留**：合并是幂等的（去重键保证重跑结果一致），保留才能让
+        「数据从哪来」可追溯；清理 delta 是另一件事，不在本方法职责内。
+
+        :raises ValueError: ``month`` 格式非法
+        """
+        interval, target, pattern = self._merge_target(month)
+        delta_files = tuple(sorted(self._delta_dir(interval).glob(pattern)))
+        delta_rows = self._count(delta_files) if delta_files else 0
+
+        if not delta_files:
+            return MergeReport(
+                month=month,
+                dry_run=dry_run,
+                target=target,
+                delta_files=(),
+                delta_rows=0,
+                merged_rows=self._count([target]) if target.is_file() else 0,
+            )
+
+        select_sql = _merge_select(
+            interval,
+            target if target.is_file() else None,
+            delta_files,
+        )
+
+        if dry_run:
+            with self._lock, self._guard(), self._merge_budget():
+                merged_rows = int(self._query(f"SELECT count(*) FROM ({select_sql})")[0][0])
+            return MergeReport(
+                month=month,
+                dry_run=True,
+                target=target,
+                delta_files=delta_files,
+                delta_rows=delta_rows,
+                merged_rows=merged_rows,
+            )
+
+        logger.info("合并行情 delta：%s → %s（%d 个 part）", month, target, len(delta_files))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + _TMP_SUFFIX)
+        if tmp.exists():
+            tmp.unlink()
+
+        columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
+        try:
+            with self._lock, self._guard(), self._merge_budget():
+                self._conn.execute(
+                    f"CREATE OR REPLACE TEMP VIEW _merge_source AS {select_sql}"
+                )
+                self._conn.execute(
+                    f"COPY (SELECT {columns} FROM _merge_source ORDER BY ts, symbol)"
+                    f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+        return MergeReport(
+            month=month,
+            dry_run=False,
+            target=target,
+            delta_files=delta_files,
+            delta_rows=delta_rows,
+            merged_rows=self._count([target]),
+        )
+
+    # ------------------------------------------------------------------ 内部：路径
+
+    @staticmethod
+    def _layout(interval: Interval) -> str:
+        """周期 → 目录名；没有布局的周期直接拒绝，不猜。"""
+        try:
+            return _LAYOUTS[interval]
+        except KeyError as exc:
+            raise ValueError(
+                f"行情库只有 1m 与 d 两种周期，不支持 {interval.value}"
+            ) from exc
+
+    def _ts_major_dir(self, interval: Interval) -> Path:
+        return self._root / self._layout(interval) / "ts_major"
+
+    def _delta_dir(self, interval: Interval) -> Path:
+        return self._root / self._layout(interval) / "_delta"
+
+    def _files_between(
+        self,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+    ) -> list[str]:
+        """``[start, end)`` 覆盖到的月文件（只返回真实存在的），用于路径裁剪。"""
+        if interval is Interval.DAILY:
+            path = self._ts_major_dir(interval) / "data.parquet"
+            return [str(path)] if path.is_file() else []
+
+        base = self._ts_major_dir(interval)
+        last = end - timedelta(microseconds=1) if end > start else start
+        files: list[str] = []
+        year, month = start.year, start.month
+        while (year, month) <= (last.year, last.month):
+            path = base / f"year={year:04d}" / f"month={month:02d}" / "data.parquet"
+            if path.is_file():
+                files.append(str(path))
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+        return files
+
+    def _symbol_files_between(
+        self,
+        mic: str,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+    ) -> list[str]:
+        """``symbol_year`` 分桶布局里覆盖 ``[start, end)`` 的文件（只返回存在的）。
+
+        桶键取代码前 ``_BUCKET_CHARS`` 位：一个标的一辈子只落在一个桶里，所以单标的
+        查询每年只读 1 个文件，且文件内按 ``(symbol, ts)`` 排序，可裁到 1 个 row group。
+        """
+        bucket = symbol[:_BUCKET_CHARS]
+        base = self._root / self._layout(Interval.MINUTE) / "symbol_year"
+        last = end - timedelta(microseconds=1) if end > start else start
+        files: list[str] = []
+        for year in range(start.year, last.year + 1):
+            path = base / f"year={year:04d}" / f"bucket={bucket}" / "data.parquet"
+            if path.is_file():
+                files.append(str(path))
+        return files
+
+    def _merge_target(self, month: str) -> tuple[Interval, Path, str]:
+        """``month`` → (周期, 目标文件, delta 目录的 date glob)。"""
+        if month == "d":
+            return (
+                Interval.DAILY,
+                self._ts_major_dir(Interval.DAILY) / "data.parquet",
+                "date=*/part-*.parquet",
+            )
+
+        year, mm = _parse_month(month)
+        target = (
+            self._ts_major_dir(Interval.MINUTE)
+            / f"year={year}"
+            / f"month={mm}"
+            / "data.parquet"
+        )
+        return Interval.MINUTE, target, f"date={year}-{mm}-*/part-*.parquet"
+
+    # ------------------------------------------------------------------ 内部：写盘
+
+    def _write_part(self, interval: Interval, rows: Sequence[BarData], dest: Path) -> int:
+        """把同一天的 K 线写成一个 Parquet part；返回行数。"""
+        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+        records = [_to_record(bar) for bar in rows]
+        if interval is Interval.DAILY:
+            # 日线多一列 bar_count（当日 1m 根数）：领域对象里没有，写 NULL 不编
+            records = [(*record, None) for record in records]
+
+        with self._lock, self._guard():
+            self._conn.execute(
+                "CREATE OR REPLACE TEMP TABLE _delta_rows ("
+                " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
+                " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
+                " volume BIGINT, amount DOUBLE, bar_count INTEGER)"
+            )
+            placeholders = ", ".join("?" for _ in columns)
+            self._conn.executemany(
+                f"INSERT INTO _delta_rows ({', '.join(columns)}) VALUES ({placeholders})",
+                records,
+            )
+            self._conn.execute(
+                f"COPY (SELECT {', '.join(columns)} FROM _delta_rows ORDER BY ts, symbol)"
+                f" TO '{_sql_path(dest)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            count_row = self._conn.execute("SELECT count(*) FROM _delta_rows").fetchone()
+            count = int(count_row[0]) if count_row else 0
+            self._conn.execute("DROP TABLE _delta_rows")
+
+        return count
+
+    def _daily_overview(self) -> BarOverview | None:
+        """日线的 ``month="d"`` 概览：用 Parquet 元数据算行数与时间范围。"""
+        path = self._ts_major_dir(Interval.DAILY) / "data.parquet"
+        if not path.is_file():
+            return None
+
+        row = self._query(
+            "SELECT sum(row_group_num_rows), min(stats_min), max(stats_max)"
+            " FROM parquet_metadata(?) WHERE path_in_schema = 'ts'",
+            [str(path)],
+        )[0]
+        rows, first, last = row
+        if rows and first and last:
+            return BarOverview(
+                month="d",
+                rows=int(rows),
+                first_ts=_parse_meta_ts(first),
+                last_ts=_parse_meta_ts(last),
+            )
+
+        # 统计值缺失（旧文件 / 写盘时禁用了统计）时退回实扫，宁可慢也不返回错数
+        fallback = self._query(
+            "SELECT count(*), min(ts), max(ts) FROM read_parquet(?)", [[str(path)]]
+        )[0]
+        if not fallback[0]:
+            return None
+        return BarOverview(
+            month="d",
+            rows=int(fallback[0]),
+            first_ts=_parse_meta_ts(fallback[1]),
+            last_ts=_parse_meta_ts(fallback[2]),
+        )
+
+    # ------------------------------------------------------------------ 内部：查询
+
+    def _query(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        """执行查询并返回全部行；超时由 ``conn.interrupt()`` 中断。"""
+        with self._lock, self._guard():
+            return self._conn.execute(sql, list(params)).fetchall()
+
+    def _count(self, files: Sequence[Path]) -> int:
+        if not files:
+            return 0
+        rows = self._query("SELECT count(*) FROM read_parquet(?)", [[str(p) for p in files]])
+        return int(rows[0][0])
+
+    @contextmanager
+    def _merge_budget(self) -> Iterator[None]:
+        """合并期间临时放宽资源上限。
+
+        4000 万行的「去重 + 按 ``(ts, symbol)`` 重排」在查询用的 2 GB 上限下会 OOM
+        （实测 2026-09 副本：`failed to allocate 16 MiB (1.8/1.8 GiB)`）。合并是运维动作、
+        不并发，所以临时提到 ``merge_memory_limit``，并关掉插入顺序保持（输出由 COPY 的
+        ``ORDER BY`` 决定，不依赖扫描顺序）。
+        """
+        self._conn.execute("SET preserve_insertion_order=false")
+        self._conn.execute(f"SET memory_limit='{self._merge_memory_limit}'")
+        try:
+            yield
+        finally:
+            self._conn.execute(f"SET memory_limit='{self._memory_limit}'")
+            self._conn.execute("SET preserve_insertion_order=true")
+
+    @contextmanager
+    def _guard(self) -> Iterator[None]:
+        """查询超时保护：``timeout_s`` 秒后调 ``conn.interrupt()``。
+
+        计时器在锁**内**启动，因此只会打断本次查询，不会误伤别的线程。
+        """
+        timer = threading.Timer(self._timeout_s, self._conn.interrupt)
+        timer.start()
+        try:
+            yield
+        except duckdb.InterruptException as exc:
+            raise TimeoutError(
+                f"DuckDB 查询超过 {self._timeout_s}s，已中断（缩小时间区间或提高 timeout_s）"
+            ) from exc
+        finally:
+            timer.cancel()
+
+
+# ---------------------------------------------------------------------------- 模块级工具
+
+
+async def _load_instruments(session: AsyncSession) -> list[InstrumentRecord]:
+    """读全表 ``instruments``，按 ``(mic, symbol)`` 排序。"""
+    result = await session.execute(
+        select(InstrumentRecord).order_by(InstrumentRecord.mic, InstrumentRecord.symbol)
+    )
+    return list(result.scalars().all())
+
+
+def _merge_select(
+    interval: Interval,
+    base: Path | None,
+    delta_files: Sequence[Path],
+) -> str:
+    """生成「delta 覆盖 base」的去重查询（不含 ORDER BY）。
+
+    去重键是 ``(mic, symbol, ts)``；同一根 K 线同时出现在 base 与 delta 时取 delta
+    （``_src`` 大的赢）。这里把路径**内联**进 SQL：``CREATE VIEW ... AS`` 不接受参数绑定，
+    而路径全部来自本模块自己的目录遍历（非用户输入），转义后内联是安全的。
+    """
+    columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
+    sources: list[str] = []
+    if base is not None:
+        sources.append(f"SELECT {columns}, 0 AS _src FROM {_parquet_list([base])}")
+    for path in delta_files:
+        sources.append(f"SELECT {columns}, 1 AS _src FROM {_parquet_list([path])}")
+
+    union = " UNION ALL ".join(sources)
+    return (
+        f"SELECT {columns} FROM ("
+        f"  SELECT {columns},"
+        "    row_number() OVER (PARTITION BY mic, symbol, ts ORDER BY _src DESC) AS _rn"
+        f"  FROM ({union})"
+        ") WHERE _rn = 1"
+    )
+
+
+def _parquet_list(files: Sequence[Path]) -> str:
+    """``read_parquet(['a', 'b'])``：显式给文件列表，不依赖目录 glob。"""
+    if not files:
+        raise ValueError("read_parquet 至少要有一个文件")
+    return "read_parquet([" + ", ".join(f"'{_sql_path(path)}'" for path in files) + "])"
+
+
+def _row_to_bar(
+    row: Sequence[Any],
+    symbol: str,
+    exchange: Exchange,
+    interval: Interval,
+    *,
+    moment: datetime | None = None,
+) -> BarData:
+    """``(ts, open, high, low, close, volume, amount)`` → :class:`BarData`。
+
+    ``moment`` 用于横截面查询（那一行没有回读 ``ts``，时间是查询参数本身）。
+    Parquet 里没有网关名与持仓量：前者不是行情的属性（数据来自文件而非网关），
+    后者只对期货有意义，这里按空 / 0 返回。
+    """
+    if moment is None:
+        ts, open_price, high_price, low_price, close_price, volume, amount = row
+        moment = _parse_meta_ts(ts)
+    else:
+        open_price, high_price, low_price, close_price, volume, amount = row
+
+    return BarData(
+        gateway_name="",
+        symbol=symbol,
+        exchange=exchange,
+        datetime=moment,
+        interval=interval,
+        volume=float(volume),
+        turnover=float(amount),
+        open_interest=0.0,
+        open_price=float(open_price),
+        high_price=float(high_price),
+        low_price=float(low_price),
+        close_price=float(close_price),
+    )
+
+
+def _to_record(bar: BarData) -> tuple[Any, ...]:
+    """``BarData`` → delta 行的列值（顺序见 ``_MINUTE_COLUMNS`` / ``_DAILY_COLUMNS``）。
+
+    ``volume`` 收敛成整数（股 / 份没有小数，Parquet 列是 BIGINT）；日线的
+    ``bar_count``（当日 1m 根数）领域对象里没有，写 NULL——不知道就留空，不编。
+    """
+    return (
+        bar.exchange.value,
+        bar.symbol,
+        _naive_utc(to_utc(bar.datetime)),
+        float(bar.open_price),
+        float(bar.high_price),
+        float(bar.low_price),
+        float(bar.close_price),
+        int(bar.volume),
+        float(bar.turnover),
+    )
+
+
+def _parse_month(month: str) -> tuple[str, str]:
+    """``"YYYY-MM"`` → ``("YYYY", "MM")``；格式不对直接拒绝。"""
+    year, separator, mm = month.partition("-")
+    if (
+        not separator
+        or len(year) != 4
+        or len(mm) != 2
+        or not year.isdigit()
+        or not mm.isdigit()
+        or not 1 <= int(mm) <= 12
+    ):
+        raise ValueError(f"month 必须是 YYYY-MM 或 'd'：{month!r}")
+    return year, mm
+
+
+def _parse_meta_ts(value: Any) -> datetime:
+    """把 Parquet / JSON 里的时间戳统一成 UTC aware。"""
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def _naive_utc(value: datetime) -> datetime:
+    """aware UTC → naive UTC（Parquet 的 ``ts`` 是 naive TIMESTAMP，比较必须同型）。"""
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _sql_path(path: Path) -> str:
+    """路径拼进 SQL 字面量前转义（COPY 的目标路径不支持参数绑定）。"""
+    return path.as_posix().replace("'", "''")

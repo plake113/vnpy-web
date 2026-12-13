@@ -28,7 +28,8 @@
   `enums`、`base`、`market`、`contracts`、`symbols`、`orders`、`trades`、`positions`、
   `accounts`、`quotes`、`offset_converter`、`pricing`、`bar_generator`、`indicators`，`core/events.py`，
   `integrations/` 的网关 / 数据源端口与数据源适配器，`services/trading/` 的 OMS、运行时与持久化订阅，
-  `models/` / `crud/` 的行情与交易持久化，交易 / 行情 HTTP API，以及历史数据导入 CLI）；
+  行情库（`services/market_store.py`：Parquet + DuckDB）、证券主数据与交易持久化，交易 / 行情 HTTP API，
+  以及历史数据导入 CLI）；
   单元 15–17 已判不迁，详见 `MIGRATION.md`；
 - vnpy 的交易、行情、网关、策略、回测等业务逻辑**大部分尚未迁移**；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
@@ -41,7 +42,8 @@
 ```text
 backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
-├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排
+├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入
+├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
 ├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务
@@ -62,7 +64,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 └── vite-env.d.ts
 ```
 
-依赖方向必须单向：`api → services → domain / crud → models`，`schemas` 被各层引用；
+依赖方向必须单向：`api` / `cli`（入口层）→ `services` → `domain` / `crud` → `models`，`schemas` 被各层引用；
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
@@ -77,12 +79,21 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 - 列表接口统一使用 `Page<T>`：`items / total / page / page_size / pages`。
 - 数据库结构只有**一个事实来源**：`backend/schema.sql`（由 `app/models` 的 SQLAlchemy 元数据渲染）。
   改表 = 改模型 + `python scripts/gen_schema.py` 重新生成 `schema.sql` + 对已在运行的库执行对应 `ALTER`，不需要迁移历史。
-  建库走 `python scripts/init_db.py`（PostgreSQL 执行 schema.sql，幂等；SQLite 本地模式用
+  建库走 `python -m app.cli.db`（PostgreSQL 执行 schema.sql，幂等；SQLite 本地模式用
   `Base.metadata.create_all`）；运行时不依赖 `create_all` 建正式库。
+  `schema.sql` 与模型不一致由测试 `tests/test_schema_consistency.py` 直接拦下。
+- **行情（K 线）不在这套结构里**：1m / 日线是 Parquet 数据集（`Settings.market_root`，
+  默认 `D:/data/market`），结构事实是数据集自带的 `_meta/schema.json`，读写入口只有一个
+  `app/services/market_store.py`（DuckDB）。行情不写 PostgreSQL，因此没有 bars / ticks 表，
+  改行情结构 = 改 Parquet 布局 + 重建数据集，不动 `schema.sql`。
 - 配置只从 `app.core.config.Settings`（环境变量 / `backend/.env`）读取，不硬编码密钥或环境差异。
 - 新 endpoint 在 `app/api/v1/router.py` 注册；跨 endpoint 复用的依赖放到 `app/api/deps.py`。
 - 字段命名遵循 vnpy 领域术语（gateway / contract / order / trade / position / tick / bar / strategy），
   数据库与 API 使用 snake_case；代码标识符英文，注释与文档中文。
+- **交易场所一律用 ISO 10383 MIC**：`Exchange` 的成员名与取值都是 4 位 MIC（`XSHG` / `XSGE` /
+  `BJSE`，上期所是 `XSGE` 不是 `XSHF`、上金所是 `SGEX`），`instrument_key` 形如 `rb2410.XSGE`。
+  数据源的厂商缩写（TuShare 的 `SHF` / `CFX`、迅投的 `SF` / `IF`）只允许出现在
+  `integrations/datafeeds` 的映射表里，不得进入领域对象、数据库或 API。
 - 新代码不使用 vnpy 的 `vt_` 前缀；跨网关复合键统一为 `instrument_key` / `order_key` /
   `trade_key` / `position_key` / `account_key` / `quote_key`（跨网关复合键约定）。
 
@@ -121,7 +132,9 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 # 后端（当前工作区已初始化 backend/.venv）
 # Windows 工作区：解释器与工具在 .venv/Scripts/；Linux / macOS 换成 .venv/bin/
 cd backend
-.venv/Scripts/python scripts/init_db.py            # 按 schema.sql 建表（幂等）
+.venv/Scripts/python -m app.cli.db                 # 按 schema.sql 建表（幂等）
+.venv/Scripts/python -m app.cli.market_store merge --month 2026-09 --dry-run  # delta 合并
+.venv/Scripts/python scripts/build_meta.py         # 重算行情库 _meta（几秒）
 .venv/Scripts/python scripts/gen_schema.py --check # schema.sql 与模型是否一致
 .venv/Scripts/uvicorn.exe app.main:app --reload     # http://127.0.0.1:8000/docs
 .venv/Scripts/pytest.exe

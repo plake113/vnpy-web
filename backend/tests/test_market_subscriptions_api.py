@@ -30,19 +30,19 @@ async def test_subscribe_sends_request_to_gateway(
 ) -> None:
     response = await client.post(
         "/api/v1/market/subscriptions",
-        json={"gateway_name": "FAKE", "symbol": "rb2410", "exchange": "SHFE"},
+        json={"gateway_name": "FAKE", "symbol": "rb2410", "exchange": "XSGE"},
     )
 
     assert response.status_code == 204
     assert response.content == b""
-    assert [item.instrument_key for item in gateway.subscriptions] == ["rb2410.SHFE"]
+    assert [item.instrument_key for item in gateway.subscriptions] == ["rb2410.XSGE"]
 
 
 async def test_subscribe_is_not_deduplicated_by_service(
     client: AsyncClient,
     gateway: FakeGateway,
 ) -> None:
-    payload = {"gateway_name": "FAKE", "symbol": "rb2410", "exchange": "SHFE"}
+    payload = {"gateway_name": "FAKE", "symbol": "rb2410", "exchange": "XSGE"}
 
     first = await client.post("/api/v1/market/subscriptions", json=payload)
     second = await client.post("/api/v1/market/subscriptions", json=payload)
@@ -54,7 +54,7 @@ async def test_subscribe_is_not_deduplicated_by_service(
 async def test_subscribe_unknown_gateway(client: AsyncClient) -> None:
     response = await client.post(
         "/api/v1/market/subscriptions",
-        json={"gateway_name": "NOPE", "symbol": "rb2410", "exchange": "SHFE"},
+        json={"gateway_name": "NOPE", "symbol": "rb2410", "exchange": "XSGE"},
     )
 
     assert response.status_code == 404
@@ -64,8 +64,8 @@ async def test_subscribe_unknown_gateway(client: AsyncClient) -> None:
 @pytest.mark.parametrize(
     ("payload", "field"),
     [
-        ({"gateway_name": "FA.KE", "symbol": "rb2410", "exchange": "SHFE"}, "gateway_name"),
-        ({"gateway_name": "FAKE", "symbol": "", "exchange": "SHFE"}, "symbol"),
+        ({"gateway_name": "FA.KE", "symbol": "rb2410", "exchange": "XSGE"}, "gateway_name"),
+        ({"gateway_name": "FAKE", "symbol": "", "exchange": "XSGE"}, "symbol"),
         ({"gateway_name": "FAKE", "symbol": "rb2410", "exchange": "UNKNOWN"}, "exchange"),
     ],
 )
@@ -89,12 +89,12 @@ async def test_unsubscribe_parses_instrument_key(
     gateway: FakeGateway,
 ) -> None:
     response = await client.delete(
-        "/api/v1/market/subscriptions/rb2410.SHFE",
+        "/api/v1/market/subscriptions/rb2410.XSGE",
         params={"gateway_name": "FAKE"},
     )
 
     assert response.status_code == 204
-    assert [item.instrument_key for item in gateway.unsubscriptions] == ["rb2410.SHFE"]
+    assert [item.instrument_key for item in gateway.unsubscriptions] == ["rb2410.XSGE"]
 
 
 async def test_unsubscribe_invalid_instrument_key(
@@ -113,7 +113,7 @@ async def test_unsubscribe_invalid_instrument_key(
 
 async def test_unsubscribe_unknown_gateway(client: AsyncClient) -> None:
     response = await client.delete(
-        "/api/v1/market/subscriptions/rb2410.SHFE",
+        "/api/v1/market/subscriptions/rb2410.XSGE",
         params={"gateway_name": "NOPE"},
     )
 

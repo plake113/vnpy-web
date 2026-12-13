@@ -36,7 +36,7 @@ def make_tick(
     return TickData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=timestamp,
         last_price=last_price,
         high_price=high_price,
@@ -61,7 +61,7 @@ def make_bar(
     return BarData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=timestamp,
         open_price=open_price,
         high_price=high_price,
@@ -90,7 +90,7 @@ def test_tick_builds_one_minute_bar() -> None:
     assert bar.low_price == 100
     assert bar.close_price == 110
     assert bar.volume == 6
-    assert bar.instrument_key == "rb2410.SHFE"
+    assert bar.instrument_key == "rb2410.XSGE"
     assert bar.interval is Interval.MINUTE
 
 

@@ -66,7 +66,7 @@ def install_fake_tushare(
 def make_request(
     *,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
     interval: Interval | None = Interval.MINUTE,
     start: datetime = datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
     end: datetime = datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
@@ -196,17 +196,17 @@ async def test_tick_history_is_not_supported() -> None:
 def test_czce_symbol_expands_to_four_digit_year() -> None:
     feed = TushareDataFeed(token="token")
 
-    assert feed.to_ts_code("SR409", Exchange.CZCE) == "SR2409.ZCE"
-    assert feed.to_ts_code("rb2410", Exchange.SHFE) == "RB2410.SHF"
-    assert feed.to_ts_code("000001", Exchange.SZSE) == "000001.SZ"
+    assert feed.to_ts_code("SR409", Exchange.XZCE) == "SR2409.ZCE"
+    assert feed.to_ts_code("rb2410", Exchange.XSGE) == "RB2410.SHF"
+    assert feed.to_ts_code("000001", Exchange.XSHE) == "000001.SZ"
 
 
 def test_asset_classification_matches_heuristics() -> None:
     feed = TushareDataFeed(token="token")
 
-    assert feed.to_asset("600000", Exchange.SSE) == "E"
-    assert feed.to_asset("510300", Exchange.SSE) == "FD"
-    assert feed.to_asset("399001", Exchange.SZSE) == "I"
-    assert feed.to_asset("830799", Exchange.BSE) == "E"
-    assert feed.to_asset("899050", Exchange.BSE) == "I"
-    assert feed.to_asset("rb2410", Exchange.SHFE) == "FT"
+    assert feed.to_asset("600000", Exchange.XSHG) == "E"
+    assert feed.to_asset("510300", Exchange.XSHG) == "FD"
+    assert feed.to_asset("399001", Exchange.XSHE) == "I"
+    assert feed.to_asset("830799", Exchange.BJSE) == "E"
+    assert feed.to_asset("899050", Exchange.BJSE) == "I"
+    assert feed.to_asset("rb2410", Exchange.XSGE) == "FT"

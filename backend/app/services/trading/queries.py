@@ -2,30 +2,28 @@
 
 职责边界：
 
-- **行情历史**：只查数据库（``crud.market_data``），支持区间 + 分页；
+- **行情历史**：走 Parquet 行情库（``MarketStore``），支持区间 + 分页；
+  PostgreSQL 不再参与行情读取。DuckDB 调用是阻塞的，这里用 ``asyncio.to_thread``
+  包一层，事件循环不被 IO 卡住；
 - **交易数据**：DB 是事实来源，OMS 是尚未落库的即时状态；查询时按业务键合并，
   同一键以 OMS 为准（更新鲜），从而掩盖“事件已到、持久化还没写完”的窗口；
 - 当前合并后再内存分页，交易数据量小可以接受；数据量上来后应改为 DB 分页 +
-  对当前页的键做 OMS 覆盖（已在 ``MIGRATION.md`` 记录）。
+  对当前页的键做 OMS 覆盖（已在 ``MIGRATION.md`` 记录）。行情同理：区间查询
+  先取全量再切页，``total`` 因此是精确值（见 ``MIGRATION.md`` 的已知限制）。
 
-API 层只依赖本 service；时间参数在这里做 aware 校验，统一交给仓储转 UTC。
+API 层只依赖本 service；时间参数在这里做 aware 校验，区间语义 ``[start, end)``。
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import BadRequestError, NotFoundError
-from app.crud.market_data import (
-    count_bars,
-    get_bar_overview,
-    get_tick_overview,
-    load_bars,
-)
+from app.core.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.crud.trading import (
     get_order as get_order_record,
 )
@@ -43,13 +41,13 @@ from app.domain.enums import Interval
 from app.domain.orders import OrderData
 from app.domain.positions import PositionData
 from app.domain.quotes import QuoteData
+from app.domain.symbols import parse_instrument_key
 from app.domain.trades import TradeData
 from app.schemas.common import Page
 from app.schemas.market_data import (
     BarOverviewRead,
     BarRead,
     MarketOverviewRead,
-    TickOverviewRead,
 )
 from app.schemas.trading import (
     AccountRead,
@@ -59,11 +57,15 @@ from app.schemas.trading import (
     QuoteRead,
     TradeRead,
 )
+from app.services.market_store import MarketStore
 from app.services.trading.oms import OmsService
 
 __all__ = ["MarketQueryService", "TradingQueryService"]
 
 _T = TypeVar("_T")
+
+#: 行情库只有这两种周期；其余（1h / 周线 / tick）没有对应布局。
+_SUPPORTED_INTERVALS = (Interval.MINUTE, Interval.DAILY)
 
 
 def _merge_by_key(
@@ -84,6 +86,18 @@ def _paginate(items: list[_T], page: int, page_size: int) -> list[_T]:
     return items[offset : offset + page_size]
 
 
+async def _in_thread(func: Callable[..., _T], *args: object, **kwargs: object) -> _T:
+    """把阻塞的 DuckDB 调用挪到线程池；查询超时映射成 503 而不是 500。
+
+    DuckDB 的 ``interrupt()`` 抛的是 ``duckdb.InterruptException``，
+    ``MarketStore`` 已把它转成 ``TimeoutError``（缩小时间区间可以避免）。
+    """
+    try:
+        return await asyncio.to_thread(func, *args, **kwargs)
+    except TimeoutError as exc:
+        raise ServiceUnavailableError(str(exc), code="MARKET_QUERY_TIMEOUT") from exc
+
+
 def _require_aware(name: str, value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise BadRequestError(
@@ -93,10 +107,10 @@ def _require_aware(name: str, value: datetime) -> None:
 
 
 class MarketQueryService:
-    """行情查询（PostgreSQL 里的在线 / 增量数据；1m 全历史在 Parquet）。"""
+    """行情历史查询（Parquet + DuckDB 行情库；PostgreSQL 不再参与）。"""
 
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+    def __init__(self, store: MarketStore) -> None:
+        self._store = store
 
     async def list_bars(
         self,
@@ -108,25 +122,51 @@ class MarketQueryService:
         page: int,
         page_size: int,
     ) -> Page[BarRead]:
-        """按合约 + 周期 + 时间区间分页查询 K 线。"""
+        """按合约 + 周期 + 时间区间（``[start, end)``）分页查询 K 线。
+
+        分页下推：``limit`` / ``offset`` 直接进 DuckDB，``total`` 用一次 ``count(*)``
+        （靠 row group 统计裁剪，20 年区间约 0.13 秒）。这样深区间也不会把整段数据
+        取回内存——之前是「取全量再切片」，20 年请求会拉 115 万行、构造对象要 30 秒。
+        区间本身仍应由调用方收窄：全历史单标的查询是研究侧的活。
+
+        :raises BadRequestError: 时间不是 aware、区间反了、合约键格式非法、周期无布局
+        :raises ServiceUnavailableError: 查询超时（DuckDB 被 ``interrupt``）
+        """
         _require_aware("start", start)
         _require_aware("end", end)
         if start > end:
             raise BadRequestError("start 不能晚于 end", code="INVALID_TIME_RANGE")
 
         try:
-            total = await count_bars(self._session, instrument_key, interval, start, end)
-            bars = await load_bars(
-                self._session,
-                instrument_key,
-                interval,
-                start,
-                end,
-                offset=(page - 1) * page_size,
-                limit=page_size,
-            )
+            parse_instrument_key(instrument_key)
         except ValueError as exc:
-            raise BadRequestError(str(exc), code="INVALID_DATETIME") from exc
+            raise BadRequestError(
+                f"合约键格式非法：{instrument_key!r}",
+                code="INVALID_INSTRUMENT_KEY",
+            ) from exc
+
+        if interval not in _SUPPORTED_INTERVALS:
+            raise BadRequestError(
+                f"行情库只有 1m 与 d 两种周期，不支持 {interval.value}",
+                code="INVALID_INTERVAL",
+            )
+
+        bars = await _in_thread(
+            self._store.bars,
+            instrument_key,
+            interval,
+            start,
+            end,
+            limit=page_size,
+            offset=(page - 1) * page_size,
+        )
+        total = await _in_thread(
+            self._store.count_bars,
+            instrument_key,
+            interval,
+            start,
+            end,
+        )
 
         return Page[BarRead].create(
             items=[BarRead.model_validate(bar) for bar in bars],
@@ -136,13 +176,15 @@ class MarketQueryService:
         )
 
     async def get_overview(self) -> MarketOverviewRead:
-        """返回数据库里 K 线 / Tick 的概览。"""
-        bars = await get_bar_overview(self._session)
-        ticks = await get_tick_overview(self._session)
+        """返回行情库的月份级概览与日线概览。"""
+        rows = await _in_thread(self._store.overview)
+        daily = next((item for item in rows if item.month == "d"), None)
 
         return MarketOverviewRead(
-            bars=[BarOverviewRead.model_validate(item) for item in bars],
-            ticks=[TickOverviewRead.model_validate(item) for item in ticks],
+            bars=[
+                BarOverviewRead.model_validate(item) for item in rows if item.month != "d"
+            ],
+            daily=BarOverviewRead.model_validate(daily) if daily is not None else None,
         )
 
 

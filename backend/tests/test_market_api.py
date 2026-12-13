@@ -1,166 +1,156 @@
 """行情 API（``/api/v1/market``）集成测试。
 
+数据来自 ``tmp_path`` 里的微型 Parquet 行情库（``market_root``，见 ``conftest``），
+不依赖 ``D:/data/market``，也不依赖 PostgreSQL——行情读取与主数据表已经完全解耦。
+
 覆盖：
 
-- K 线区间查询与分页（``Page<BarRead>``），UTC 时间序列化；
-- 时间参数校验：naive 时间 / start > end 返回统一错误结构；
-- 空区间返回空页；
-- 概览聚合 K 线 / Tick 的数量与范围。
+- K 线区间查询与分页（``Page<BarRead>``），``[start, end)`` 右开，UTC 序列化；
+- 时间参数校验：naive 时间 / start > end / 合约键格式 / 不支持的周期；
+- 空区间返回空页（不是 404）；
+- 概览：月份级 ``bars`` + 单独一条 ``daily``。
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.crud.market_data import save_bars, save_ticks
-from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, TickData
+from tests.market_seed import minute_row, write_daily, write_minute_month, write_month_meta
 
 
-def dt(minute: int = 0, hour: int = 9) -> datetime:
-    return datetime(2024, 1, 2, hour, minute, tzinfo=UTC)
-
-
-def make_bar(minute: int = 0, close_price: float = 3500) -> BarData:
-    return BarData(
-        gateway_name="FAKE",
-        symbol="rb2410",
-        exchange=Exchange.SHFE,
-        datetime=dt(minute),
-        interval=Interval.MINUTE,
-        open_price=close_price - 1,
-        high_price=close_price + 1,
-        low_price=close_price - 2,
-        close_price=close_price,
-        volume=10,
-        turnover=35_000,
-        open_interest=1_000,
-    )
-
-
-def make_tick() -> TickData:
-    return TickData(
-        gateway_name="FAKE",
-        symbol="rb2410",
-        exchange=Exchange.SHFE,
-        datetime=dt(),
-        last_price=3500,
-    )
+def moment(day: int = 2, minute: int = 30) -> datetime:
+    return datetime(2024, 1, day, 1, minute)
 
 
 def parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-async def seed_bars(
-    session_factory: async_sessionmaker[AsyncSession],
-    bars: list[BarData],
-) -> None:
-    async with session_factory() as session:
-        await save_bars(session, bars)
-        await session.commit()
+def seed_market(market_root: Path, *, count: int = 3) -> None:
+    """写一个月的分钟线（3 根）+ 一条日线 + 对应 ``_meta``。"""
+    rows = [minute_row("XSHG", "600000", moment(minute=30 + i), 10.0 + i) for i in range(count)]
+    write_minute_month(market_root, "2024-01", rows)
+    write_daily(
+        market_root,
+        [("XSHG", "600000", datetime(2024, 1, 2), 10.0, 10.1, 9.9, 10.05, 30, 300.0, 3)],
+    )
+    write_month_meta(
+        market_root,
+        "2024-01",
+        rows=len(rows),
+        first_ts=rows[0][2],
+        last_ts=rows[-1][2],
+    )
 
 
-async def seed_ticks(
-    session_factory: async_sessionmaker[AsyncSession],
-    ticks: list[TickData],
-) -> None:
-    async with session_factory() as session:
-        await save_ticks(session, ticks)
-        await session.commit()
+def bars_params(**overrides: str) -> dict[str, str]:
+    params = {
+        "instrument_key": "600000.XSHG",
+        "interval": "1m",
+        "start": "2024-01-02T00:00:00Z",
+        "end": "2024-01-03T00:00:00Z",
+    }
+    params.update(overrides)
+    return params
 
 
 async def test_list_bars_with_pagination(
     client: AsyncClient,
-    session_factory: async_sessionmaker[AsyncSession],
+    market_root: Path,
 ) -> None:
-    await seed_bars(
-        session_factory,
-        [make_bar(0, 3500), make_bar(1, 3501), make_bar(2, 3502)],
-    )
+    seed_market(market_root)
 
     response = await client.get(
         "/api/v1/market/bars",
-        params={
-            "instrument_key": "rb2410.SHFE",
-            "interval": "1m",
-            "start": "2024-01-02T00:00:00Z",
-            "end": "2024-01-03T00:00:00Z",
-            "page": 1,
-            "page_size": 2,
-        },
+        params={**bars_params(), "page": 1, "page_size": 2},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert (body["total"], body["page"], body["page_size"], body["pages"]) == (3, 1, 2, 2)
-    assert [item["close_price"] for item in body["items"]] == [3500, 3501]
-    assert body["items"][0]["instrument_key"] == "rb2410.SHFE"
-    assert body["items"][0]["exchange"] == "SHFE"
-    assert body["items"][0]["interval"] == "1m"
-    assert parse_ts(body["items"][0]["datetime"]) == dt()
+    assert [item["close_price"] for item in body["items"]] == [10.0, 11.0]
+    first = body["items"][0]
+    assert first["instrument_key"] == "600000.XSHG"
+    assert first["symbol"] == "600000"
+    assert first["exchange"] == "XSHG"
+    assert first["interval"] == "1m"
+    assert parse_ts(first["datetime"]) == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
+    # 行情库里没有来源与持仓量，契约里也不再出现这两个字段
+    assert "gateway_name" not in first
+    assert "open_interest" not in first
 
 
 async def test_list_bars_second_page(
     client: AsyncClient,
-    session_factory: async_sessionmaker[AsyncSession],
+    market_root: Path,
 ) -> None:
-    await seed_bars(
-        session_factory,
-        [make_bar(0, 3500), make_bar(1, 3501), make_bar(2, 3502)],
-    )
+    seed_market(market_root)
 
     response = await client.get(
         "/api/v1/market/bars",
-        params={
-            "instrument_key": "rb2410.SHFE",
-            "interval": "1m",
-            "start": "2024-01-02T00:00:00Z",
-            "end": "2024-01-03T00:00:00Z",
-            "page": 2,
-            "page_size": 2,
-        },
+        params={**bars_params(), "page": 2, "page_size": 2},
     )
 
     body = response.json()
-    assert [item["close_price"] for item in body["items"]] == [3502]
+    assert [item["close_price"] for item in body["items"]] == [12.0]
     assert body["pages"] == 2
+
+
+async def test_list_bars_end_is_exclusive(
+    client: AsyncClient,
+    market_root: Path,
+) -> None:
+    """``end`` 与最后一根的时间相同：那一根不算（右开区间）。"""
+    seed_market(market_root)
+
+    response = await client.get(
+        "/api/v1/market/bars",
+        params=bars_params(end="2024-01-02T01:32:00Z"),
+    )
+
+    body = response.json()
+    assert body["total"] == 2
+    assert [item["close_price"] for item in body["items"]] == [10.0, 11.0]
 
 
 async def test_list_bars_empty_range(
     client: AsyncClient,
+    market_root: Path,
 ) -> None:
+    """空区间返回空页，而不是 404：行情库里没有数据不等于请求非法。"""
+    seed_market(market_root)
+
     response = await client.get(
         "/api/v1/market/bars",
-        params={
-            "instrument_key": "rb2410.SHFE",
-            "interval": "1m",
-            "start": "2024-01-03T00:00:00Z",
-            "end": "2024-01-04T00:00:00Z",
-        },
+        params=bars_params(start="2024-02-01T00:00:00Z", end="2024-02-02T00:00:00Z"),
     )
 
+    assert response.status_code == 200
     body = response.json()
     assert body["items"] == []
     assert body["total"] == 0
     assert body["pages"] == 0
 
 
-async def test_list_bars_rejects_naive_datetime(
-    client: AsyncClient,
-) -> None:
+async def test_list_bars_rejects_invalid_instrument_key(client: AsyncClient) -> None:
+    """键格式不合法（缺交易所后缀）在服务层就是 400，不会落到 500。"""
     response = await client.get(
         "/api/v1/market/bars",
-        params={
-            "instrument_key": "rb2410.SHFE",
-            "interval": "1m",
-            "start": "2024-01-02T00:00:00",
-            "end": "2024-01-03T00:00:00Z",
-        },
+        params=bars_params(instrument_key="600000"),
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_INSTRUMENT_KEY"
+
+
+async def test_list_bars_rejects_naive_datetime(client: AsyncClient) -> None:
+    response = await client.get(
+        "/api/v1/market/bars",
+        params=bars_params(start="2024-01-02T00:00:00"),
     )
 
     assert response.status_code == 400
@@ -169,28 +159,32 @@ async def test_list_bars_rejects_naive_datetime(
     assert body["request_id"]
 
 
-async def test_list_bars_rejects_reversed_range(
-    client: AsyncClient,
-) -> None:
+async def test_list_bars_rejects_reversed_range(client: AsyncClient) -> None:
     response = await client.get(
         "/api/v1/market/bars",
-        params={
-            "instrument_key": "rb2410.SHFE",
-            "interval": "1m",
-            "start": "2024-01-03T00:00:00Z",
-            "end": "2024-01-02T00:00:00Z",
-        },
+        params=bars_params(
+            start="2024-01-03T00:00:00Z",
+            end="2024-01-02T00:00:00Z",
+        ),
     )
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_TIME_RANGE"
 
 
+async def test_list_bars_rejects_interval_without_layout(client: AsyncClient) -> None:
+    """小时线没有对应布局：明确 400，而不是静默返回空页。"""
+    response = await client.get("/api/v1/market/bars", params=bars_params(interval="1h"))
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_INTERVAL"
+
+
 @pytest.mark.parametrize(
     "params",
     [
-        {"instrument_key": "rb2410.SHFE", "interval": "bad", "start": "x", "end": "y"},
-        {"instrument_key": "rb2410.SHFE", "interval": "1m"},
+        {"instrument_key": "600000.XSHG", "interval": "bad", "start": "x", "end": "y"},
+        {"instrument_key": "600000.XSHG", "interval": "1m"},
     ],
 )
 async def test_list_bars_validates_query_params(
@@ -202,24 +196,31 @@ async def test_list_bars_validates_query_params(
     assert response.status_code == 422
 
 
-async def test_market_overview(
-    client: AsyncClient,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    await seed_bars(session_factory, [make_bar(0), make_bar(1)])
-    await seed_ticks(session_factory, [make_tick()])
+async def test_market_overview(client: AsyncClient, market_root: Path) -> None:
+    seed_market(market_root)
 
     response = await client.get("/api/v1/market/overview")
 
     assert response.status_code == 200
     body = response.json()
-    bar_overview = body["bars"][0]
-    assert bar_overview["instrument_key"] == "rb2410.SHFE"
-    assert bar_overview["interval"] == "1m"
-    assert bar_overview["count"] == 2
-    assert parse_ts(bar_overview["start"]) == dt()
-    assert parse_ts(bar_overview["end"]) == dt(minute=1)
+    assert "ticks" not in body
 
-    tick_overview = body["ticks"][0]
-    assert tick_overview["instrument_key"] == "rb2410.SHFE"
-    assert tick_overview["count"] == 1
+    month = body["bars"][0]
+    assert month["month"] == "2024-01"
+    assert month["rows"] == 3
+    assert parse_ts(month["first_ts"]) == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
+    assert parse_ts(month["last_ts"]) == datetime(2024, 1, 2, 1, 32, tzinfo=UTC)
+
+    daily = body["daily"]
+    assert daily["month"] == "d"
+    assert daily["rows"] == 1
+    assert parse_ts(daily["first_ts"]) == datetime(2024, 1, 2, tzinfo=UTC)
+
+
+async def test_market_overview_without_daily(client: AsyncClient) -> None:
+    """没有日线文件时 ``daily`` 是 null，不是空对象。"""
+    response = await client.get("/api/v1/market/overview")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {"bars": [], "daily": None}

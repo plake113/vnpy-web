@@ -1,19 +1,27 @@
-"""历史行情入库服务测试：契约校验、UTC 存储、幂等与水位增量。"""
+"""历史行情入库服务测试：契约校验、UTC 落盘与按天幂等。
+
+行情链路已离开 PostgreSQL：``ingest_bars`` 只写行情库的 delta 区
+（``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``），因此这里断言的是**文件**，
+不再有 ``bars`` 表可查。
+"""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError
-from app.crud.market_data import count_bars, load_bars
+from app.crud.instruments import list_instruments
 from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData, HistoryRequest, TickData
 from app.integrations.datafeed import DataFeed
 from app.services.history.ingest import HistoryIngestService
+from app.services.market_store import MarketStore
 
 TZ = ZoneInfo("Asia/Shanghai")
 
@@ -41,6 +49,16 @@ class StaticDataFeed(DataFeed):
         return [tick for tick in self.ticks]
 
 
+@pytest.fixture
+def store(market_root: Path) -> Iterator[MarketStore]:
+    """空行情库（tmp_path），测试自己往里写 delta。"""
+    instance = MarketStore(market_root)
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
 def make_bar(
     minute: int = 30,
     *,
@@ -51,7 +69,7 @@ def make_bar(
     return BarData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2026, 11, 17, 9, minute, tzinfo=tz),
         interval=interval,
         open_price=3500,
@@ -70,72 +88,132 @@ def make_request(
 ) -> HistoryRequest:
     return HistoryRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         start=start,
         end=end,
         interval=interval,
     )
 
 
-async def test_ingest_fills_interval_and_gateway_and_stores_utc(
-    db_session: AsyncSession,
+def delta_parts(market_root: Path, layout: str = "1m") -> list[Path]:
+    return sorted((market_root / layout / "_delta").rglob("part-*.parquet"))
+
+
+async def test_ingest_writes_delta_and_keeps_utc(
+    store: MarketStore,
+    market_root: Path,
 ) -> None:
     feed = StaticDataFeed([make_bar(30, interval=None, gateway_name="")])
-    service = HistoryIngestService(db_session)
+    service = HistoryIngestService(store)
 
     result = await service.ingest_bars(feed, make_request())
 
     assert result.fetched == 1
-    stored = await load_bars(
-        db_session,
-        "rb2410.SHFE",
+    assert result.interval is Interval.MINUTE
+    parts = delta_parts(market_root)
+    assert len(parts) == 1
+    # 09:30 上海时间 == 01:30 UTC，delta 按 UTC 日期分区
+    assert parts[0].parent.name == "date=2026-11-17"
+
+    # 合并后才在 ts_major 里可见：时间补成 UTC，周期与合约键正确
+    store.merge("2026-11")
+    stored = store.bars(
+        "rb2410.XSGE",
         Interval.MINUTE,
-        datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
-        datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
+        datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
+        datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
+    )
+    assert [bar.datetime for bar in stored] == [datetime(2026, 11, 17, 1, 30, tzinfo=UTC)]
+    assert stored[0].interval is Interval.MINUTE
+    assert stored[0].symbol == "rb2410"
+    assert stored[0].exchange is Exchange.XSGE
+    assert stored[0].volume == 10.0
+
+
+async def test_reingest_same_day_overwrites(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    """同一天重导：先删当天目录，delta 里仍只有一个 part，合并后行数不翻倍。"""
+    feed = StaticDataFeed([make_bar(30), make_bar(31)])
+    service = HistoryIngestService(store)
+
+    await service.ingest_bars(feed, make_request())
+    await service.ingest_bars(feed, make_request())
+
+    assert len(delta_parts(market_root)) == 1
+
+    store.merge("2026-11")
+    stored = store.bars(
+        "rb2410.XSGE",
+        Interval.MINUTE,
+        datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
+        datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
+    )
+    assert len(stored) == 2
+
+
+async def test_ingest_does_not_touch_instruments(
+    store: MarketStore,
+    db_session: AsyncSession,
+    market_root: Path,
+) -> None:
+    """Parquet 的行自带 mic / symbol，写行情不需要登记主数据（也不再碰 PG）。"""
+    service = HistoryIngestService(store)
+
+    await service.ingest_bars(StaticDataFeed([make_bar()]), make_request())
+
+    assert list(await list_instruments(db_session)) == []
+    assert len(delta_parts(market_root)) == 1
+
+
+async def test_ingest_daily_writes_daily_layout(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    service = HistoryIngestService(store)
+
+    result = await service.ingest_bars(
+        StaticDataFeed([make_bar(interval=None)]),
+        make_request(interval=Interval.DAILY),
+    )
+
+    assert result.interval is Interval.DAILY
+    assert delta_parts(market_root, layout="d")
+    assert delta_parts(market_root, layout="1m") == []
+
+    store.merge("d")
+    stored = store.bars(
+        "rb2410.XSGE",
+        Interval.DAILY,
+        datetime(2026, 11, 17, tzinfo=UTC),
+        datetime(2026, 11, 18, tzinfo=UTC),
     )
     assert len(stored) == 1
-    assert stored[0].interval is Interval.MINUTE
-    assert stored[0].gateway_name == "STATIC"
-    # 09:30 上海时间 == 01:30 UTC
-    assert stored[0].datetime == datetime(2026, 11, 17, 1, 30, tzinfo=UTC)
+    assert stored[0].interval is Interval.DAILY
 
 
-async def test_reingest_is_idempotent(db_session: AsyncSession) -> None:
-    feed = StaticDataFeed([make_bar(30), make_bar(31)])
-    service = HistoryIngestService(db_session)
-
-    await service.ingest_bars(feed, make_request())
-    await service.ingest_bars(feed, make_request())
-
-    stored = await count_bars(
-        db_session,
-        "rb2410.SHFE",
-        Interval.MINUTE,
-        datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
-        datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
-    )
-    assert stored == 2
-
-
-async def test_naive_bar_time_is_rejected(db_session: AsyncSession) -> None:
+async def test_naive_bar_time_is_rejected(store: MarketStore, market_root: Path) -> None:
     naive_bar = make_bar(30)
     naive_bar.datetime = datetime(2026, 11, 17, 9, 30)
-    service = HistoryIngestService(db_session)
+    service = HistoryIngestService(store)
 
     with pytest.raises(BadRequestError, match="无时区"):
         await service.ingest_bars(StaticDataFeed([naive_bar]), make_request())
 
+    assert delta_parts(market_root) == []
 
-async def test_naive_request_time_is_rejected(db_session: AsyncSession) -> None:
-    service = HistoryIngestService(db_session)
+
+async def test_naive_request_time_is_rejected(store: MarketStore) -> None:
+    service = HistoryIngestService(store)
     request = make_request(start=datetime(2026, 11, 17, 9, 0))
 
     with pytest.raises(BadRequestError, match="带时区"):
         await service.ingest_bars(StaticDataFeed([make_bar()]), request)
 
 
-async def test_tick_interval_rejected_for_bar_ingest(db_session: AsyncSession) -> None:
-    service = HistoryIngestService(db_session)
+async def test_tick_interval_rejected_for_bar_ingest(store: MarketStore) -> None:
+    service = HistoryIngestService(store)
 
     with pytest.raises(BadRequestError, match="K 线"):
         await service.ingest_bars(
@@ -144,43 +222,35 @@ async def test_tick_interval_rejected_for_bar_ingest(db_session: AsyncSession) -
         )
 
 
-async def test_latest_bar_time_returns_watermark(db_session: AsyncSession) -> None:
-    feed = StaticDataFeed([make_bar(30), make_bar(31)])
-    service = HistoryIngestService(db_session)
-    await service.ingest_bars(feed, make_request())
+async def test_hour_interval_rejected(store: MarketStore) -> None:
+    """行情库只有 1m / d：小时线由 1m 聚合，不在入库链路里生成。"""
+    service = HistoryIngestService(store)
 
-    watermark = await service.latest_bar_time("rb2410.SHFE", Interval.MINUTE)
-
-    assert watermark == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
-
-
-async def test_sync_resumes_from_watermark(db_session: AsyncSession) -> None:
-    feed = StaticDataFeed([make_bar(30), make_bar(31)])
-    service = HistoryIngestService(db_session)
-    request = make_request(start=datetime(2026, 11, 17, 9, 0, tzinfo=TZ))
-
-    await service.sync_bars(feed, [request])
-    await service.sync_bars(feed, [request])
-
-    assert feed.requests[0].start == datetime(2026, 11, 17, 9, 0, tzinfo=TZ)
-    assert feed.requests[1].start == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
+    with pytest.raises(BadRequestError, match="1m 与 d"):
+        await service.ingest_bars(
+            StaticDataFeed([make_bar()]),
+            make_request(interval=Interval.HOUR),
+        )
 
 
-async def test_sync_without_resume_keeps_requested_start(db_session: AsyncSession) -> None:
-    feed = StaticDataFeed([make_bar(30)])
-    service = HistoryIngestService(db_session)
-    request = make_request(start=datetime(2026, 11, 17, 9, 0, tzinfo=TZ))
+async def test_ingest_ticks_is_explicitly_unimplemented(store: MarketStore) -> None:
+    service = HistoryIngestService(store)
 
-    await service.sync_bars(feed, [request], resume=False)
-    await service.sync_bars(feed, [request], resume=False)
-
-    assert feed.requests[1].start == datetime(2026, 11, 17, 9, 0, tzinfo=TZ)
+    with pytest.raises(BadRequestError, match="tick 数据暂未实现"):
+        await service.ingest_ticks(StaticDataFeed(), make_request(interval=None))
 
 
-async def test_sync_collects_failures_without_stopping(
-    db_session: AsyncSession,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
+async def test_ingest_empty_batch_returns_zero(store: MarketStore, market_root: Path) -> None:
+    service = HistoryIngestService(store)
+
+    result = await service.ingest_bars(StaticDataFeed([]), make_request())
+
+    assert result.fetched == 0
+    assert result.start is None
+    assert delta_parts(market_root) == []
+
+
+async def test_sync_collects_failures_without_stopping(store: MarketStore) -> None:
     class FailingFeed(DataFeed):
         datafeed_name = "FAIL"
 
@@ -189,46 +259,27 @@ async def test_sync_collects_failures_without_stopping(
                 raise RuntimeError("上游故障")
             return [make_bar()]
 
-    feed = FailingFeed()
-    service = HistoryIngestService(db_session)
+    service = HistoryIngestService(store)
     requests = [
         HistoryRequest(
             symbol="rb2410",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
             start=datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
             end=datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
             interval=Interval.MINUTE,
         ),
         HistoryRequest(
             symbol="bad",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
             start=datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
             end=datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
             interval=Interval.MINUTE,
         ),
     ]
 
-    report = await service.sync_bars(feed, requests)
+    report = await service.sync_bars(FailingFeed(), requests)
 
     assert len(report.results) == 1
     assert len(report.failures) == 1
-    assert report.failures[0][0] == "bad.SHFE"
+    assert report.failures[0][0] == "bad.XSGE"
     assert report.total_fetched == 1
-
-
-async def test_ingest_ticks_stores_rows(db_session: AsyncSession) -> None:
-    tick = TickData(
-        gateway_name="",
-        symbol="rb2410",
-        exchange=Exchange.SHFE,
-        datetime=datetime(2026, 11, 17, 9, 30, tzinfo=TZ),
-        last_price=3501,
-    )
-    feed = StaticDataFeed(ticks=[tick])
-    service = HistoryIngestService(db_session)
-
-    result = await service.ingest_ticks(feed, make_request(interval=None))
-
-    assert result.fetched == 1
-    assert result.interval is Interval.TICK
-    assert tick.gateway_name == "STATIC"

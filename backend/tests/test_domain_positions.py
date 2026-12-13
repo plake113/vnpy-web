@@ -22,7 +22,7 @@ def make_position(**overrides: object) -> PositionData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "direction": Direction.LONG,
     }
     values.update(overrides)
@@ -60,22 +60,22 @@ def test_position_requires_direction() -> None:
         PositionData(  # type: ignore[call-arg]
             gateway_name="CTP",
             symbol="rb2410",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
         )
 
 
 def test_position_keys() -> None:
     position = make_position(volume=10, price=3500, yd_volume=4)
 
-    assert position.instrument_key == "rb2410.SHFE"
-    assert position.position_key == "CTP.rb2410.SHFE.LONG"
+    assert position.instrument_key == "rb2410.XSGE"
+    assert position.position_key == "CTP.rb2410.XSGE.LONG"
 
     # 派生键不是 dataclass 字段
     assert "position_key" not in {field.name for field in dataclasses.fields(position)}
 
 
 def test_position_key_uses_direction_code() -> None:
-    assert make_position(direction=Direction.SHORT).position_key == "CTP.rb2410.SHFE.SHORT"
+    assert make_position(direction=Direction.SHORT).position_key == "CTP.rb2410.XSGE.SHORT"
     # 与 vnpy 的差异：键里用英文方向码，不再出现中文「多 / 空」
     assert "多" not in make_position().position_key
 
@@ -84,18 +84,18 @@ def test_position_key_follows_field_mutation() -> None:
     position = make_position()
 
     position.direction = Direction.SHORT
-    assert position.position_key == "CTP.rb2410.SHFE.SHORT"
+    assert position.position_key == "CTP.rb2410.XSGE.SHORT"
 
     position.symbol = "rb2501"
     position.gateway_name = "IB"
-    assert position.position_key == "IB.rb2501.SHFE.SHORT"
+    assert position.position_key == "IB.rb2501.XSGE.SHORT"
 
 
 def test_position_key_is_read_only() -> None:
     position = make_position()
 
     with pytest.raises(AttributeError):
-        position.position_key = "IB.rb2410.SHFE.LONG"  # type: ignore[misc]
+        position.position_key = "IB.rb2410.XSGE.LONG"  # type: ignore[misc]
 
 
 def test_position_key_rejects_ambiguous_gateway_name() -> None:

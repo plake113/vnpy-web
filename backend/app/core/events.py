@@ -15,7 +15,8 @@
   ``loop.call_soon_threadsafe`` 投递回事件循环。
 
 主题名称沿用 vnpy 的事件类型字符串（去掉尾部点号），带范围的主题字符串化为
-``"eTick.rb2410.SHFE"``，与 vnpy 拼接 ``vt_symbol`` 的结果一致，便于适配层对照。
+``"eTick.rb2410.XSGE"``。注意场所段现在是 ISO 10383 MIC，与 vnpy 的 ``vt_symbol``
+写法不同，适配层需按 `Exchange` 的 MIC 值换算。
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ class EventTopic:
     scope: str = ""
 
     def scoped(self, scope: str) -> EventTopic:
-        """返回同一名称、指定范围的主题，例如 ``Topics.TICK.scoped("rb2410.SHFE")``。"""
+        """返回同一名称、指定范围的主题，例如 ``Topics.TICK.scoped("rb2410.XSGE")``。"""
         if not scope:
             raise ValueError("scope 不能为空")
         return EventTopic(self.name, scope)
@@ -62,7 +63,7 @@ class EventTopic:
         return EventTopic(self.name)
 
     def __str__(self) -> str:
-        """日志与适配层使用的字符串形式，例如 ``eTick.rb2410.SHFE``。"""
+        """日志与适配层使用的字符串形式，例如 ``eTick.rb2410.XSGE``。"""
         return f"{self.name}.{self.scope}" if self.scope else self.name
 
 

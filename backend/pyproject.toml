@@ -16,6 +16,8 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.30,<2.1",
     "asyncpg>=0.29,<1.0",
     "aiosqlite>=0.20,<1.0",
+    # 行情库：Parquet 读写 + 进程内查询（自带 Parquet 支持，不需要 pyarrow / pandas）
+    "duckdb>=2.0,<3.0",
     "numpy>=2.0,<3.0",
     "TA-Lib>=0.8,<0.9",
     # Windows 没有系统时区库，zoneinfo 需要 tzdata；Linux 上装了也无副作用
@@ -34,12 +36,6 @@ dev = [
 data = [
     "pandas>=2.2,<3.0",
     "tushare>=1.4,<2.0",
-]
-# 研究侧数据层：Parquet 导出 + DuckDB 查询，只在跑导出 / 研究时安装。
-# 故意只依赖 duckdb：它自带 Parquet 读写，不需要 pyarrow / pandas。
-# 不放进主依赖：Web API 与常规测试都不需要它们。
-research = [
-    "duckdb>=2.0,<3.0",
 ]
 
 [tool.setuptools.packages.find]

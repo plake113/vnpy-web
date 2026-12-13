@@ -49,7 +49,7 @@ class ContractRecord(Base, TimestampMixin):
     instrument_key: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
-        comment="合约键，例如 rb2410.SHFE",
+        comment="合约键，例如 rb2410.XSGE",
     )
     symbol: Mapped[str] = mapped_column(String(64), nullable=False)
     exchange: Mapped[str] = mapped_column(String(16), nullable=False, comment="交易所代码")

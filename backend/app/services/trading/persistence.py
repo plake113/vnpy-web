@@ -11,7 +11,8 @@
 - 单批写入失败记录日志后丢弃该批（当前无重试 / outbox）；``flush`` 等待队列排空，
   ``stop`` 先退订再 flush，保证停机前尽力写完；
 - 历史 bar / tick 不走事件总线（行情走独立数据平面，事件载荷契约仍是草稿），
-  由数据服务或 API 直接调用 ``crud.market_data``。
+  由数据源导入路径直接写 Parquet 行情库（``services/market_store.py``）；Tick 落盘
+  尚未实现。
 
 前提：事件里的时间必须是 aware（仓储边界规则）。网关 / 数据源适配器负责在入口把交易所
 本地时间转成 UTC；当前 Fake 测试数据已是 aware。

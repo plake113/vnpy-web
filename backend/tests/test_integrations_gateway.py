@@ -95,7 +95,7 @@ class FakeGateway(Gateway):
             ContractData(
                 gateway_name=self.gateway_name,
                 symbol="rb2410",
-                exchange=Exchange.SHFE,
+                exchange=Exchange.XSGE,
                 name="螺纹钢2410",
                 product=Product.FUTURES,
                 size=10,
@@ -155,7 +155,7 @@ class FakeGateway(Gateway):
             PositionData(
                 gateway_name=self.gateway_name,
                 symbol="rb2410",
-                exchange=Exchange.SHFE,
+                exchange=Exchange.XSGE,
                 direction=Direction.LONG,
                 volume=2,
                 price=3500,
@@ -171,7 +171,7 @@ def make_tick(price: float = 3500.0) -> TickData:
     return TickData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2026, 11, 17, 9, 30),
         last_price=price,
     )
@@ -180,7 +180,7 @@ def make_tick(price: float = 3500.0) -> TickData:
 def make_order_request() -> OrderRequest:
     return OrderRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         type=OrderType.LIMIT,
         volume=1,
@@ -230,7 +230,7 @@ async def test_connect_forwards_settings_and_pushes_initial_snapshots(
 
     assert gateway.connected
     assert gateway.connect_settings == [setting]
-    assert sink.contracts[0].instrument_key == "rb2410.SHFE"
+    assert sink.contracts[0].instrument_key == "rb2410.XSGE"
     assert sink.contracts[0].product is Product.FUTURES
     assert sink.accounts[0].account_key == "FAKE.ACC001"
     assert sink.accounts[0].available == 990_000
@@ -242,11 +242,11 @@ def test_default_setting_is_declared_metadata(gateway: FakeGateway) -> None:
 
 async def test_subscribe_and_unsubscribe_are_forwarded(gateway: FakeGateway) -> None:
     await gateway.connect({})
-    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.SHFE)
+    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.XSGE)
 
     await gateway.subscribe(request)
     await gateway.subscribe(request)
-    assert gateway.subscriptions == ["rb2410.SHFE"]
+    assert gateway.subscriptions == ["rb2410.XSGE"]
 
     await gateway.unsubscribe(request)
     await gateway.unsubscribe(request)
@@ -282,7 +282,7 @@ async def test_cancel_order_forwards_cancel_request(
     await gateway.cancel_order(cancel_request)
 
     assert gateway.cancel_requests == [cancel_request]
-    assert cancel_request.instrument_key == "rb2410.SHFE"
+    assert cancel_request.instrument_key == "rb2410.XSGE"
 
 
 async def test_queries_push_fresh_snapshots(
@@ -298,7 +298,7 @@ async def test_queries_push_fresh_snapshots(
     assert gateway.position_queries == 1
     assert sink.accounts[-1].balance == 900_000
     assert sink.accounts[-1].available == 880_000
-    assert sink.positions[-1].position_key == "FAKE.rb2410.SHFE.LONG"
+    assert sink.positions[-1].position_key == "FAKE.rb2410.XSGE.LONG"
 
 
 async def test_ticks_are_delivered_as_one_batch(
@@ -331,13 +331,13 @@ async def test_write_log_includes_gateway_name_and_level(
 async def test_quote_support_is_explicitly_unsupported(gateway: FakeGateway) -> None:
     quote_request = QuoteRequest(
         symbol="IO2412",
-        exchange=Exchange.CFFEX,
+        exchange=Exchange.CCFX,
         bid_price=3900,
         bid_volume=1,
         ask_price=3901,
         ask_volume=1,
     )
-    cancel_request = CancelRequest(order_id="Q001", symbol="IO2412", exchange=Exchange.CFFEX)
+    cancel_request = CancelRequest(order_id="Q001", symbol="IO2412", exchange=Exchange.CCFX)
 
     with pytest.raises(NotImplementedError, match="不支持报价"):
         await gateway.send_quote(quote_request)

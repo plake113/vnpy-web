@@ -76,25 +76,25 @@ class TushareDataFeed(DataFeed):
 
     #: 领域交易所 → TuShare 交易所码。
     EXCHANGE_MAP: Mapping[Exchange, str] = {
-        Exchange.CFFEX: "CFX",
-        Exchange.SHFE: "SHF",
-        Exchange.CZCE: "ZCE",
-        Exchange.DCE: "DCE",
-        Exchange.INE: "INE",
-        Exchange.SSE: "SH",
-        Exchange.SZSE: "SZ",
-        Exchange.BSE: "BJ",
+        Exchange.CCFX: "CFX",
+        Exchange.XSGE: "SHF",
+        Exchange.XZCE: "ZCE",
+        Exchange.XDCE: "DCE",
+        Exchange.XINE: "INE",
+        Exchange.XSHG: "SH",
+        Exchange.XSHE: "SZ",
+        Exchange.BJSE: "BJ",
         Exchange.GFEX: "GFE",
     }
 
     #: 股票类交易所（资产类别 ``E`` / ``FD`` / ``I`` 的启发式判断只对它们生效）。
     STOCK_EXCHANGES: frozenset[Exchange] = frozenset(
-        {Exchange.SSE, Exchange.SZSE, Exchange.BSE}
+        {Exchange.XSHG, Exchange.XSHE, Exchange.BJSE}
     )
 
     #: 期货类交易所（资产类别 ``FT``）。
     FUTURE_EXCHANGES: frozenset[Exchange] = frozenset(
-        {Exchange.CFFEX, Exchange.SHFE, Exchange.CZCE, Exchange.DCE, Exchange.INE, Exchange.GFEX}
+        {Exchange.CCFX, Exchange.XSGE, Exchange.XZCE, Exchange.XDCE, Exchange.XINE, Exchange.GFEX}
     )
 
     def __init__(
@@ -315,7 +315,7 @@ class TushareDataFeed(DataFeed):
         if exchange_code is None:
             return None
 
-        if exchange is Exchange.CZCE:
+        if exchange is Exchange.XZCE:
             index = next((i for i, char in enumerate(symbol) if char.isdigit()), None)
             if index is None:
                 return None
@@ -336,14 +336,14 @@ class TushareDataFeed(DataFeed):
         if exchange not in self.STOCK_EXCHANGES:
             return None
 
-        if exchange is Exchange.SSE:
+        if exchange is Exchange.XSHG:
             if symbol.startswith("6"):
                 return "E"
             if symbol.startswith("5"):
                 return "FD"
             return "I"
 
-        if exchange is Exchange.SZSE:
+        if exchange is Exchange.XSHE:
             if symbol.startswith("1"):
                 return "FD"
             if symbol.startswith(("0", "3")) and not symbol.startswith("39"):

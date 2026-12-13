@@ -42,7 +42,7 @@ def make_bar(
     return BarData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2024, 1, 2, 9, index % 60),
         interval=Interval.MINUTE,
         open_price=open_value,
@@ -68,7 +68,7 @@ def build_am(size: int = 100, bar_count: int | None = None) -> ArrayManager:
             BarData(
                 gateway_name="FAKE",
                 symbol="rb2410",
-                exchange=Exchange.SHFE,
+                exchange=Exchange.XSGE,
                 datetime=datetime(2024, 1, 2, 9, i % 60),
                 interval=Interval.MINUTE,
                 open_price=open_price,

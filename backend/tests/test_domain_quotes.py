@@ -25,7 +25,7 @@ def make_quote(**overrides: object) -> QuoteData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410C3500",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "quote_id": "Q001",
     }
     values.update(overrides)
@@ -77,7 +77,7 @@ def test_quote_volumes_stay_int() -> None:
 def test_quote_keys() -> None:
     quote = make_quote()
 
-    assert quote.instrument_key == "rb2410C3500.SHFE"
+    assert quote.instrument_key == "rb2410C3500.XSGE"
     assert quote.quote_key == "CTP.Q001"
 
     field_names = {field.name for field in dataclasses.fields(quote)}
@@ -110,7 +110,7 @@ def test_quote_is_active_for_all_statuses() -> None:
 
 
 def test_quote_create_cancel_request() -> None:
-    quote = make_quote(quote_id="Q001", symbol="rb2410C3500", exchange=Exchange.SHFE)
+    quote = make_quote(quote_id="Q001", symbol="rb2410C3500", exchange=Exchange.XSGE)
 
     request = quote.create_cancel_request()
 
@@ -118,15 +118,15 @@ def test_quote_create_cancel_request() -> None:
     assert request == CancelRequest(
         order_id="Q001",
         symbol="rb2410C3500",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
     )
-    assert request.instrument_key == "rb2410C3500.SHFE"
+    assert request.instrument_key == "rb2410C3500.XSGE"
 
 
 def test_quote_request_defaults() -> None:
     request = QuoteRequest(
         symbol="rb2410C3500",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         bid_price=10.5,
         bid_volume=3,
         ask_price=11.5,
@@ -136,14 +136,14 @@ def test_quote_request_defaults() -> None:
     assert request.bid_offset is Offset.NONE
     assert request.ask_offset is Offset.NONE
     assert request.reference == ""
-    assert request.instrument_key == "rb2410C3500.SHFE"
+    assert request.instrument_key == "rb2410C3500.XSGE"
 
 
 def test_quote_request_requires_both_sides() -> None:
     with pytest.raises(TypeError):
         QuoteRequest(  # type: ignore[call-arg]
             symbol="rb2410C3500",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
             bid_price=10.5,
             bid_volume=3,
         )
@@ -152,7 +152,7 @@ def test_quote_request_requires_both_sides() -> None:
 def test_quote_request_creates_quote_data() -> None:
     request = QuoteRequest(
         symbol="rb2410C3500",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         bid_price=10.5,
         bid_volume=3,
         ask_price=11.5,
@@ -166,7 +166,7 @@ def test_quote_request_creates_quote_data() -> None:
 
     assert quote.gateway_name == "CTP"
     assert quote.symbol == "rb2410C3500"
-    assert quote.exchange is Exchange.SHFE
+    assert quote.exchange is Exchange.XSGE
     assert quote.quote_id == "Q009"
     assert (quote.bid_price, quote.bid_volume) == (10.5, 3)
     assert (quote.ask_price, quote.ask_volume) == (11.5, 4)

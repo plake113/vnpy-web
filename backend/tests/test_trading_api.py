@@ -50,7 +50,7 @@ def make_order(
     status: Status = Status.NOTTRADED,
     traded: float = 0,
     symbol: str = "rb2410",
-    exchange: Exchange = Exchange.SHFE,
+    exchange: Exchange = Exchange.XSGE,
 ) -> OrderData:
     return OrderData(
         gateway_name="FAKE",
@@ -72,7 +72,7 @@ def make_trade(trade_id: str = "T001", *, price: float = 3500) -> TradeData:
     return TradeData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0001",
         trade_id=trade_id,
         direction=Direction.LONG,
@@ -87,7 +87,7 @@ def make_position() -> PositionData:
     return PositionData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         volume=10,
         frozen=2,
@@ -110,7 +110,7 @@ def make_contract() -> ContractData:
     return ContractData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         name="螺纹钢2410",
         product=Product.FUTURES,
         size=10,
@@ -123,7 +123,7 @@ def make_quote() -> QuoteData:
     return QuoteData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         quote_id="Q001",
         bid_price=3499,
         bid_volume=1,
@@ -148,7 +148,7 @@ async def test_orders_merge_db_and_oms(
             session,
             [
                 make_order("0001"),
-                make_order("0003", symbol="IF2412", exchange=Exchange.CFFEX),
+                make_order("0003", symbol="IF2412", exchange=Exchange.CCFX),
             ],
         )
         await session.commit()
@@ -169,7 +169,7 @@ async def test_orders_merge_db_and_oms(
     assert body["items"][0]["status"] == "ALLTRADED"
     assert body["items"][0]["traded"] == 2
     assert parse_ts(body["items"][0]["datetime"]) == dt()
-    assert body["items"][2]["instrument_key"] == "IF2412.CFFEX"
+    assert body["items"][2]["instrument_key"] == "IF2412.CCFX"
 
 
 async def test_orders_support_active_and_instrument_filters(
@@ -182,7 +182,7 @@ async def test_orders_support_active_and_instrument_filters(
             session,
             [
                 make_order("0001"),
-                make_order("0003", symbol="IF2412", exchange=Exchange.CFFEX),
+                make_order("0003", symbol="IF2412", exchange=Exchange.CCFX),
             ],
         )
         await session.commit()
@@ -193,7 +193,7 @@ async def test_orders_support_active_and_instrument_filters(
     active = await client.get("/api/v1/orders", params={"active_only": "true"})
     rub = await client.get(
         "/api/v1/orders",
-        params={"instrument_key": "rb2410.SHFE"},
+        params={"instrument_key": "rb2410.XSGE"},
     )
 
     assert [item["order_key"] for item in active.json()["items"]] == [
@@ -252,7 +252,7 @@ async def test_trades_merge_and_filter(
 
     response = await client.get(
         "/api/v1/trades",
-        params={"instrument_key": "rb2410.SHFE"},
+        params={"instrument_key": "rb2410.XSGE"},
     )
 
     body = response.json()
@@ -288,7 +288,7 @@ async def test_positions_accounts_contracts_quotes(
         QuoteData(
             gateway_name="FAKE",
             symbol="rb2410",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
             quote_id="Q001",
             bid_price=3499,
             bid_volume=1,
@@ -304,7 +304,7 @@ async def test_positions_accounts_contracts_quotes(
     contracts = (await client.get("/api/v1/contracts")).json()
     quotes = (await client.get("/api/v1/quotes")).json()
 
-    assert positions["items"][0]["position_key"] == "FAKE.rb2410.SHFE.LONG"
+    assert positions["items"][0]["position_key"] == "FAKE.rb2410.XSGE.LONG"
     assert accounts["items"][0]["balance"] == 900_000
     assert accounts["items"][0]["available"] == 880_000
     assert contracts["items"][0]["name"] == "螺纹钢2410（更新）"

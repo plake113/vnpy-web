@@ -1,7 +1,14 @@
-"""仓库内的脚本工具包（一次性 ETL / 数据导出，不参与应用启动）。
+"""仓库内的脚本工具包（一次性 ETL / 数据重建，不参与应用启动）。
 
-放在包里只是为了让脚本之间能共享同一份解码逻辑：``export_parquet.py``（以及
-``build_daily_bars.py``）必须用**同一套**口径校正，否则「垃圾前缀过滤」
-「09:30 竞价合并」「结束时间 → 开始时间」会悄悄分叉。
-（原先写 PostgreSQL 的 ``import_tdx.py`` 已于 2026-12-12 删除，1m 全历史走 Parquet。）
+行情数据的日常读写**在应用里**：``app/services/market_store.py``（Parquet + DuckDB）
+负责区间查询、delta 写入与按月合并，Web API 与 CLI 都走它。这里只放不常跑的重活：
+
+- ``build_meta.py``：重算行情库的 ``_meta``（结构说明 + 逐月统计 + 可选标的索引）；
+- ``build_symbol_layout.py``：建 ``1m/symbol_year`` 分桶布局（单标的长历史查询用）；
+- ``sync_instruments.py`` / ``sync_names_tencent.py``：证券主数据（``instruments``）补录。
+
+注意：建库入口不在这里——``app/cli/db.py`` 是部署启动链路的一部分；
+判断标准是「谁触发」：部署 / 产品运行链路放 ``app/cli/``，一次性数据任务留在这里。
 """
+
+from __future__ import annotations

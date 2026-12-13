@@ -23,7 +23,7 @@ def make_contract(**overrides: object) -> ContractData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "name": "螺纹钢2410",
         "product": Product.FUTURES,
         "size": 10,
@@ -38,7 +38,7 @@ def test_contract_requires_core_fields() -> None:
         ContractData(  # type: ignore[call-arg]
             gateway_name="CTP",
             symbol="rb2410",
-            exchange=Exchange.SHFE,
+            exchange=Exchange.XSGE,
             name="螺纹钢2410",
             product=Product.FUTURES,
             size=10,
@@ -47,17 +47,17 @@ def test_contract_requires_core_fields() -> None:
 
 def test_contract_core_fields() -> None:
     contract = ContractData(
-        "CTP", "rb2410", Exchange.SHFE, "螺纹钢2410", Product.FUTURES, 10, 1
+        "CTP", "rb2410", Exchange.XSGE, "螺纹钢2410", Product.FUTURES, 10, 1
     )
 
     assert contract.gateway_name == "CTP"
     assert contract.symbol == "rb2410"
-    assert contract.exchange is Exchange.SHFE
+    assert contract.exchange is Exchange.XSGE
     assert contract.name == "螺纹钢2410"
     assert contract.product is Product.FUTURES
     assert contract.size == 10
     assert contract.pricetick == 1
-    assert contract.instrument_key == "rb2410.SHFE"
+    assert contract.instrument_key == "rb2410.XSGE"
 
 
 def test_contract_defaults() -> None:
@@ -126,7 +126,7 @@ def test_option_contract() -> None:
         name="螺纹钢2410看涨3500",
         product=Product.OPTION,
         option_strike=3500,
-        option_underlying_key="rb2410.SHFE",
+        option_underlying_key="rb2410.XSGE",
         option_type=OptionType.CALL,
         option_listed=datetime(2026, 1, 2),
         option_expiry=datetime(2026, 12, 15),
@@ -136,7 +136,7 @@ def test_option_contract() -> None:
 
     assert contract.product is Product.OPTION
     assert contract.option_strike == 3500
-    assert contract.option_underlying_key == "rb2410.SHFE"
+    assert contract.option_underlying_key == "rb2410.XSGE"
     assert contract.option_type is OptionType.CALL
     assert contract.option_listed == datetime(2026, 1, 2)
     assert contract.option_expiry == datetime(2026, 12, 15)

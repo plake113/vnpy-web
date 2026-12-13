@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_json: bool = False
 
+    # ------------------------------------------------------------------ 数据目录
+    #: 行情数据根目录（Parquet 数据集在仓库外，容器里挂卷到同一路径）。
+    #: 布局见 ``docs/design/`` 的存储设计：``{1m,d}/{ts_major,symbol_major,_delta}``。
+    market_root: Path = Path("D:/data/market")
+
     # ------------------------------------------------------------------ 历史数据源
     # 数据源凭证只从环境变量 / .env 注入，不落库、不进日志。
     datafeed_timezone: str = "Asia/Shanghai"

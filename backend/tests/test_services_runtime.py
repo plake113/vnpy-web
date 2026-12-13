@@ -43,7 +43,7 @@ def make_contract(*, gateway_name: str = "FAKE") -> ContractData:
     return ContractData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         name="螺纹钢2410",
         product=Product.FUTURES,
         size=10,
@@ -64,7 +64,7 @@ def make_position(*, gateway_name: str = "FAKE") -> PositionData:
     return PositionData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.SHORT,
         volume=10,
         yd_volume=4,
@@ -76,7 +76,7 @@ def make_order(*, status: Status = Status.SUBMITTING) -> OrderData:
     return OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0001",
         direction=Direction.LONG,
         offset=Offset.CLOSE,
@@ -90,7 +90,7 @@ def make_trade() -> TradeData:
     return TradeData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0001",
         trade_id="T001",
         direction=Direction.LONG,
@@ -104,7 +104,7 @@ def make_tick(last_price: float = 3500) -> TickData:
     return TickData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2024, 1, 2, 9, 30),
         last_price=last_price,
     )
@@ -113,7 +113,7 @@ def make_tick(last_price: float = 3500) -> TickData:
 def make_request(*, volume: float = 3) -> OrderRequest:
     return OrderRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         type=OrderType.LIMIT,
         volume=volume,
@@ -125,7 +125,7 @@ def make_request(*, volume: float = 3) -> OrderRequest:
 def make_history_request() -> HistoryRequest:
     return HistoryRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         start=datetime(2024, 1, 1),
         end=datetime(2024, 1, 2),
         interval=Interval.MINUTE,
@@ -255,7 +255,7 @@ async def test_unknown_gateway_raises(runtime: TradingRuntime) -> None:
     with pytest.raises(GatewayNotFoundError):
         await runtime.subscribe(
             "NOPE",
-            SubscribeRequest(symbol="rb2410", exchange=Exchange.SHFE),
+            SubscribeRequest(symbol="rb2410", exchange=Exchange.XSGE),
         )
 
 
@@ -271,15 +271,15 @@ async def test_connect_merges_settings_and_routes_initial_snapshots(
     await runtime.connect("FAKE", {"user_id": "u1"})
 
     assert gateway.connect_settings == [{"user_id": "u1", "password": ""}]
-    assert runtime.oms.get_contract("rb2410.SHFE") is not None
+    assert runtime.oms.get_contract("rb2410.XSGE") is not None
     assert runtime.oms.get_account("FAKE.ACC001") is not None
-    assert runtime.oms.get_position("FAKE.rb2410.SHFE.SHORT") is not None
+    assert runtime.oms.get_position("FAKE.rb2410.XSGE.SHORT") is not None
 
     topics = [str(event.topic) for event in received]
     assert topics == [
-        "eContract.rb2410.SHFE",
+        "eContract.rb2410.XSGE",
         "eAccount.FAKE.ACC001",
-        "ePosition.FAKE.rb2410.SHFE.SHORT",
+        "ePosition.FAKE.rb2410.XSGE.SHORT",
     ]
 
 
@@ -317,12 +317,12 @@ async def test_trade_position_account_quote_events_are_published(
 
     assert [str(event.topic) for event in received] == [
         "eTrade.FAKE.T001",
-        "ePosition.FAKE.rb2410.SHFE.SHORT",
+        "ePosition.FAKE.rb2410.XSGE.SHORT",
         "eAccount.FAKE.ACC001",
-        "eContract.rb2410.SHFE",
+        "eContract.rb2410.XSGE",
     ]
     assert runtime.oms.get_trade("FAKE.T001") is trade
-    assert runtime.oms.get_position("FAKE.rb2410.SHFE.SHORT") is position
+    assert runtime.oms.get_position("FAKE.rb2410.XSGE.SHORT") is position
 
 
 async def test_ticks_only_update_oms_snapshot(
@@ -335,7 +335,7 @@ async def test_ticks_only_update_oms_snapshot(
 
     await runtime.on_ticks([tick])
 
-    assert runtime.oms.get_tick("rb2410.SHFE") is tick
+    assert runtime.oms.get_tick("rb2410.XSGE") is tick
     assert received == []
 
 
@@ -345,7 +345,7 @@ async def test_sink_normalizes_naive_datetimes_to_utc(runtime: TradingRuntime) -
     order = OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0001",
         datetime=datetime(2024, 1, 2, 9, 30),
     )
@@ -357,7 +357,7 @@ async def test_sink_normalizes_naive_datetimes_to_utc(runtime: TradingRuntime) -
     assert tick.datetime == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
     assert order.datetime == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
     # 就地补齐，OMS 缓存仍是同一个对象
-    assert runtime.oms.get_tick("rb2410.SHFE") is tick
+    assert runtime.oms.get_tick("rb2410.XSGE") is tick
     assert runtime.oms.get_order("FAKE.0001") is order
 
 
@@ -366,7 +366,7 @@ async def test_sink_keeps_aware_datetimes_unchanged(runtime: TradingRuntime) -> 
     order = OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id="0002",
         datetime=datetime(2024, 1, 2, 1, 30, tzinfo=UTC),
     )
@@ -431,15 +431,15 @@ async def test_subscribe_unsubscribe_and_cancel_are_routed(runtime: TradingRunti
     gateway = FakeGateway(runtime)
     runtime.add_gateway(gateway)
     await runtime.connect("FAKE")
-    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.SHFE)
-    cancel_request = CancelRequest(order_id="0001", symbol="rb2410", exchange=Exchange.SHFE)
+    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.XSGE)
+    cancel_request = CancelRequest(order_id="0001", symbol="rb2410", exchange=Exchange.XSGE)
 
     await runtime.subscribe("FAKE", request)
     await runtime.unsubscribe("FAKE", request)
     await runtime.cancel_order("FAKE", cancel_request)
 
-    assert gateway.subscriptions == ["rb2410.SHFE"]
-    assert gateway.unsubscriptions == ["rb2410.SHFE"]
+    assert gateway.subscriptions == ["rb2410.XSGE"]
+    assert gateway.unsubscriptions == ["rb2410.XSGE"]
     assert gateway.cancelled == [cancel_request]
 
 
@@ -447,13 +447,13 @@ async def test_quote_support_is_explicitly_unsupported(runtime: TradingRuntime) 
     runtime.add_gateway(FakeGateway(runtime))
     quote_request = QuoteRequest(
         symbol="IO2412",
-        exchange=Exchange.CFFEX,
+        exchange=Exchange.CCFX,
         bid_price=3900,
         bid_volume=1,
         ask_price=3901,
         ask_volume=1,
     )
-    cancel_request = CancelRequest(order_id="Q001", symbol="IO2412", exchange=Exchange.CFFEX)
+    cancel_request = CancelRequest(order_id="Q001", symbol="IO2412", exchange=Exchange.CCFX)
 
     with pytest.raises(NotImplementedError, match="不支持报价"):
         await runtime.send_quote("FAKE", quote_request)
@@ -474,8 +474,8 @@ async def test_datafeed_registration_and_history_queries(runtime: TradingRuntime
     bars = await runtime.query_bar_history("FAKE_FEED", request)
     ticks = await runtime.query_tick_history("FAKE_FEED", request)
 
-    assert [bar.instrument_key for bar in bars] == ["rb2410.SHFE"]
-    assert [tick.instrument_key for tick in ticks] == ["rb2410.SHFE"]
+    assert [bar.instrument_key for bar in bars] == ["rb2410.XSGE"]
+    assert [tick.instrument_key for tick in ticks] == ["rb2410.XSGE"]
     assert datafeed.bar_requests == [request]
 
 

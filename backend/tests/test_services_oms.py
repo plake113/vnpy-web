@@ -41,7 +41,7 @@ def make_order(
     return OrderData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         direction=direction,
         offset=offset,
@@ -64,7 +64,7 @@ def make_trade(
     return TradeData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         trade_id=trade_id,
         direction=direction,
@@ -84,7 +84,7 @@ def make_position(
     return PositionData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=direction,
         volume=volume,
         yd_volume=yd_volume,
@@ -109,7 +109,7 @@ def make_contract(
     return ContractData(
         gateway_name=gateway_name,
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         name="螺纹钢2410",
         product=Product.FUTURES,
         size=10,
@@ -126,7 +126,7 @@ def make_quote(
     return QuoteData(
         gateway_name="FAKE",
         symbol="IO2412",
-        exchange=Exchange.CFFEX,
+        exchange=Exchange.CCFX,
         quote_id=quote_id,
         bid_price=3900,
         bid_volume=1,
@@ -140,7 +140,7 @@ def make_tick(last_price: float = 3500) -> TickData:
     return TickData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2024, 1, 2, 9, 30),
         last_price=last_price,
     )
@@ -154,7 +154,7 @@ def make_request(
 ) -> OrderRequest:
     return OrderRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=direction,
         type=OrderType.LIMIT,
         volume=volume,
@@ -214,9 +214,9 @@ async def test_trade_position_account_contract_and_quote_events(
     await bus.publish(Topics.QUOTE, quote)
 
     assert oms.get_trade("FAKE.T001") is trade
-    assert oms.get_position("FAKE.rb2410.SHFE.LONG") is position
+    assert oms.get_position("FAKE.rb2410.XSGE.LONG") is position
     assert oms.get_account("FAKE.ACC001") is account
-    assert oms.get_contract("rb2410.SHFE") is contract
+    assert oms.get_contract("rb2410.XSGE") is contract
     assert oms.get_quote("FAKE.Q001") is quote
     assert oms.get_all_active_quotes() == [quote]
 
@@ -237,12 +237,12 @@ async def test_scoped_order_event_is_cached(bus: EventBus, oms: OmsService) -> N
 
 
 async def test_unknown_keys_return_none_and_empty_lists(oms: OmsService) -> None:
-    assert oms.get_tick("unknown.SHFE") is None
+    assert oms.get_tick("unknown.XSGE") is None
     assert oms.get_order("unknown.1") is None
     assert oms.get_trade("unknown.1") is None
-    assert oms.get_position("unknown.SHFE.LONG") is None
+    assert oms.get_position("unknown.XSGE.LONG") is None
     assert oms.get_account("unknown.ACC") is None
-    assert oms.get_contract("unknown.SHFE") is None
+    assert oms.get_contract("unknown.XSGE") is None
     assert oms.get_quote("unknown.Q") is None
     assert oms.get_all_orders() == []
     assert oms.get_all_active_orders() == []
@@ -267,15 +267,15 @@ async def test_ticks_are_written_at_boundary_and_not_from_bus(
 ) -> None:
     first = make_tick(3500)
     oms.update_ticks([first])
-    assert oms.get_tick("rb2410.SHFE") is first
+    assert oms.get_tick("rb2410.XSGE") is first
 
     second = make_tick(3501)
     oms.update_tick(second)
-    assert oms.get_tick("rb2410.SHFE") is second
+    assert oms.get_tick("rb2410.XSGE") is second
 
     # OMS 不订阅 TICK：行情走数据平面，不能从总线改动快照
     await bus.publish(Topics.TICK, make_tick(9999))
-    assert oms.get_tick("rb2410.SHFE") is second
+    assert oms.get_tick("rb2410.XSGE") is second
     assert oms.get_all_ticks() == [second]
 
 

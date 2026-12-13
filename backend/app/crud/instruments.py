@@ -2,8 +2,8 @@
 
 ``instruments`` 是标的的**唯一**元数据来源：场所用 MIC（ISO 10383）、
 ``asset_class`` + ``instrument_type`` 两级分类、生命周期可空、``source`` 留痕。
-行情事实表只存 ``instrument_id``；Parquet 导出与对账脚本也靠这张表做
-交易所 ↔ MIC 的对齐。
+交易表与主数据脚本靠这张表做「MIC ↔ 厂商码」的对齐；行情（K 线 / Tick）在
+Parquet 行情库里自带 ``mic`` / ``symbol``，不依赖它。
 
 写入路径只有两个：
 

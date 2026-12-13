@@ -1,7 +1,10 @@
-"""行情 HTTP 契约：K 线、Tick 概览、订阅请求。
+"""行情 HTTP 契约：K 线、行情库概览与订阅请求。
 
-响应直接由领域对象 / 仓储概览转换（``from_attributes``），字段保持 snake_case；
-``datetime`` 统一为 UTC ISO（数据库读取时已补 UTC，序列化带 ``+00:00``）。
+响应直接由领域对象 / 行情库概览（``app.services.market_store.BarOverview``）转换
+（``from_attributes``），字段保持 snake_case；时间统一为 **UTC** ISO，序列化带 ``+00:00``。
+
+区间语义：``/market/bars`` 的 ``[start, end)`` 是**左闭右开**（Parquet 的 ``ts`` 是
+K 线开始时间，右开才能让「按天 / 按月切片」不重不漏，见 README）。
 """
 
 from __future__ import annotations
@@ -18,7 +21,6 @@ __all__ = [
     "BarRead",
     "MarketOverviewRead",
     "SubscriptionCreate",
-    "TickOverviewRead",
 ]
 
 
@@ -44,12 +46,15 @@ class SubscriptionCreate(BaseModel):
 
 
 class BarRead(BaseModel):
-    """一根 K 线。"""
+    """一根 K 线。
+
+    ``symbol`` / ``exchange`` / ``instrument_key`` 由合约键拆出（Parquet 的行自带 ``mic``
+    与 ``symbol``）；``gateway_name`` / ``open_interest`` 不在行情库里，因此不在契约里。
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
-    gateway_name: str = Field(description="数据来源网关")
-    instrument_key: str = Field(description="合约键，例如 rb2410.SHFE")
+    instrument_key: str = Field(description="合约键，例如 rb2410.XSGE")
     symbol: str
     exchange: Exchange
     interval: Interval
@@ -61,34 +66,21 @@ class BarRead(BaseModel):
     close_price: float
     volume: float
     turnover: float
-    open_interest: float
 
 
 class BarOverviewRead(BaseModel):
-    """某个合约 + 周期的 K 线概览。"""
+    """行情库的月份级概览；日线只有一条，``month`` 为 ``"d"``。"""
 
     model_config = ConfigDict(from_attributes=True)
 
-    instrument_key: str
-    interval: Interval
-    count: int
-    start: Datetime
-    end: Datetime
-
-
-class TickOverviewRead(BaseModel):
-    """某个合约的 Tick 概览。"""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    instrument_key: str
-    count: int
-    start: Datetime
-    end: Datetime
+    month: str = Field(description="月份 YYYY-MM；日线固定为 'd'")
+    rows: int
+    first_ts: Datetime = Field(description="该范围内第一条 K 线的时间（UTC）")
+    last_ts: Datetime = Field(description="该范围内最后一条 K 线的时间（UTC）")
 
 
 class MarketOverviewRead(BaseModel):
-    """行情数据概览：数据库里已有的 K 线 / Tick 范围。"""
+    """行情库概览：按月汇总的分钟线 + 单独一条日线。"""
 
-    bars: list[BarOverviewRead] = Field(default_factory=list)
-    ticks: list[TickOverviewRead] = Field(default_factory=list)
+    bars: list[BarOverviewRead] = Field(default_factory=list, description="分钟线的月份级概览")
+    daily: BarOverviewRead | None = Field(default=None, description="日线概览；没有日线时为 null")

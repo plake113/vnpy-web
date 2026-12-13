@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from app.services.instruments import resolve_instrument
 from app.services.item import ItemService
 
-__all__ = ["ItemService"]
+__all__ = ["ItemService", "resolve_instrument"]

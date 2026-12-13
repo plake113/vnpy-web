@@ -26,7 +26,7 @@ def make_order(order_id: str = "0001", *, status: Status = Status.SUBMITTING) ->
     return OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         type=OrderType.LIMIT,
         direction=Direction.LONG,

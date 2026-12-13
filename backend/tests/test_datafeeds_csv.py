@@ -16,20 +16,20 @@ from app.integrations.datafeeds.errors import DataFeedConfigError
 TZ = ZoneInfo("Asia/Shanghai")
 
 BAR_CSV = """datetime,symbol,exchange,open,high,low,close,volume,interval
-2026-11-17 09:32:00,rb2410,SHFE,3502,3505,3501,3504,10,1m
-2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3502,12,1m
-2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3503,13,1m
-2026-11-17 09:33:00,rb2410,SHFE,,,,,10,1m
-2026-11-17 09:30:00,IF2412,CFFEX,4000,4005,3995,4002,5,1m
+2026-11-17 09:32:00,rb2410,XSGE,3502,3505,3501,3504,10,1m
+2026-11-17 09:30:00,rb2410,XSGE,3500,3503,3499,3502,12,1m
+2026-11-17 09:30:00,rb2410,XSGE,3500,3503,3499,3503,13,1m
+2026-11-17 09:33:00,rb2410,XSGE,,,,,10,1m
+2026-11-17 09:30:00,IF2412,CCFX,4000,4005,3995,4002,5,1m
 """
 
 TICK_CSV = """datetime,symbol,exchange,last_price,bid_price_1,bid_volume_1,ask_price_1,ask_volume_1
-2026-11-17 09:30:00.500,rb2410,SHFE,3501,3500,5,3502,7
-2026-11-17 09:30:00.500,rb2410,SHFE,3503,3502,6,3504,8
+2026-11-17 09:30:00.500,rb2410,XSGE,3501,3500,5,3502,7
+2026-11-17 09:30:00.500,rb2410,XSGE,3503,3502,6,3504,8
 """
 
 NO_INTERVAL_CSV = """datetime,symbol,exchange,open,high,low,close,volume
-2026-11-17 09:30:00,rb2410,SHFE,3500,3503,3499,3502,12
+2026-11-17 09:30:00,rb2410,XSGE,3500,3503,3499,3502,12
 """
 
 
@@ -47,7 +47,7 @@ def make_request(
 ) -> HistoryRequest:
     return HistoryRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         start=start,
         end=end,
         interval=interval,
@@ -89,7 +89,7 @@ async def test_bar_query_ignores_other_symbols(tmp_path: Path) -> None:
 
     bars = await feed.query_bar_history(make_request())
 
-    assert {bar.instrument_key for bar in bars} == {"rb2410.SHFE"}
+    assert {bar.instrument_key for bar in bars} == {"rb2410.XSGE"}
 
 
 async def test_interval_column_is_used_when_request_has_no_interval(tmp_path: Path) -> None:

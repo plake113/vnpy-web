@@ -23,7 +23,7 @@ def make_order(**overrides: object) -> OrderData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "order_id": "12345",
     }
     values.update(overrides)
@@ -65,7 +65,7 @@ def test_order_defaults() -> None:
 def test_order_keys_are_derived() -> None:
     order = make_order()
 
-    assert order.instrument_key == "rb2410.SHFE"
+    assert order.instrument_key == "rb2410.XSGE"
     assert order.order_key == "CTP.12345"
     assert "order_key" not in {field.name for field in dataclasses.fields(order)}
 
@@ -80,7 +80,7 @@ def test_order_keys_follow_field_mutation() -> None:
     assert order.order_key == "IB.67890"
 
     order.symbol = "rb2501"
-    assert order.instrument_key == "rb2501.SHFE"
+    assert order.instrument_key == "rb2501.XSGE"
 
 
 def test_order_key_is_read_only() -> None:
@@ -110,31 +110,31 @@ def test_order_is_active_for_all_statuses() -> None:
 
 
 def test_order_create_cancel_request() -> None:
-    order = make_order(order_id="12345", symbol="rb2410", exchange=Exchange.SHFE)
+    order = make_order(order_id="12345", symbol="rb2410", exchange=Exchange.XSGE)
 
     request = order.create_cancel_request()
 
     assert request == CancelRequest(
         order_id="12345",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
     )
-    assert request.instrument_key == "rb2410.SHFE"
+    assert request.instrument_key == "rb2410.XSGE"
 
 
 def test_cancel_request_positional_field_order() -> None:
     # 与原版一致：orderid → symbol → exchange
-    request = CancelRequest("12345", "rb2410", Exchange.SHFE)
+    request = CancelRequest("12345", "rb2410", Exchange.XSGE)
 
     assert request.order_id == "12345"
     assert request.symbol == "rb2410"
-    assert request.exchange is Exchange.SHFE
+    assert request.exchange is Exchange.XSGE
 
 
 def test_order_request_defaults() -> None:
     request = OrderRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         type=OrderType.LIMIT,
         volume=10,
@@ -143,13 +143,13 @@ def test_order_request_defaults() -> None:
     assert request.price == 0
     assert request.offset is Offset.NONE
     assert request.reference == ""
-    assert request.instrument_key == "rb2410.SHFE"
+    assert request.instrument_key == "rb2410.XSGE"
 
 
 def test_order_request_creates_order_data() -> None:
     request = OrderRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         direction=Direction.LONG,
         type=OrderType.LIMIT,
         volume=10,
@@ -162,7 +162,7 @@ def test_order_request_creates_order_data() -> None:
 
     assert order.gateway_name == "CTP"
     assert order.symbol == "rb2410"
-    assert order.exchange is Exchange.SHFE
+    assert order.exchange is Exchange.XSGE
     assert order.order_id == "A001"
     assert order.type is OrderType.LIMIT
     assert order.direction is Direction.LONG

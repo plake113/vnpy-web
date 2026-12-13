@@ -1,24 +1,39 @@
-"""历史行情 CLI 测试：参数解析与 CSV 端到端导入（内存库）。"""
+"""历史行情 CLI 测试：参数解析与 CSV 端到端导入（写进行情库 delta 区）。"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.cli.market_history import build_parser, run_import_csv
-from app.crud.market_data import count_bars
+from app.core.exceptions import BadRequestError
 from app.domain.enums import Interval
-
-TZ = ZoneInfo("Asia/Shanghai")
+from app.services.market_store import MarketStore
 
 BAR_CSV = """datetime,symbol,exchange,open,high,low,close,volume,interval
-2026-11-17 09:30:00,rb2410,SHFE,3500,3501,3499,3500.5,10,1m
-2026-11-17 09:31:00,rb2410,SHFE,3500.5,3502,3500,3501,8,1m
+2026-11-17 09:30:00,rb2410,XSGE,3500,3501,3499,3500.5,10,1m
+2026-11-17 09:31:00,rb2410,XSGE,3500.5,3502,3500,3501,8,1m
 """
+
+
+def import_args(path: Path, exchange: str = "XSGE") -> list[str]:
+    return [
+        "import-csv",
+        "--file",
+        str(path),
+        "--symbol",
+        "rb2410",
+        "--exchange",
+        exchange,
+        "--interval",
+        "1m",
+    ]
+
+
+def delta_parts(market_root: Path) -> list[Path]:
+    return sorted((market_root / "1m" / "_delta").rglob("part-*.parquet"))
 
 
 def test_parser_requires_file_for_import() -> None:
@@ -28,7 +43,9 @@ def test_parser_requires_file_for_import() -> None:
         parser.parse_args(["import-csv"])
 
 
-def test_parser_rejects_tick_interval_for_sync() -> None:
+@pytest.mark.parametrize("interval", ["tick", "1h"])
+def test_parser_rejects_unsupported_intervals_for_sync(interval: str) -> None:
+    """行情库只有 1m / d；tick 未实现、小时线不在入库链路里。"""
     parser = build_parser()
 
     with pytest.raises(SystemExit):
@@ -40,69 +57,66 @@ def test_parser_rejects_tick_interval_for_sync() -> None:
                 "--symbols",
                 "rb2410",
                 "--exchange",
-                "SHFE",
+                "XSGE",
                 "--interval",
-                "tick",
+                interval,
                 "--start",
                 "2026-11-01",
             ]
         )
 
 
-async def test_import_csv_writes_rows(
-    tmp_path: Path,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
+async def test_import_csv_writes_delta(market_root: Path, tmp_path: Path) -> None:
     path = tmp_path / "bars.csv"
     path.write_text(BAR_CSV, encoding="utf-8")
-    args = build_parser().parse_args(
-        [
-            "import-csv",
-            "--file",
-            str(path),
-            "--symbol",
-            "rb2410",
-            "--exchange",
-            "SHFE",
-            "--interval",
-            "1m",
-        ]
-    )
+    args = build_parser().parse_args(import_args(path))
+    store = MarketStore(market_root)
 
-    code = await run_import_csv(args, session_factory=session_factory)
+    try:
+        code = await run_import_csv(args, market_store=store)
 
-    assert code == 0
-    async with session_factory() as session:
-        stored = await count_bars(
-            session,
-            "rb2410.SHFE",
+        assert code == 0
+        parts = delta_parts(market_root)
+        assert len(parts) == 1
+        # CSV 时间按数据源时区（Asia/Shanghai）补时区，落盘按 UTC 日期分区
+        assert parts[0].parent.name == "date=2026-11-17"
+
+        # 合并后才在 ts_major 里可见：2 根，按 UTC 存储
+        store.merge("2026-11")
+        stored = store.bars(
+            "rb2410.XSGE",
             Interval.MINUTE,
-            datetime(2026, 11, 17, tzinfo=TZ),
-            datetime(2026, 11, 18, tzinfo=TZ),
+            datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
+            datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
         )
+    finally:
+        store.close()
 
-    assert stored == 2
+    assert [bar.close_price for bar in stored] == [3500.5, 3501.0]
 
 
-async def test_import_csv_unknown_exchange_exits(
-    tmp_path: Path,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
+async def test_import_csv_tick_is_rejected(market_root: Path, tmp_path: Path) -> None:
+    """``--kind tick`` 仍在参数层保留，但落盘未实现：服务层明确拒绝。"""
     path = tmp_path / "bars.csv"
     path.write_text(BAR_CSV, encoding="utf-8")
-    args = build_parser().parse_args(
-        [
-            "import-csv",
-            "--file",
-            str(path),
-            "--symbol",
-            "rb2410",
-            "--exchange",
-            "NOT_A_MARKET",
-            "--interval",
-            "1m",
-        ]
-    )
+    args = build_parser().parse_args([*import_args(path), "--kind", "tick"])
+    store = MarketStore(market_root)
 
-    with pytest.raises(SystemExit):
-        await run_import_csv(args, session_factory=session_factory)
+    try:
+        with pytest.raises(BadRequestError, match="tick 数据暂未实现"):
+            await run_import_csv(args, market_store=store)
+    finally:
+        store.close()
+
+
+async def test_import_csv_unknown_exchange_exits(market_root: Path, tmp_path: Path) -> None:
+    path = tmp_path / "bars.csv"
+    path.write_text(BAR_CSV, encoding="utf-8")
+    args = build_parser().parse_args(import_args(path, exchange="NOT_A_MARKET"))
+    store = MarketStore(market_root)
+
+    try:
+        with pytest.raises(SystemExit):
+            await run_import_csv(args, market_store=store)
+    finally:
+        store.close()

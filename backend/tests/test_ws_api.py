@@ -88,7 +88,7 @@ def make_order(order_id: str = "0001") -> OrderData:
     return OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         type=OrderType.LIMIT,
         direction=Direction.LONG,
@@ -158,7 +158,7 @@ async def test_event_frame_carries_full_snapshot(
     frame = socket.frames("event")[0]
     assert frame["topic"] == "order"
     assert frame["data"]["order_key"] == "FAKE.0002"
-    assert frame["data"]["instrument_key"] == "rb2410.SHFE"
+    assert frame["data"]["instrument_key"] == "rb2410.XSGE"
     assert frame["data"]["status"] == "SUBMITTING"
     assert frame["data"]["reference"] == "test"
     assert frame["sent_at"].endswith("+00:00")

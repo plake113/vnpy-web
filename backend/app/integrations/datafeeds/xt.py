@@ -75,20 +75,20 @@ class XtDataFeed(DataFeed):
 
     #: 领域交易所 → xtquant 交易所码。
     EXCHANGE_MAP: Mapping[Exchange, str] = {
-        Exchange.SSE: "SH",
-        Exchange.SZSE: "SZ",
-        Exchange.BSE: "BJ",
-        Exchange.SHFE: "SF",
-        Exchange.CFFEX: "IF",
-        Exchange.INE: "INE",
-        Exchange.DCE: "DF",
-        Exchange.CZCE: "ZF",
+        Exchange.XSHG: "SH",
+        Exchange.XSHE: "SZ",
+        Exchange.BJSE: "BJ",
+        Exchange.XSGE: "SF",
+        Exchange.CCFX: "IF",
+        Exchange.XINE: "INE",
+        Exchange.XDCE: "DF",
+        Exchange.XZCE: "ZF",
         Exchange.GFEX: "GF",
     }
 
     #: 股票类交易所（集合竞价时刻与资产后缀不同）。
     STOCK_EXCHANGES: frozenset[Exchange] = frozenset(
-        {Exchange.SSE, Exchange.SZSE, Exchange.BSE}
+        {Exchange.XSHG, Exchange.XSHE, Exchange.BJSE}
     )
 
     def __init__(
@@ -383,7 +383,7 @@ class XtDataFeed(DataFeed):
         symbol = f"{request.symbol}.{self.EXCHANGE_MAP[request.exchange]}"
         # 上交所 / 深交所的期权等品种需要追加 O 后缀
         if (
-            request.exchange in (Exchange.SSE, Exchange.SZSE)
+            request.exchange in (Exchange.XSHG, Exchange.XSHE)
             and len(request.symbol) > 6
         ):
             symbol += "O"

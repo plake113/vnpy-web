@@ -29,6 +29,10 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vnpy}:${POSTGRES_PASSWORD:-vnpy_dev_password}@db:5432/${POSTGRES_DB:-vnpy-web}
       LOG_LEVEL: INFO
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080
+      # 行情库（Parquet + DuckDB）在容器外：宿主机目录挂进来，只读
+      MARKET_ROOT: /data/market
+    volumes:
+      - ${MARKET_HOST_DIR:-D:/data/market}:/data/market:ro
     ports:
       - "8000:8000"
     depends_on:

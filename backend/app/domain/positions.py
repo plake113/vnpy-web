@@ -12,7 +12,7 @@
 - 字段名、默认值与构造顺序不变：``direction`` 是必填字段，其余数值字段默认 0。
 
 持仓是**按方向跟踪**的：同一合约的多头与空头是两条记录
-（``rb2410.SHFE.LONG`` / ``rb2410.SHFE.SHORT``）；净持仓网关由适配层折算后同样以
+（``rb2410.XSGE.LONG`` / ``rb2410.XSGE.SHORT``）；净持仓网关由适配层折算后同样以
 多空方向上报，因此不需要单独的净仓结构。
 """
 
@@ -54,5 +54,5 @@ class PositionData(InstrumentKeyMixin, BaseData):
 
     @property
     def position_key(self) -> str:
-        """跨网关 + 合约 + 方向的持仓键，例如 ``CTP.rb2410.SHFE.LONG``（原 ``vt_positionid``）。"""
+        """跨网关 + 合约 + 方向的持仓键，例如 ``CTP.rb2410.XSGE.LONG``（原 ``vt_positionid``）。"""
         return build_position_key(self.gateway_name, self.instrument_key, self.direction)

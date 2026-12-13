@@ -56,7 +56,7 @@ class BarOnlyDataFeed(DataFeed):
 def make_request(symbol: str = "rb2410") -> HistoryRequest:
     return HistoryRequest(
         symbol=symbol,
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         start=datetime(2026, 11, 1),
         end=datetime(2026, 11, 17),
         interval=Interval.MINUTE,
@@ -67,7 +67,7 @@ def make_bar(symbol: str = "rb2410", close_price: float = 3500) -> BarData:
     return BarData(
         gateway_name="FAKE",
         symbol=symbol,
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=datetime(2026, 11, 17, 9, 30),
         interval=Interval.MINUTE,
         close_price=close_price,
@@ -93,7 +93,7 @@ async def test_query_bar_history_returns_batch_and_forwards_request() -> None:
 
     assert [bar.close_price for bar in bars] == [3500, 3501]
     assert datafeed.requests == [request]
-    assert datafeed.requests[0].instrument_key == "rb2410.SHFE"
+    assert datafeed.requests[0].instrument_key == "rb2410.XSGE"
 
 
 async def test_query_bar_history_filters_by_instrument() -> None:
@@ -150,7 +150,7 @@ async def test_tick_history_can_be_implemented_by_subclass() -> None:
 
     ticks = await TickDataFeed().query_tick_history(make_request())
 
-    assert [tick.instrument_key for tick in ticks] == ["rb2410.SHFE"]
+    assert [tick.instrument_key for tick in ticks] == ["rb2410.XSGE"]
 
 
 def test_abstract_datafeed_cannot_be_instantiated() -> None:

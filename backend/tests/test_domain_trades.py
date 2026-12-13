@@ -22,7 +22,7 @@ def make_trade(**overrides: object) -> TradeData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "order_id": "12345",
         "trade_id": "90001",
     }
@@ -59,7 +59,7 @@ def test_trade_defaults() -> None:
 def test_trade_keys_are_derived() -> None:
     trade = make_trade()
 
-    assert trade.instrument_key == "rb2410.SHFE"
+    assert trade.instrument_key == "rb2410.XSGE"
     assert trade.order_key == "CTP.12345"
     assert trade.trade_key == "CTP.90001"
 

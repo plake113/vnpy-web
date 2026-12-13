@@ -35,7 +35,7 @@ def order_payload(**overrides: object) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "gateway_name": "FAKE",
         "symbol": "rb2410",
-        "exchange": "SHFE",
+        "exchange": "XSGE",
         "direction": "LONG",
         "type": "LIMIT",
         "volume": 2,
@@ -50,7 +50,7 @@ def make_order(order_id: str = "0007") -> OrderData:
     return OrderData(
         gateway_name="FAKE",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         order_id=order_id,
         type=OrderType.LIMIT,
         direction=Direction.LONG,
@@ -80,7 +80,7 @@ async def test_create_order_returns_order_key_and_pushes_status(
 
     assert len(gateway.sent) == 1
     sent = gateway.sent[0]
-    assert sent.instrument_key == "rb2410.SHFE"
+    assert sent.instrument_key == "rb2410.XSGE"
     assert sent.volume == 3
     assert sent.price == 3499
 
@@ -171,7 +171,7 @@ async def test_cancel_order_uses_oms_snapshot(
     assert len(gateway.cancelled) == 1
     cancel = gateway.cancelled[0]
     assert cancel.order_id == "0001"
-    assert cancel.instrument_key == "rb2410.SHFE"
+    assert cancel.instrument_key == "rb2410.XSGE"
 
 
 async def test_cancel_order_falls_back_to_database(

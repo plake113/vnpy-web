@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 #: 需要显式区分平今 / 平昨的交易所（上期所、上期能源）。
-_CLOSE_YESTERDAY_EXCHANGES: frozenset[Exchange] = frozenset({Exchange.SHFE, Exchange.INE})
+_CLOSE_YESTERDAY_EXCHANGES: frozenset[Exchange] = frozenset({Exchange.XSGE, Exchange.XINE})
 
 
 class PositionHolding:

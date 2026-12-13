@@ -14,8 +14,8 @@
   原实现把 gettext 翻译后的中文直接作为枚举值。中文展示名保留在 ``label`` 属性中；
 - 不再依赖 ``vnpy/trader/locale``，界面文案统一交给前端 i18n；
 - ``Offset.NONE`` 由空字符串 ``""`` 改为 ``"NONE"``，避免 API / 数据库出现空枚举值；
-- ``Exchange`` / ``Currency`` / ``Interval`` 的成员与取值与原版完全一致，
-  因为 ``vt_symbol`` 等标识由 ``exchange.value`` 拼接而来。
+- ``Exchange`` 的成员与取值改为 **ISO 10383 MIC**（见该类文档）；``Currency``（本就是
+  ISO 4217）与 ``Interval`` 的成员与取值仍与原版一致。
 """
 
 from __future__ import annotations
@@ -202,66 +202,83 @@ _OPTION_TYPE_LABELS: dict[OptionType, str] = {
 
 
 class Exchange(StrEnum):
-    """交易所 / 交易场所。
+    """交易场所，取值是 **ISO 10383 的 MIC**（Market Identifier Code）。
 
-    取值与原 vnpy 完全一致（部分名称缩写与直觉不同，例如 EUREX 的值为 ``EUX``），
-    因为 ``symbol.exchange.value`` 会拼进 ``vt_symbol``。
+    成员名与 ``value`` 完全相同（都是 4 位 MIC），这样 ``instrument_key`` 里的场所段
+    天然是标准码，跨数据源、跨券商、跨语言都能直接对齐，不需要维护厂商缩写表。
+
+    与 vnpy 的差异：原实现的成员与取值是厂商缩写（``SSE`` / ``SZSE`` / ``SHFE`` …），
+    其中若干与 ISO 清单冲突（北交所 ``BSE`` 撞布加勒斯特现货市场 ``XBSE``、
+    上金所 ``SGE`` 撞上期所的 ``XSGE``），因此整体改为 MIC。ISO 清单里查无对应码、
+    本质又不是场所的成员（``SMART`` / ``ISLAND`` / ``EDGEA`` / ``IBKRATS`` /
+    ``IDEALPRO`` 这类券商路由目的地，``GLOBEX`` 这类电子平台，以及 ``CFE`` /
+    ``DME`` / ``TOCOM`` / ``ICE`` / ``EUNX``）已删除：接入真实网关时按该网关实际
+    对接的市场补回对应的 MIC；多市场运营者（如泛欧）用它每个市场的 MIC。
+
+    特例：
+
+    - ``XOFF``：场外交易（上市工具），替代原 ``OTC``；
+    - ``XXXX``：无市场（本地生成数据 / 尚未确定场所），替代原 ``LOCAL`` / ``GLOBAL``。
+
+    期货交易所的码与直觉不同，以 ISO 官方清单为准：上期所 ``XSGE``（不是 ``XSHF``）、
+    上金所 ``SGEX``、广期所 ``GFEX``、中金所 ``CCFX``；北交所 ``BJSE``（``XBSE``
+    是布加勒斯特的现货市场）。
     """
 
-    # 中国内地
-    CFFEX = "CFFEX"  # 中国金融期货交易所
-    SHFE = "SHFE"  # 上海期货交易所
-    CZCE = "CZCE"  # 郑州商品交易所
-    DCE = "DCE"  # 大连商品交易所
-    INE = "INE"  # 上海国际能源交易中心
-    GFEX = "GFEX"  # 广州期货交易所
-    SSE = "SSE"  # 上海证券交易所
-    SZSE = "SZSE"  # 深圳证券交易所
-    BSE = "BSE"  # 北京证券交易所
-    SHHK = "SHHK"  # 沪港通
-    SZHK = "SZHK"  # 深港通
-    SGE = "SGE"  # 上海黄金交易所
-    WXE = "WXE"  # 无锡不锈钢电子交易中心
-    CFETS = "CFETS"  # 外汇交易中心
-    XBOND = "XBOND"  # 外汇交易中心 X-Bond
+    # 中国内地：证券交易所
+    XSHG = "XSHG"  # 上海证券交易所（原 SSE）
+    XSHE = "XSHE"  # 深圳证券交易所（原 SZSE）
+    BJSE = "BJSE"  # 北京证券交易所（原 BSE；XBSE 属于布加勒斯特）
+    XSSC = "XSSC"  # 上交所 沪港通（原 SHHK）
+    XSEC = "XSEC"  # 深交所 深港通（原 SZHK）
 
-    # 境外
-    SMART = "SMART"  # 美股智能路由
-    NYSE = "NYSE"  # 纽约证券交易所
-    NASDAQ = "NASDAQ"  # 纳斯达克交易所
-    ARCA = "ARCA"  # 纽交所高增长板
-    EDGEA = "EDGEA"  # Direct Edge 交易所
-    ISLAND = "ISLAND"  # 纳斯达克 Island ECN
-    BATS = "BATS"  # Bats 交易所
-    IEX = "IEX"  # 投资者交易所
-    AMEX = "AMEX"  # 美国证券交易所
-    TSE = "TSE"  # 多伦多证券交易所
-    NYMEX = "NYMEX"  # 纽约商业交易所
-    COMEX = "COMEX"  # 纽约商品交易所
-    GLOBEX = "GLOBEX"  # 芝加哥商业交易所 Globex
-    IDEALPRO = "IDEALPRO"  # 盈透外汇 ECN
-    CME = "CME"  # 芝加哥商业交易所
-    ICE = "ICE"  # 洲际交易所
-    SEHK = "SEHK"  # 香港联合交易所
-    HKFE = "HKFE"  # 香港期货交易所
-    SGX = "SGX"  # 新加坡交易所
-    CBOT = "CBOT"  # 芝加哥期货交易所
-    CBOE = "CBOE"  # 芝加哥期权交易所
-    CFE = "CFE"  # CBOE 期货交易所
-    DME = "DME"  # 迪拜商品交易所
-    EUREX = "EUX"  # 欧洲期货交易所
-    APEX = "APEX"  # 亚太交易所
-    LME = "LME"  # 伦敦金属交易所
-    BMD = "BMD"  # 马来西亚衍生品交易所
-    TOCOM = "TOCOM"  # 东京商品交易所
-    EUNX = "EUNX"  # 泛欧交易所
-    KRX = "KRX"  # 韩国交易所
-    OTC = "OTC"  # 场外交易市场
-    IBKRATS = "IBKRATS"  # 盈透证券美股模拟交易所
+    # 中国内地：期货 / 衍生品
+    CCFX = "CCFX"  # 中国金融期货交易所（原 CFFEX）
+    XSGE = "XSGE"  # 上海期货交易所（原 SHFE；不是 XSHF）
+    XZCE = "XZCE"  # 郑州商品交易所（原 CZCE）
+    XDCE = "XDCE"  # 大连商品交易所（原 DCE）
+    XINE = "XINE"  # 上海国际能源交易中心（原 INE，SHFE 的分段）
+    GFEX = "GFEX"  # 广州期货交易所（原 GFEX，本身不带 X 前缀）
+    SGEX = "SGEX"  # 上海黄金交易所（原 SGE；XSGE 是上期所）
+    CSSX = "CSSX"  # 无锡不锈钢电子交易中心（原 WXE）
+
+    # 中国内地：场外 / 债券
+    XCFE = "XCFE"  # 中国外汇交易中心，含 X-Bond（原 CFETS / XBOND）
+
+    # 北美：股票
+    XNYS = "XNYS"  # 纽约证券交易所（原 NYSE）
+    XNAS = "XNAS"  # 纳斯达克（原 NASDAQ）
+    ARCX = "ARCX"  # 纽交所 Arca（原 ARCA）
+    XASE = "XASE"  # 纽交所美国板（原 AMEX）
+    BATS = "BATS"  # Cboe BZX 股票（原 BATS）
+    IEXG = "IEXG"  # 投资者交易所（原 IEX）
+
+    # 北美：期货 / 期权
+    XCME = "XCME"  # 芝加哥商业交易所（原 CME / GLOBEX）
+    XCBT = "XCBT"  # 芝加哥期货交易所（原 CBOT）
+    XNYM = "XNYM"  # 纽约商业交易所（原 NYMEX）
+    XCEC = "XCEC"  # 商品交易中心 / COMEX（原 COMEX）
+    XCBO = "XCBO"  # Cboe 期权（原 CBOE / CFE）
+    XTSE = "XTSE"  # 多伦多证券交易所（原 TSE）
+
+    # 欧洲
+    XEUR = "XEUR"  # 欧洲期货交易所 Eurex（原 EUREX，原值 EUX 不是 MIC）
+    XLME = "XLME"  # 伦敦金属交易所（原 LME）
+    IFEU = "IFEU"  # ICE 期货欧洲（原 ICE）
+    IFUS = "IFUS"  # ICE 期货美国（ICE 无单一 MIC，拆成欧洲 / 美国两个）
+
+    # 亚太
+    XHKG = "XHKG"  # 香港交易所（原 SEHK）
+    XHKF = "XHKF"  # 香港期货交易所（原 HKFE）
+    XSES = "XSES"  # 新加坡交易所（原 SGX）
+    XKLS = "XKLS"  # 马来西亚交易所衍生品（原 BMD）
+    APEX = "APEX"  # 亚太交易所（原 APEX）
+    XKRX = "XKRX"  # 韩国交易所（原 KRX）
 
     # 特殊用途
-    LOCAL = "LOCAL"  # 本地生成数据
-    GLOBAL = "GLOBAL"  # 尚未支持的具体交易所
+    XOFF = "XOFF"  # 场外交易（上市工具）（原 OTC）
+    XXXX = "XXXX"  # 无市场：本地生成 / 尚未确定场所（原 LOCAL / GLOBAL）
+
 
 
 class Currency(StrEnum):

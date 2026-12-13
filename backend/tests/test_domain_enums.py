@@ -89,15 +89,24 @@ def test_labels_keep_original_chinese_text() -> None:
     assert OptionType.CALL.label == "看涨期权"
 
 
-def test_exchange_codes_preserved() -> None:
-    # 与原版一致：EUREX 的代码是 EUX，而不是枚举名
-    assert len(Exchange) == 49
-    assert Exchange.CFFEX.value == "CFFEX"
-    assert Exchange.XBOND.value == "XBOND"
-    assert Exchange.EUREX.value == "EUX"
-    assert Exchange.IBKRATS.value == "IBKRATS"
-    assert Exchange.LOCAL.value == "LOCAL"
-    assert Exchange.GLOBAL.value == "GLOBAL"
+def test_exchange_members_are_iso_mic_codes() -> None:
+    """成员名与取值都是 ISO 10383 MIC；场所码不再使用厂商缩写。"""
+    assert len(Exchange) == 38
+    assert all(member.name == member.value for member in Exchange)
+    assert all(len(member.value) == 4 for member in Exchange)
+    assert len({member.value for member in Exchange}) == len(Exchange)
+
+    # 与直觉不同的几个：以 ISO 官方清单为准，不按交易所英文缩写推断
+    assert Exchange.XSHG.value == "XSHG"  # 上交所（不是 SSE）
+    assert Exchange.XSGE.value == "XSGE"  # 上期所（不是 XSHF）
+    assert Exchange.SGEX.value == "SGEX"  # 上金所（XSGE 归上期所）
+    assert Exchange.BJSE.value == "BJSE"  # 北交所（XBSE 属于布加勒斯特）
+    assert Exchange.CCFX.value == "CCFX"  # 中金所（不是 XCFE）
+    assert Exchange.GFEX.value == "GFEX"  # 广期所（本身不带 X 前缀）
+
+    # 特殊用途走 ISO 的 XOFF（场外）/ XXXX（无市场）
+    assert Exchange.XOFF.value == "XOFF"
+    assert Exchange.XXXX.value == "XXXX"
 
 
 def test_currency_and_interval_codes_preserved() -> None:

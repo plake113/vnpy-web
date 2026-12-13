@@ -4,14 +4,15 @@
 
 1. 继承 :class:`app.models.base.Base`（通常同时混入 ``TimestampMixin``）；
 2. 在 ``app/models/__init__.py`` 中导入，确保注册进 ``Base.metadata``；
-3. 同步更新 ``backend/schema.sql``（当前结构的唯一事实），再跑 ``python scripts/init_db.py``。
+3. 同步更新 ``backend/schema.sql``（当前结构的唯一事实），由 ``scripts/gen_schema.py``
+   从模型重新生成；建库 / 补表跑 ``python -m app.cli.db``。
 """
 
 from __future__ import annotations
 
 from app.models.base import Base, TimestampMixin
 from app.models.item import Item
-from app.models.market_data import BarRecord, InstrumentRecord, TickRecord
+from app.models.market_data import InstrumentRecord
 from app.models.trading import (
     AccountRecord,
     ContractRecord,
@@ -23,7 +24,6 @@ from app.models.trading import (
 
 __all__ = [
     "AccountRecord",
-    "BarRecord",
     "Base",
     "ContractRecord",
     "InstrumentRecord",
@@ -31,7 +31,6 @@ __all__ = [
     "OrderRecord",
     "PositionRecord",
     "QuoteRecord",
-    "TickRecord",
     "TimestampMixin",
     "TradeRecord",
 ]

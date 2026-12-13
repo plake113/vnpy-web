@@ -4,7 +4,7 @@
 
 - 字段集合、顺序与默认值与原版一致（网关适配层无需重新映射）；
 - ``instrument_key`` 由 ``symbol`` + ``exchange`` 派生（原 ``vt_symbol``），
-  且交易所代码使用 ``exchange.value``（如 ``EUREX`` → ``EUX``）；
+  且交易所段使用 ``exchange.value``，即 ISO 10383 MIC（如 ``XSHG``）；
 - ``BaseData.extra`` 不参与构造、默认 ``None``；
 - dataclass 的相等性与可变性语义保持（行情对象会在网关回调中被逐字段更新）。
 """
@@ -28,7 +28,7 @@ def make_tick(**overrides: object) -> TickData:
     values: dict[str, object] = {
         "gateway_name": "CTP",
         "symbol": "rb2410",
-        "exchange": Exchange.SHFE,
+        "exchange": Exchange.XSGE,
         "datetime": TICK_DATETIME,
     }
     values.update(overrides)
@@ -57,7 +57,7 @@ def test_base_data_requires_gateway_name() -> None:
 def test_tick_instrument_key_is_derived_from_symbol_and_exchange() -> None:
     tick = make_tick()
 
-    assert tick.instrument_key == "rb2410.SHFE"
+    assert tick.instrument_key == "rb2410.XSGE"
     # 派生属性不是 dataclass 字段，避免与 symbol / exchange 失去同步
     assert "instrument_key" not in {field.name for field in dataclasses.fields(tick)}
 
@@ -66,26 +66,26 @@ def test_tick_instrument_key_follows_field_mutation() -> None:
     tick = make_tick()
 
     tick.symbol = "rb2501"
-    assert tick.instrument_key == "rb2501.SHFE"
+    assert tick.instrument_key == "rb2501.XSGE"
 
-    tick.exchange = Exchange.INE
-    assert tick.instrument_key == "rb2501.INE"
+    tick.exchange = Exchange.XINE
+    assert tick.instrument_key == "rb2501.XINE"
 
 
 def test_instrument_key_is_read_only() -> None:
     tick = make_tick()
 
     with pytest.raises(AttributeError):
-        tick.instrument_key = "rb2410.DCE"  # type: ignore[misc]
+        tick.instrument_key = "rb2410.XDCE"  # type: ignore[misc]
 
 
 def test_tick_field_order_and_defaults() -> None:
     """位置参数顺序与原版一致：gateway_name → symbol → exchange → datetime。"""
-    tick = TickData("CTP", "rb2410", Exchange.SHFE, TICK_DATETIME)
+    tick = TickData("CTP", "rb2410", Exchange.XSGE, TICK_DATETIME)
 
     assert tick.gateway_name == "CTP"
     assert tick.symbol == "rb2410"
-    assert tick.exchange is Exchange.SHFE
+    assert tick.exchange is Exchange.XSGE
     assert tick.datetime == TICK_DATETIME
 
     assert tick.name == ""
@@ -180,7 +180,7 @@ def test_bar_fields_and_defaults() -> None:
     bar = BarData(
         gateway_name="CTP",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=TICK_DATETIME,
     )
 
@@ -189,7 +189,7 @@ def test_bar_fields_and_defaults() -> None:
     assert bar.volume == 0
     assert bar.turnover == 0
     assert bar.open_interest == 0
-    assert bar.instrument_key == "rb2410.SHFE"
+    assert bar.instrument_key == "rb2410.XSGE"
     assert bar.extra is None
 
 
@@ -197,7 +197,7 @@ def test_bar_with_interval() -> None:
     bar = BarData(
         gateway_name="CTP",
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         datetime=TICK_DATETIME,
         interval=Interval.MINUTE,
         open_price=3500,
@@ -213,9 +213,9 @@ def test_bar_with_interval() -> None:
 
 def test_subscribe_request_requires_symbol_and_exchange() -> None:
     # 请求对象不承载网关数据，与原版一致：不是 BaseData 子类
-    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.SHFE)
+    request = SubscribeRequest(symbol="rb2410", exchange=Exchange.XSGE)
 
-    assert request.instrument_key == "rb2410.SHFE"
+    assert request.instrument_key == "rb2410.XSGE"
     assert not isinstance(request, BaseData)
 
     with pytest.raises(TypeError):
@@ -223,11 +223,11 @@ def test_subscribe_request_requires_symbol_and_exchange() -> None:
 
 
 def test_history_request_defaults() -> None:
-    request = HistoryRequest(symbol="rb2410", exchange=Exchange.SHFE, start=TICK_DATETIME)
+    request = HistoryRequest(symbol="rb2410", exchange=Exchange.XSGE, start=TICK_DATETIME)
 
     assert request.end is None
     assert request.interval is None
-    assert request.instrument_key == "rb2410.SHFE"
+    assert request.instrument_key == "rb2410.XSGE"
 
 
 def test_history_request_with_range_and_interval() -> None:
@@ -235,7 +235,7 @@ def test_history_request_with_range_and_interval() -> None:
     end = datetime(2026, 11, 16)
     request = HistoryRequest(
         symbol="rb2410",
-        exchange=Exchange.SHFE,
+        exchange=Exchange.XSGE,
         start=start,
         end=end,
         interval=Interval.DAILY,

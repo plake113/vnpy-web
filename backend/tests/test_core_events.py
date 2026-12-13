@@ -35,7 +35,7 @@ async def test_publish_delivers_event_to_subscriber() -> None:
 async def test_publish_without_subscribers_is_noop() -> None:
     bus = EventBus()
     await bus.publish(Topics.TIMER)
-    await bus.publish(Topics.TICK.scoped("rb2410.SHFE"), 1)
+    await bus.publish(Topics.TICK.scoped("rb2410.XSGE"), 1)
 
 
 async def test_unscoped_subscription_receives_all_scopes() -> None:
@@ -43,8 +43,8 @@ async def test_unscoped_subscription_receives_all_scopes() -> None:
     received: list[object] = []
     bus.subscribe(Topics.TICK, lambda event: received.append(event.data))
 
-    await bus.publish(Topics.TICK.scoped("rb2410.SHFE"), 1)
-    await bus.publish(Topics.TICK.scoped("IF2412.CFFEX"), 2)
+    await bus.publish(Topics.TICK.scoped("rb2410.XSGE"), 1)
+    await bus.publish(Topics.TICK.scoped("IF2412.CCFX"), 2)
     await bus.publish(Topics.TICK, 3)
 
     assert received == [1, 2, 3]
@@ -53,10 +53,10 @@ async def test_unscoped_subscription_receives_all_scopes() -> None:
 async def test_scoped_subscription_only_receives_same_scope() -> None:
     bus = EventBus()
     received: list[object] = []
-    bus.subscribe(Topics.TICK.scoped("rb2410.SHFE"), lambda event: received.append(event.data))
+    bus.subscribe(Topics.TICK.scoped("rb2410.XSGE"), lambda event: received.append(event.data))
 
-    await bus.publish(Topics.TICK.scoped("rb2410.SHFE"), 1)
-    await bus.publish(Topics.TICK.scoped("IF2412.CFFEX"), 2)
+    await bus.publish(Topics.TICK.scoped("rb2410.XSGE"), 1)
+    await bus.publish(Topics.TICK.scoped("IF2412.CCFX"), 2)
     await bus.publish(Topics.TICK, 3)
 
     assert received == [1]
@@ -67,10 +67,10 @@ async def test_subscribe_all_receives_every_event() -> None:
     received: list[Event] = []
     bus.subscribe_all(received.append)
 
-    await bus.publish(Topics.TICK.scoped("rb2410.SHFE"), 1)
+    await bus.publish(Topics.TICK.scoped("rb2410.XSGE"), 1)
     await bus.publish(Topics.ORDER, 2)
 
-    assert [str(event.topic) for event in received] == ["eTick.rb2410.SHFE", "eOrder"]
+    assert [str(event.topic) for event in received] == ["eTick.rb2410.XSGE", "eOrder"]
     # 每类事件只投递一次
     assert len(received) == 2
 
@@ -272,20 +272,20 @@ async def test_timer_start_stop_validation() -> None:
 
 
 def test_event_topic_equality_and_hash() -> None:
-    first = EventTopic("eTick", "rb2410.SHFE")
-    second = EventTopic("eTick", "rb2410.SHFE")
+    first = EventTopic("eTick", "rb2410.XSGE")
+    second = EventTopic("eTick", "rb2410.XSGE")
 
     assert first == second
     assert hash(first) == hash(second)
-    assert first != EventTopic("eTick", "IF2412.CFFEX")
+    assert first != EventTopic("eTick", "IF2412.CCFX")
     assert first != Topics.TICK
     assert {first: "ok"}[second] == "ok"
 
 
 def test_event_topic_string_forms() -> None:
     assert str(Topics.TICK) == "eTick"
-    assert str(Topics.TICK.scoped("rb2410.SHFE")) == "eTick.rb2410.SHFE"
-    assert Topics.TICK.scoped("rb2410.SHFE").unscoped == Topics.TICK
+    assert str(Topics.TICK.scoped("rb2410.XSGE")) == "eTick.rb2410.XSGE"
+    assert Topics.TICK.scoped("rb2410.XSGE").unscoped == Topics.TICK
 
     with pytest.raises(ValueError, match="scope 不能为空"):
         Topics.TICK.scoped("")

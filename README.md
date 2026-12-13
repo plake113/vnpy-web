@@ -1,4 +1,4 @@
-# vnpy Web 迁移项目 · 全栈架构骨架
+﻿# vnpy Web 迁移项目 · 全栈架构骨架
 
 将 vnpy（VeighNa）量化交易框架从桌面端迁移为 Web 系统：
 **Python 后端（FastAPI + SQLAlchemy 异步）+ TypeScript 前端（React 19 + Vite）**。
@@ -36,12 +36,12 @@ vnpy/                            # 仓库根目录
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
 │   ├── schema.sql               # 当前数据库结构（唯一事实）
-│   ├── scripts/
-│   │   └── init_db.py           # 按 schema.sql 建库（幂等）
+│   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、行情库重建等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入
 │   │   ├── api/
-│   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep
+│   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
 │   │   │   └── v1/
 │   │   │       ├── router.py
@@ -50,10 +50,10 @@ vnpy/                            # 仓库根目录
 │   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators）
 │   │   ├── integrations/        # 网关 / 数据源异步端口（gateway.py、datafeed.py）
 │   │   ├── middleware/          # request_context.py
-│   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py、trading.py
+│   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
-│   │   ├── crud/                # base.py（通用 CRUD）、item.py、market_data.py、trading.py
-│   │   ├── services/            # item.py、trading/oms.py、runtime.py、persistence.py、queries.py（业务规则与交易运行时）
+│   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、item.py、trading/（OMS、运行时、持久化、查询）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -90,7 +90,7 @@ pip install -e ".[dev]"
 cp .env.example .env          # 按需修改
 # 默认连接 postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web
 # 本地没有 PG 时，把 .env 里 DATABASE_URL 改成 sqlite+aiosqlite:///./data/app.db
-python scripts/init_db.py    # 按 schema.sql 建表（幂等）
+python -m app.cli.db           # 按 schema.sql 建表（幂等）
 uvicorn app.main:app --reload
 ```
 
@@ -122,7 +122,7 @@ docker compose up --build
 | 后端（FastAPI） | <http://localhost:8000/docs> |
 | PostgreSQL | `localhost:5432`，库名 `vnpy-web` |
 
-后端容器启动时自动执行 `python scripts/init_db.py` 按 schema.sql 建表。首次构建需要拉取依赖，耗时较长。
+后端容器启动时自动执行 `python -m app.cli.db` 按 schema.sql 建表。首次构建需要拉取依赖，耗时较长。
 
 ## 环境变量
 
@@ -136,6 +136,7 @@ docker compose up --build
 | `DATABASE_URL` | `postgresql+asyncpg://vnpy:vnpy_dev_password@localhost:5432/vnpy-web` | 支持 `postgresql://` 简写并自动补 asyncpg；SQLite 用 `sqlite+aiosqlite:///./data/app.db` |
 | `DATABASE_ECHO` | `false` | 是否打印 SQL |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
+| `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔 |
@@ -158,91 +159,95 @@ docker compose up --build
 
 ## 历史数据导入
 
-可反复查询的数据源走「适配器 → 清洗 → 幂等入库 → `/api/v1/market/bars` 查询」，
-写入的是 PostgreSQL 的 `bars` / `ticks`（在线 / 增量数据）；**全量 1 分钟历史不进 PG**，
-走下面的「研究侧数据层」导出成 Parquet。适配器实现 `app/integrations/datafeed.py`
-的 `DataFeed` 端口，SDK 懒加载，没装对应依赖也能正常启动与跑测试。
+可反复查询的数据源走「适配器 → 清洗 → 幂等落盘 → `/api/v1/market/bars` 查询」，
+写入的是 **Parquet 行情库的 delta 区**（`{MARKET_ROOT}/{1m,d}/_delta/date=YYYY-MM-DD/`）；
+**PostgreSQL 不再保存行情**，只留交易表与证券主数据（`instruments`）。适配器实现
+`app/integrations/datafeed.py` 的 `DataFeed` 端口，SDK 懒加载，没装对应依赖也能正常
+启动与跑测试。
 
 | 数据源 | 周期 | Tick | 依赖 |
 | --- | --- | --- | --- |
-| CSV | 任意 | ✅ | 无 |
-| TuShare | 1 分钟 / 1 小时 / 日线 | ❌ | `pip install -e ".[data]"` + `TUSHARE_TOKEN` |
-| 迅投研 XT | 1 分钟 / 日线 | ✅ | 自行安装 xtquant；`XT_USERNAME=client` 或 token 模式 |
+| CSV | 1 分钟 / 日线 | ⚠️ 落盘未实现 | 无 |
+| TuShare | 1 分钟 / 日线 | ❌ | `pip install -e ".[data]"` + `TUSHARE_TOKEN` |
+| 迅投研 XT | 1 分钟 / 日线 | ⚠️ 落盘未实现 | 自行安装 xtquant；`XT_USERNAME=client` 或 token 模式 |
 
 ```bash
 cd backend
 
 # 1) CSV：零依赖，先把管道跑通
 python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \
-    --symbol rb2410 --exchange SHFE --interval 1m
+    --symbol rb2410 --exchange XSGE --interval 1m
 
-# 2) 网络数据源：按已入库水位增量续跑
+# 2) 网络数据源：按区间同步（delta 按天幂等，重拉安全）
 python -m app.cli.market_history sync --source tushare \
-    --symbols rb2410 --exchange SHFE --interval 1m --start 2025-01-01
+    --symbols rb2410 --exchange XSGE --interval 1m --start 2025-01-01
 
-# 3) 同理可换 --source xt（K 线 / Tick）
+# 3) 同理可换 --source xt
 ```
-
-**一次性数据集**（导完就不再用）不实现端口，写成独立脚本。通达信 `.lc1` 的
-全量历史走下面「研究侧数据层」的 `export_parquet.py`，**不再导入 PostgreSQL**：
-48 亿行的 1m 事实表已经迁到 Parquet，PG 里只保留本节的增量同步（小体量、多周期）。
-
-```bash
-cd backend
-python scripts/export_parquet.py --out D:/data/1min --stage raw --workers 12 \
-    --root "D:/data/1min/vipdoc_个股_2000-2026.9.30(完整版)" \
-    --root "D:/data/1min/vipdoc_场内基金_2000-2026.9.30(完整版)" \
-    --root "D:/data/1min/vipdoc_指数_2000-2026.9.30 (完整版)"
-```
-
-解码器在 `scripts/lc1_reader.py`，由导出脚本与历史的 PG 导入脚本共用同一套口径
-（垃圾前缀过滤、09:30 竞价合并、结束时间 → 开始时间）；PG 导入脚本已在
-删表时一并删除；需要回 PG 时按 `schema.sql` 的对应表结构重建再跑。
 
 约定：
 
+- **周期只有 1m / d**：小时线由 1m 聚合得到，入库链路不生成；`--interval 1h` 会被拒绝；
 - CSV 的 `datetime` 视为 K 线**开始时间**；TuShare / XT 的源时间是结束时间，适配器回退一个周期；
-- 适配器输出带时区的时间（默认 `Asia/Shanghai`），仓储统一转 UTC 存储；
-- 重复导入安全（`ON CONFLICT DO NOTHING`）；修正历史数据需"先删后导"；
-- `sync` 默认从最后一条已存 K 线续跑，`--no-resume` 强制从 `--start` 重拉；
-- 未走完的当日日线会被过滤，集合竞价会合并进开盘第一根（XT / 通达信）；
-- 通达信 `.lc1` 全量约 118GB / 5625 个文件 / 约 34 亿根，SQLite 不适合全量入库；
-  建议按 `--symbols` 或 `--start` 选择性导入，全量请换 PostgreSQL（分区 + `COPY`）。
+- 适配器输出带时区的时间（默认 `Asia/Shanghai`），落盘统一转成 **UTC**，并按 UTC 日期分区；
+- **按天覆盖**：同一天重复导入会先删当天目录（行情不可变，重导即覆盖），
+  所以一个交易日应一次导完；分批导同一天的后半段会覆盖前半段；
+- `sync` 不再有「按已入库水位续跑」：水位原来存在 PostgreSQL 概览查询里，行情链路离开 PG
+  后没有这个便宜入口；delta 按天幂等，重拉整段是安全的；
+- Tick（`--kind tick`）落盘尚未实现，会明确报错，不会写进半成品结构；
+- 未走完的当日日线会被过滤，集合竞价会合并进开盘第一根（XT / 通达信）。
 
-## 研究侧数据层（Parquet + DuckDB）
+## 行情库（Parquet + DuckDB）
 
-日频选股是「日频 + 全市场横截面」负载，和 Web API 的「单标的区间查询」是两类访问。
-研究侧不经过 PostgreSQL：1 分钟线导出成 Parquet（时间序月布局），日线物化一层，
-用 DuckDB 直接查（进程内库，不需要部署服务）。
+行情读取不经过 PostgreSQL：`MarketStore`（`app/services/market_store.py`）是**唯一入口**，
+DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta、按月合并。
+`/api/v1/market/bars` 与 `/api/v1/market/overview` 都从这里取数。
+
+```text
+{MARKET_ROOT}（默认 D:/data/market，环境变量 MARKET_ROOT）
+├── 1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线：带 mic 列，文件内按 (ts, symbol)
+├── 1m/symbol_year/year=YYYY/bucket=XX/data.parquet # 分钟线第二份：文件内按 (symbol, ts)，桶键=代码前两位
+├── 1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区（导入写这里）
+├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日 00:00 UTC
+├── d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
+└── _meta/{schema.json, month=YYYY-MM.json}       # 行数与首末时间（概览读它）
+```
+
+**为什么两份布局**：同一份文件不可能同时对「按时间的横截面」和「按标的的时序」都快。
+`ts_major` 文件内按 `(ts, symbol)` 排，单日横截面只扫 5/10,140 个 row group（0.14 秒），
+但单标的 20 年要扫全部 273 个文件（11 秒）；`symbol_year` 按 `(symbol, ts)` 排，单标的
+查询只扫 1 个 row group，实测 **20 年 0.13 秒**。`MarketStore.bars` 按查询跨度自动选：
+≤3 个月走 `ts_major`（最近 240 根约 0.1 秒），更长走 `symbol_year`；后者**缺年份时自动
+回退**，不会静默返回半份数据。
+
+重建第二份布局：`python scripts/build_symbol_layout.py --jobs 3`（先按月分桶到暂存区，
+再按年合并；2026-12-13 实测全量约 55 分钟 + 45 分钟合并，产物约 46.7 GB）。
 
 ```bash
 cd backend
-pip install -e ".[research]"     # 只装一个包：duckdb（它自带 Parquet 读写）
 
-# 1) 1m → Parquet，时间序月布局（year=/month=/，文件内按 ts, symbol 排序）
-python scripts/export_parquet.py --out D:/data/1min --workers 8 \
-    --root "D:/data/1min/vipdoc_个股_2000-2026.9.30(完整版)" \
-    --root "D:/data/1min/vipdoc_场内基金_2000-2026.9.30(完整版)" \
-    --root "D:/data/1min/vipdoc_指数_2000-2026.9.30 (完整版)"
-
-# 2) 日线物化（约 4,700 万行，横截面的主表）
-python scripts/build_daily_bars.py --src D:/data/1min/parquet_v2 --out D:/data/1min/daily
-
-# 3) 查询
-python -c "from research import catalog, queries; c = catalog.connect(); print(len(queries.cross_section(c, '2026-09-29')))"
+# 把某个时间范围的 delta 并回 ts_major（dry_run 只报告，不写盘）
+python -m app.cli.market_store merge --month 2026-09 --dry-run
+python -m app.cli.market_store merge --month 2026-09
 ```
 
 约定：
 
-- `research/` 是独立包：**不 import `app.*`，也不被 `app.*` import**，不破坏
-  `api → services → crud → models` 的单向依赖；
-- 数据集根目录默认 `D:/data/1min`，用环境变量 `VNPY_PARQUET_ROOT` 覆盖；
-- 时间全部 UTC；`trade_date` 是 UTC 日期（A 股交易时段 01:30–07:00 UTC，与上海同日）；
-- 日线**不复权**（源数据无公司行为信息），跨除权日的收益率需另接复权因子；
-- 导出共用 `scripts/lc1_reader.py` 的口径：垃圾前缀过滤（源数据 3.93% 是 2032–2035 年的
-  填充记录）、09:30 竞价并入首根、结束时间 → 开始时间；
-- 旧的「一标的一文件」导出（`D:/data/1min/parquet/`）**布局错误**：2,351 个文件各只有
-  一个覆盖 27 年的 row group，横截面查询 3,106 ms（时间序布局是 4.5 ms）。
+- **区间左闭右开**：`MarketStore.bars` 与 `/api/v1/market/bars` 的 `[start, end)` 一致，
+  `end` 不含——右开才能让「按天 / 按月切片」不重不漏；
+- **时间全 UTC**：Parquet 的 `ts` 是 naive TIMESTAMP（UTC 墙钟），查询按 `TIMESTAMP` 比较；
+  换成 `TIMESTAMPTZ` 会让 DuckDB 逐行 cast，row group 裁剪失效（实测横截面 55 秒 → 0.05 秒）；
+- **按月份挑文件**：先按时间区间算出候选月文件，再作为参数交给 `read_parquet`，
+  不会为了过滤打开全部 273 个文件；
+- **合并**：先写 `.tmp` 再 `os.replace` 原子替换；去重键 `(mic, symbol, ts)`、delta 优先。
+  合并**不自动刷新 `_meta`**（重算走 `python scripts/build_meta.py`，几秒），
+  也不删 delta 文件（合并幂等，保留便于追溯）；
+- **查询超时 5 秒**（`MarketStore(timeout_s=...)`）：超时用 `conn.interrupt()` 中断，
+  API 返回 503 `MARKET_QUERY_TIMEOUT`；全历史单标的查询属于研究侧负载，不适合走这个接口；
+- **溢写目录**在系统临时目录（`%TEMP%/vnpy-market-duckdb`），不写数据集、也不写仓库；
+  超出 `memory_limit`（默认 2 GB）的大查询才会用到它；
+- **概览来自 `_meta`**：`month=YYYY-MM.json` 是数据集生成时写好的统计，日线概览用
+  Parquet 元数据现算（`d` 没有月份文件）。
 
 ## API 约定
 
@@ -282,7 +287,7 @@ python -c "from research import catalog, queries; c = catalog.connect(); print(l
 
    ```bash
    python scripts/gen_schema.py   # 从模型重新生成 schema.sql（唯一事实）
-   python scripts/init_db.py      # 幂等执行 schema.sql（新表会被创建）
+   python -m app.cli.db           # 幂等执行 schema.sql（新表会被创建）
    # 已在运行的库：手工执行对应 ALTER
    ```
 
@@ -312,7 +317,8 @@ npm run build          # 生产构建
 
 - PaperGateway / 回放网关与回测引擎（回测不在 vnpy/vnpy 仓库，alpha 走新架构另起）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
-- 行情数据平面（分阶段实施，引擎选型待定）；
+- 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
+  `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
 - 历史同步的 HTTP 任务端点（当前是 CLI，配合系统计划任务运行）；
 - 前端重建（分组侧栏、行情终端与移动下单待重新设计）；
 - 任务队列（Celery / ARQ）与定时任务；
@@ -328,3 +334,4 @@ npm run build          # 生产构建
 - 真实柜台接入（CTP/IB/易盛等）；只做 PaperGateway 与回放，保留 `Gateway` 端口；
 - 第三方动态应用插件、Excel RTD / PyXLL 兼容；分别用内部 manifest、CSV/Excel 导出 + API 替代；
 - 行情与历史数据的对外再分发；账号与许可自备，仅本机单用户使用。
+

@@ -120,15 +120,27 @@ async def insert_ignore(
     db: AsyncSession,
     model: type[_ModelType],
     rows: Sequence[dict[str, Any]],
+    *,
+    index_elements: Sequence[str] | None = None,
 ) -> None:
-    """批量插入；唯一键冲突时忽略（不更新已有行）。"""
+    """批量插入；唯一键冲突时忽略（不更新已有行）。
+
+    :param index_elements: 冲突判定用的唯一索引 / 主键列。默认 ``None`` 表示「任意唯一约束
+        冲突都忽略」（SQLite / PostgreSQL 都支持无目标写法）；但复合主键、多列唯一键建议
+        显式给出——目标明确，生成的 SQL 也能照着模型上的键核对。
+    """
     if not rows:
         return
 
     dialect = _dialect_name(db)
+    conflict_columns = list(index_elements) if index_elements is not None else None
     for offset in range(0, len(rows), _BATCH_SIZE):
         chunk = list(rows[offset : offset + _BATCH_SIZE])
-        statement = _insert_statement(dialect, model, chunk).on_conflict_do_nothing()
+        statement = _insert_statement(dialect, model, chunk)
+        if conflict_columns is None:
+            statement = statement.on_conflict_do_nothing()
+        else:
+            statement = statement.on_conflict_do_nothing(index_elements=conflict_columns)
         await db.execute(statement)
 
 

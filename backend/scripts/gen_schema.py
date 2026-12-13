@@ -4,7 +4,7 @@
 执行对应的 `ALTER`。不需要迁移历史。
 
 生成的是 PostgreSQL 方言；SQLite（本地 / 测试）走 `Base.metadata.create_all`，
-见 `scripts/init_db.py`。
+见 `app/cli/db.py`。
 
 用法::
 
@@ -36,7 +36,7 @@ _HEADER = (
     "-- vnpy-web 当前数据库结构（PostgreSQL）。\n"
     "-- 这是**唯一事实**：表、列、约束、索引、注释都以此为准。\n"
     "-- 生成方式：python scripts/gen_schema.py（来源 app/models 的 SQLAlchemy 元数据）。\n"
-    '-- 建库：python scripts/init_db.py（或 psql "$DATABASE_URL" -f schema.sql）。\n'
+    '-- 建库：python -m app.cli.db（或 psql "$DATABASE_URL" -f schema.sql）。\n'
 )
 
 
