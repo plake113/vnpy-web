@@ -39,7 +39,12 @@ Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结
 ``last_execution`` 报告唯一拒绝记录且不留下半批可执行动作；每次平仓（策略全平、
 部分平仓或保护性止损触发）净盈亏为负时，其绝对值计入 ``month_realized_loss``
 （含实际滑点、结转开仓费用与本次平仓费用），净盈利不回补月亏损，已实现权益仍按
-盈亏净额累计；后续票在此骨架上接入月度额度封顶与月界重置。
+盈亏净额累计；``month_reserved_risk`` 始终按全部在场批次的当前止损即时重算：多头为
+``max(0, 入场价 − 当前止损) × 剩余数量``、空头为
+``max(0, 当前止损 − 入场价) × 剩余数量`` 之和，止损在成本或更有利一侧时该批次
+占用为零且不产生负占用，调止损、部分平仓、完全退出与新开仓后立即可见，并与只表示
+已平仓净亏损毛额的 ``month_realized_loss`` 分开展示；后续票在此骨架上接入月度额度
+封顶与月界重置。
 """
 
 from __future__ import annotations
@@ -344,6 +349,7 @@ class _RunState:
         self.ended_instruments[lot.lot_id] = lot.instrument_key
 
     def month_reserved_risk(self) -> Decimal:
+        """全部在场批次按当前止损计算的潜在亏损之和；锁定利润的批次贡献为零。"""
         total = Decimal("0")
         for lot in self.lots:
             if lot.direction is Direction.LONG:
