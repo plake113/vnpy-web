@@ -133,9 +133,7 @@ def test_short_gap_loss_beyond_collateral_keeps_negative_cash_and_equity() -> No
         ),
     ]
     spec = make_spec(slippage=Decimal("1"), fee_per_unit=Decimal("2"))
-    policy = ScriptedPolicy(
-        {0: open_short_action(Decimal("100.01")), 1: close_action(1)}
-    )
+    policy = ScriptedPolicy({0: open_short_action(Decimal("100.01"))})
 
     result = run(bars, spec=spec, capital=Decimal("1000"), policy=policy)
 
@@ -166,21 +164,21 @@ def test_short_gap_loss_beyond_collateral_keeps_negative_cash_and_equity() -> No
 
     assert final.last_execution is not None
     record = final.last_execution[0]
-    assert record.kind == "close"
-    assert record.reason == "策略全量平仓"
+    assert record.kind == "stop_loss"
+    assert record.reason == "开盘跳空触发保护性止损"
     assert record.lot_id == 1
     assert record.price == exit_price
     assert record.qty == qty
     assert record.fee == close_fee
     assert record.realized_pnl == realized_pnl
 
-    assert [item.kind for item in result.executions] == ["open", "close"]
-    open_record, close_record = result.executions
+    assert [item.kind for item in result.executions] == ["open", "stop_loss"]
+    open_record, stop_record = result.executions
     assert open_record.lot_id == 1
     assert open_record.price == entry_price
     assert open_record.qty == qty
     assert open_record.fee == open_fee
-    assert close_record == record
+    assert stop_record == record
 
 
 def test_underwater_short_is_not_marked_to_market_or_force_closed() -> None:
@@ -255,7 +253,6 @@ def test_negative_equity_blocks_new_open_with_non_positive_budget_reason() -> No
     policy = ScriptedPolicy(
         {
             0: open_short_action(Decimal("100.01")),
-            1: close_action(1),
             2: open_short_action(Decimal("300.01")),
         }
     )
@@ -273,7 +270,7 @@ def test_negative_equity_blocks_new_open_with_non_positive_budget_reason() -> No
     assert skipped.instrument_key == KEY
     assert skipped.lot_id is None
     assert skipped.qty is None
-    assert [item.kind for item in result.executions] == ["open", "close", "skipped"]
+    assert [item.kind for item in result.executions] == ["open", "stop_loss", "skipped"]
 
 
 def test_negative_equity_keeps_other_lot_untouched_and_blocks_new_open() -> None:
@@ -305,7 +302,6 @@ def test_negative_equity_keeps_other_lot_untouched_and_blocks_new_open() -> None
         {
             # 开空 2 单位（止损 200）与开多 98 单位（止损 99.99），耗尽 10000 可用资金。
             0: two_lot_action(),
-            1: close_action(1),
             2: open_short_action(Decimal("6000.01")),
         }
     )
@@ -320,7 +316,7 @@ def test_negative_equity_keeps_other_lot_untouched_and_blocks_new_open() -> None
     assert result.executions[1].price == Decimal("100")
 
     # 空头 2 单位在 6000 被买回：亏损 11800，超过初始本金，权益与可用资金同为负。
-    assert result.executions[2].kind == "close"
+    assert result.executions[2].kind == "stop_loss"
     assert result.executions[2].realized_pnl == Decimal("-11800")
 
     final = result.final_observation
@@ -345,7 +341,7 @@ def test_negative_equity_keeps_other_lot_untouched_and_blocks_new_open() -> None
     assert [item.kind for item in result.executions] == [
         "open",
         "open",
-        "close",
+        "stop_loss",
         "skipped",
     ]
 
@@ -378,7 +374,6 @@ def test_negative_available_funds_blocks_new_open_without_negative_budget() -> N
     policy = ScriptedPolicy(
         {
             0: two_lot_action(),
-            1: close_action(1),
             2: open_short_action(Decimal("850.01")),
         }
     )
@@ -398,7 +393,7 @@ def test_negative_available_funds_blocks_new_open_without_negative_budget() -> N
     assert [item.kind for item in result.executions] == [
         "open",
         "open",
-        "close",
+        "stop_loss",
         "skipped",
     ]
 

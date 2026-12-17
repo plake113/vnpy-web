@@ -30,9 +30,14 @@
 校验并应用：只有正数、对齐 ``price_tick``、多头严格高于当前止损或空头严格低于
 当前止损的新价才更新 ``current_stop``（``initial_stop`` 永远不变），随后该根用
 新止损执行开盘跳空与盘中止损；调止损可位于上一收盘价的非保护侧，仍按保护性止损
-规则成交而非限价；每次 Policy 返回的整批 Action 在决策快照上先整体校验全部引用与
-取值，任意一项非法即整批拒绝且不改变任何状态，下一根 ``last_execution`` 报告唯一
-拒绝记录且不留下半批可执行动作；后续票在此骨架上接入月度规则。
+规则成交而非限价；每根 bar 的既有事件顺序为：应用调止损、已有批次开盘跳空保护性
+止损、按顺序执行排队平仓、按顺序执行开仓、用当根高低价检查全部仍在场批次的盘中
+止损；开盘跳空止损先结算的现金、权益与风险占用对同根后续平仓与开仓可见，同一
+Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结束）且不重复成交、
+收费或计盈亏，其他仍有效意图继续按顺序处理；每次 Policy 返回的整批 Action 在决策
+快照上先整体校验全部引用与取值，任意一项非法即整批拒绝且不改变任何状态，下一根
+``last_execution`` 报告唯一拒绝记录且不留下半批可执行动作；后续票在此骨架上接入
+月度规则。
 """
 
 from __future__ import annotations
@@ -330,6 +335,11 @@ class _RunState:
     month_realized_loss: Decimal
     lots: list[_Lot] = field(default_factory=list)
     next_lot_id: int = 1
+    ended_instruments: dict[int, str] = field(default_factory=dict)
+
+    def mark_ended(self, lot: _Lot) -> None:
+        """记录已退出批次及其品种，供同根排队平仓报告“批次已结束”。"""
+        self.ended_instruments[lot.lot_id] = lot.instrument_key
 
     def month_reserved_risk(self) -> Decimal:
         total = Decimal("0")
@@ -727,6 +737,16 @@ def _execute_close_intent(
 ) -> ExecutionRecord:
     lot = next((item for item in state.lots if item.lot_id == intent.lot_id), None)
     if lot is None:
+        # 已通过整批校验的平仓引用在决策时必然在场；执行前消失只可能是被同根
+        # 开盘跳空保护性止损先平掉，报告为已结束且不重复成交或改账。
+        ended_key = state.ended_instruments.get(intent.lot_id)
+        if ended_key is not None:
+            return ExecutionRecord(
+                kind="ended",
+                reason="批次已结束",
+                instrument_key=ended_key,
+                lot_id=intent.lot_id,
+            )
         return ExecutionRecord(
             kind="skipped", reason="未知批次", lot_id=intent.lot_id
         )
@@ -795,6 +815,7 @@ def _execute_close_intent(
     state.realized_equity += realized_pnl
     if full:
         state.lots.remove(lot)
+        state.mark_ended(lot)
     else:
         lot.remaining_qty -= qty
         lot.open_fee -= allocated_open_fee
@@ -853,13 +874,51 @@ def _update_favorable_extremes(state: _RunState, current_bars: Mapping[str, Bar]
             lot.favorable_extreme = bar.low
 
 
-def _trigger_protective_stops(
+def _settle_protective_exit(
+    state: _RunState,
+    lot: _Lot,
+    spec: InstrumentSpec,
+    *,
+    trigger_price: Decimal,
+    reason: str,
+) -> ExecutionRecord:
+    """按触发基准施加不利滑点、扣费并全量退出目标批次。"""
+    qty = lot.remaining_qty
+    close_fee = Decimal(qty) * spec.fee_per_unit
+    if lot.direction is Direction.LONG:
+        exit_price = trigger_price - spec.slippage
+        gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
+        state.available_funds += exit_price * Decimal(qty) - close_fee
+    else:
+        exit_price = trigger_price + spec.slippage
+        gross_pnl = (lot.entry_price - exit_price) * Decimal(qty)
+        # 释放冻结抵押，结算空头价差盈亏并扣本次平仓费用。
+        state.available_funds += (
+            lot.entry_price * Decimal(qty) + gross_pnl - close_fee
+        )
+    realized_pnl = gross_pnl - lot.open_fee - close_fee
+    state.realized_equity += realized_pnl
+    state.lots.remove(lot)
+    state.mark_ended(lot)
+    return ExecutionRecord(
+        kind="stop_loss",
+        reason=reason,
+        instrument_key=lot.instrument_key,
+        lot_id=lot.lot_id,
+        price=exit_price,
+        qty=qty,
+        fee=close_fee,
+        realized_pnl=realized_pnl,
+    )
+
+
+def _trigger_opening_gap_stops(
     state: _RunState,
     *,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
 ) -> list[ExecutionRecord]:
-    """对全部在场批次（含本根新开批次）检查保护性止损并全量结算退出。"""
+    """在应用调止损后、执行排队平仓与开仓前处理已有批次的开盘跳空止损。"""
     records: list[ExecutionRecord] = []
     for lot in tuple(state.lots):
         bar = current_bars.get(lot.instrument_key)
@@ -867,54 +926,50 @@ def _trigger_protective_stops(
             continue
         spec = specs[lot.instrument_key]
         if lot.direction is Direction.LONG:
-            if not bar.sellable:
+            if not bar.sellable or bar.open > lot.current_stop:
                 continue
-            if bar.open <= lot.current_stop:
-                trigger_price = bar.open
-                reason = "开盘跳空触发保护性止损"
-            elif bar.low <= lot.current_stop:
-                trigger_price = lot.current_stop
-                reason = "最低价触及保护性止损"
-            else:
-                continue
-            exit_price = trigger_price - spec.slippage
-            qty = lot.remaining_qty
-            close_fee = Decimal(qty) * spec.fee_per_unit
-            gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
-            realized_pnl = gross_pnl - lot.open_fee - close_fee
-            state.available_funds += exit_price * Decimal(qty) - close_fee
-        else:
-            if not bar.buyable:
-                continue
-            if bar.open >= lot.current_stop:
-                trigger_price = bar.open
-                reason = "开盘跳空触发保护性止损"
-            elif bar.high >= lot.current_stop:
-                trigger_price = lot.current_stop
-                reason = "最高价触及保护性止损"
-            else:
-                continue
-            exit_price = trigger_price + spec.slippage
-            qty = lot.remaining_qty
-            close_fee = Decimal(qty) * spec.fee_per_unit
-            gross_pnl = (lot.entry_price - exit_price) * Decimal(qty)
-            realized_pnl = gross_pnl - lot.open_fee - close_fee
-            # 释放冻结抵押，结算空头价差盈亏并扣本次平仓费用。
-            state.available_funds += (
-                lot.entry_price * Decimal(qty) + gross_pnl - close_fee
-            )
-        state.realized_equity += realized_pnl
-        state.lots.remove(lot)
+        elif not bar.buyable or bar.open < lot.current_stop:
+            continue
         records.append(
-            ExecutionRecord(
-                kind="stop_loss",
+            _settle_protective_exit(
+                state,
+                lot,
+                spec,
+                trigger_price=bar.open,
+                reason="开盘跳空触发保护性止损",
+            )
+        )
+    return records
+
+
+def _trigger_intraday_protective_stops(
+    state: _RunState,
+    *,
+    current_bars: Mapping[str, Bar],
+    specs: Mapping[str, InstrumentSpec],
+) -> list[ExecutionRecord]:
+    """用当根高低价对全部仍在场批次（含本根新开批次）检查盘中保护性止损。"""
+    records: list[ExecutionRecord] = []
+    for lot in tuple(state.lots):
+        bar = current_bars.get(lot.instrument_key)
+        if bar is None:
+            continue
+        spec = specs[lot.instrument_key]
+        if lot.direction is Direction.LONG:
+            if not bar.sellable or bar.low > lot.current_stop:
+                continue
+            reason = "最低价触及保护性止损"
+        else:
+            if not bar.buyable or bar.high < lot.current_stop:
+                continue
+            reason = "最高价触及保护性止损"
+        records.append(
+            _settle_protective_exit(
+                state,
+                lot,
+                spec,
+                trigger_price=lot.current_stop,
                 reason=reason,
-                instrument_key=lot.instrument_key,
-                lot_id=lot.lot_id,
-                price=exit_price,
-                qty=qty,
-                fee=close_fee,
-                realized_pnl=realized_pnl,
             )
         )
     return records
@@ -1002,18 +1057,27 @@ def run_backtest(
             bar_records.extend(
                 _execute_stop_updates(state, pending_action.stop_updates, specs)
             )
-            if _action_has_intents(pending_action):
-                bar_records.extend(
-                    _execute_action(
-                        state,
-                        pending_action,
-                        decision_closes=pending_closes,
-                        current_bars=current_bars,
-                        specs=specs,
-                    )
-                )
+        # 已有批次的开盘跳空止损先于排队平仓与开仓结算并更新资源。
         bar_records.extend(
-            _trigger_protective_stops(
+            _trigger_opening_gap_stops(
+                state,
+                current_bars=current_bars,
+                specs=specs,
+            )
+        )
+        if pending_action is not None and _action_has_intents(pending_action):
+            bar_records.extend(
+                _execute_action(
+                    state,
+                    pending_action,
+                    decision_closes=pending_closes,
+                    current_bars=current_bars,
+                    specs=specs,
+                )
+            )
+        # 盘中止损在开平仓之后检查全部仍在场批次，包含本根新开批次。
+        bar_records.extend(
+            _trigger_intraday_protective_stops(
                 state,
                 current_bars=current_bars,
                 specs=specs,

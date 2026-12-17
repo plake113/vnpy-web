@@ -225,7 +225,7 @@ def test_unbuyable_next_bar_expires_short_close_and_keeps_lot_without_retry() ->
     ("exit_open", "expected_equity", "expected_next_qty"),
     [
         (Decimal("90"), Decimal("102000"), 102),
-        (Decimal("110"), Decimal("98000"), 98),
+        (Decimal("109"), Decimal("98200"), 98),
     ],
 )
 def test_next_short_open_recomputes_budget_from_updated_equity(

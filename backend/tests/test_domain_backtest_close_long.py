@@ -183,10 +183,10 @@ def test_long_full_close_loss_reduces_equity_and_available_funds() -> None:
         ),
         make_bar(
             2,
-            open=Decimal("97"),
-            high=Decimal("98"),
-            low=Decimal("96"),
-            close=Decimal("97"),
+            open=Decimal("99"),
+            high=Decimal("100"),
+            low=Decimal("99"),
+            close=Decimal("99"),
         ),
     ]
     spec = make_spec(slippage=Decimal("0.5"), fee_per_unit=Decimal("2"))
@@ -194,16 +194,16 @@ def test_long_full_close_loss_reduces_equity_and_available_funds() -> None:
 
     result = run(bars, spec=spec, policy=policy)
 
-    # 出场 97 - 0.5 = 96.5；(96.5 - 101.5) * 571 - 2 * 1142 = -5139。
+    # 出场 99 - 0.5 = 98.5；(98.5 - 101.5) * 571 - 2 * 1142 = -3997。
     final = result.final_observation
     assert final.positions == ()
-    assert final.account.realized_equity == Decimal("94861")
-    assert final.account.available_funds == Decimal("94861")
+    assert final.account.realized_equity == Decimal("96003")
+    assert final.account.available_funds == Decimal("96003")
     assert final.last_execution is not None
     record = final.last_execution[0]
     assert record.kind == "close"
-    assert record.price == Decimal("96.5")
-    assert record.realized_pnl == Decimal("-5139")
+    assert record.price == Decimal("98.5")
+    assert record.realized_pnl == Decimal("-3997")
 
 
 def test_unsellable_next_bar_expires_close_and_keeps_lot_without_retry() -> None:
