@@ -326,13 +326,14 @@ def test_same_bar_stop_updates_state_for_next_decision_and_never_reuses_lot_id()
     ]
 
     # 下一根按更新后权益重算预算：95432 × 2% = 1908.64，风险 100.5 - 90 = 10.5
-    # -> 向下取整 181 单位；新批次得到 lot_id 2。
+    # -> 预算上限 181 单位；但月限额 6000 扣除当月已实现亏损 4568 后剩余 1432，
+    # 1432 / 10.5 = 136.38 -> 月额度更紧，向下取整 136 单位；新批次得到 lot_id 2。
     final = result.final_observation
     assert len(final.positions) == 1
     lot = final.positions[0]
     assert lot.lot_id == 2
     assert lot.entry_price == Decimal("100.5")
-    assert lot.remaining_qty == 181
+    assert lot.remaining_qty == 136
     assert lot.initial_stop == Decimal("90")
     assert [item.kind for item in result.executions] == ["open", "stop_loss", "open"]
     assert [item.lot_id for item in result.executions] == [1, 1, 2]

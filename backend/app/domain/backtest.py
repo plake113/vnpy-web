@@ -43,8 +43,12 @@ Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结
 ``max(0, 入场价 − 当前止损) × 剩余数量``、空头为
 ``max(0, 当前止损 − 入场价) × 剩余数量`` 之和，止损在成本或更有利一侧时该批次
 占用为零且不产生负占用，调止损、部分平仓、完全退出与新开仓后立即可见，并与只表示
-已平仓净亏损毛额的 ``month_realized_loss`` 分开展示；后续票在此骨架上接入月度额度
-封顶与月界重置。
+已平仓净亏损毛额的 ``month_realized_loss`` 分开展示；新开仓定量再受月度剩余风险额度
+封顶：剩余额度 = ``monthly_limit − month_realized_loss − month_reserved_risk``，
+可为负且不截为零，与新仓每单位风险的比值和单笔预算、可用资金一起取最小并向下取到
+最小交易单位；剩余额度不为正时当月不再新开仓，额度不足时向下缩仓，缩到不足一个
+最小交易单位就跳过并说明原因，已有持仓不被自动平仓、止损／调止损／平仓不受月额度
+阻挡；后续票在此骨架上接入月界重置。
 """
 
 from __future__ import annotations
@@ -587,20 +591,44 @@ def _execute_open_intent(
             )
         risk_per_unit = stop_price - entry_price
 
+    # 当月剩余风险额度 = 月限额 − 当月已实现亏损毛额 − 全部在场批次当前风险占用；
+    # 可为负且不截为零。月额度只约束新开仓，不阻止既有批次的止损、调止损或平仓。
+    remaining_monthly_risk = (
+        state.monthly_limit
+        - state.month_realized_loss
+        - state.month_reserved_risk()
+    )
     budget = state.realized_equity * PER_TRADE_RISK_RATIO
     budget_qty = _floor_qty(budget / risk_per_unit, spec.min_trade_unit)
+    quota_qty = _floor_qty(
+        remaining_monthly_risk / risk_per_unit, spec.min_trade_unit
+    )
     fund_denom = entry_price + spec.fee_per_unit
     funds_qty = _floor_qty(state.available_funds / fund_denom, spec.min_trade_unit)
-    qty = min(budget_qty, funds_qty)
+    qty = min(budget_qty, quota_qty, funds_qty)
     if qty < spec.min_trade_unit:
         if budget <= 0:
             reason = "单笔预算不为正"
+        elif remaining_monthly_risk <= 0:
+            reason = "当月剩余风险额度不为正"
+        elif (
+            budget_qty < spec.min_trade_unit
+            and quota_qty < spec.min_trade_unit
+            and funds_qty < spec.min_trade_unit
+        ):
+            reason = "单笔预算、当月剩余风险额度与可用资金均不足一个最小交易单位"
         elif budget_qty < spec.min_trade_unit and funds_qty < spec.min_trade_unit:
             reason = "单笔预算与可用资金均不足一个最小交易单位"
+        elif budget_qty < spec.min_trade_unit and quota_qty < spec.min_trade_unit:
+            reason = "单笔预算与当月剩余风险额度均不足一个最小交易单位"
+        elif funds_qty < spec.min_trade_unit and quota_qty < spec.min_trade_unit:
+            reason = "可用资金与当月剩余风险额度均不足一个最小交易单位"
         elif budget_qty < spec.min_trade_unit:
             reason = "单笔预算不足一个最小交易单位"
         elif funds_qty < spec.min_trade_unit:
             reason = "可用资金不足一个最小交易单位"
+        elif quota_qty < spec.min_trade_unit:
+            reason = "当月剩余风险额度不足一个最小交易单位"
         else:
             reason = "可开数量不足一个最小交易单位"
         return ExecutionRecord(kind="skipped", reason=reason, instrument_key=key)

@@ -358,32 +358,36 @@ def test_negative_available_funds_blocks_new_open_without_negative_budget() -> N
         ),
         make_bar(
             2,
-            open=Decimal("850"),
-            high=Decimal("851"),
-            low=Decimal("849"),
-            close=Decimal("850"),
+            open=Decimal("200.01"),
+            high=Decimal("201"),
+            low=Decimal("199"),
+            close=Decimal("200.01"),
         ),
         make_bar(
             3,
-            open=Decimal("850"),
-            high=Decimal("851"),
-            low=Decimal("849"),
-            close=Decimal("850"),
+            open=Decimal("200"),
+            high=Decimal("201"),
+            low=Decimal("199"),
+            close=Decimal("200"),
         ),
     ]
     policy = ScriptedPolicy(
         {
             0: two_lot_action(),
-            2: open_short_action(Decimal("850.01")),
+            2: open_short_action(Decimal("200.02")),
         }
     )
 
     result = run(bars, capital=Decimal("10000"), policy=policy)
 
-    # 空头 2 单位在 850 被买回：亏损 1500，权益 8500 仍为正，但多头冻结 9800 使可用资金为负。
+    # 空头 2 单位在 200.01 被买回：亏损 200.02，权益 9799.98 仍为正，
+    # 但多头冻结 9800 使可用资金为 -0.02；月限额 6000 扣除已实现亏损后仍有额度，
+    # 新开仓因可用资金不足一个最小交易单位被跳过。
     final = result.final_observation
-    assert final.account.realized_equity == Decimal("8500")
-    assert final.account.available_funds == Decimal("-1300")
+    assert final.account.realized_equity == Decimal("9799.98")
+    assert final.account.available_funds == Decimal("-0.02")
+    assert final.account.month_realized_loss == Decimal("200.02")
+    assert final.account.monthly_limit == Decimal("600")
     assert [lot.lot_id for lot in final.positions] == [2]
     assert final.last_execution is not None
     skipped = final.last_execution[0]

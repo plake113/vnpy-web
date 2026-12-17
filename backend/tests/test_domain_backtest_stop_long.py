@@ -469,7 +469,9 @@ def test_stop_exit_updates_equity_for_next_open_and_never_reuses_lot_id() -> Non
     result = run(bars, spec=spec, policy=policy)
 
     # 首次开仓入场 100.5，止损 98，风险 2.5 -> 800 单位；止损成交后权益 94400。
-    # 新开预算 94400 × 2% = 1888，风险 100.5 - 90 = 10.5 -> 向下取整 179 单位。
+    # 新开预算 94400 × 2% = 1888，风险 100.5 - 90 = 10.5 -> 预算上限 179 单位；
+    # 月限额 6000 扣除已实现亏损 5600 后剩余 400，400 / 10.5 = 38.09 -> 月额度更紧，
+    # 向下取整 38 单位。
     assert policy.observations[2].last_execution is not None
     stop_record = policy.observations[2].last_execution[0]
     assert stop_record.kind == "stop_loss"
@@ -480,14 +482,14 @@ def test_stop_exit_updates_equity_for_next_open_and_never_reuses_lot_id() -> Non
     lot = final.positions[0]
     assert lot.lot_id == 2
     assert lot.entry_price == Decimal("100.5")
-    assert lot.remaining_qty == 179
+    assert lot.remaining_qty == 38
     assert lot.initial_stop == Decimal("90")
     assert final.account.realized_equity == Decimal("94400")
     expected_available = (
-        Decimal("94400") - Decimal("179") * Decimal("100.5") - Decimal("179") * Decimal("2")
+        Decimal("94400") - Decimal("38") * Decimal("100.5") - Decimal("38") * Decimal("2")
     )
     assert final.account.available_funds == expected_available
-    assert final.account.month_reserved_risk == Decimal("10.5") * Decimal("179")
+    assert final.account.month_reserved_risk == Decimal("10.5") * Decimal("38")
 
     assert [item.kind for item in result.executions] == ["open", "stop_loss", "open"]
     assert [item.lot_id for item in result.executions] == [1, 1, 2]

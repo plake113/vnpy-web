@@ -403,17 +403,20 @@ def test_ended_queued_close_does_not_block_other_close_or_open_intents() -> None
     assert close_record.realized_pnl == Decimal("-1700")
 
     # 新开批次 3：止损 80，入场 85，风险 5；权益 94900 -> 2% = 1898，
-    # 1898 / 5 = 379.6 -> 379 单位；可用资金 94900 足够（85+1=86, 379*86 < 94900）。
+    # 但当日已实现亏损 3400 + 1700 = 5100，月限额 6000 的剩余额度只有 900，
+    # 900 / 5 = 180 单位小于预算数量 379，按额度向下缩仓为 180 单位。
     final = result.final_observation
     assert len(final.positions) == 1
     lot3 = final.positions[0]
     assert lot3.lot_id == 3
-    assert lot3.remaining_qty == 379
+    assert lot3.remaining_qty == 180
     assert final.account.realized_equity == Decimal("94900")
     assert final.account.available_funds == (
-        Decimal("94900") - Decimal("379") * Decimal("85") - Decimal("379")
+        Decimal("94900") - Decimal("180") * Decimal("85") - Decimal("180")
     )
-    assert final.account.month_reserved_risk == Decimal("5") * Decimal("379")
+    assert final.account.month_reserved_risk == Decimal("5") * Decimal("180")
+    assert final.account.monthly_limit == Decimal("6000")
+    assert final.account.month_realized_loss == Decimal("5100")
 
     final_records = final.last_execution
     assert final_records is not None
