@@ -36,8 +36,10 @@
 Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结束）且不重复成交、
 收费或计盈亏，其他仍有效意图继续按顺序处理；每次 Policy 返回的整批 Action 在决策
 快照上先整体校验全部引用与取值，任意一项非法即整批拒绝且不改变任何状态，下一根
-``last_execution`` 报告唯一拒绝记录且不留下半批可执行动作；后续票在此骨架上接入
-月度规则。
+``last_execution`` 报告唯一拒绝记录且不留下半批可执行动作；每次平仓（策略全平、
+部分平仓或保护性止损触发）净盈亏为负时，其绝对值计入 ``month_realized_loss``
+（含实际滑点、结转开仓费用与本次平仓费用），净盈利不回补月亏损，已实现权益仍按
+盈亏净额累计；后续票在此骨架上接入月度额度封顶与月界重置。
 """
 
 from __future__ import annotations
@@ -728,6 +730,13 @@ def _allocate_open_fee(lot: _Lot, qty: int, *, full: bool) -> Decimal:
     return allocated
 
 
+def _record_realized_pnl(state: _RunState, realized_pnl: Decimal) -> None:
+    """按净额累计已实现权益；月已实现亏损毛额只增加净亏损的绝对值，盈利不回补。"""
+    state.realized_equity += realized_pnl
+    if realized_pnl < 0:
+        state.month_realized_loss += -realized_pnl
+
+
 def _execute_close_intent(
     state: _RunState,
     intent: Close,
@@ -812,7 +821,7 @@ def _execute_close_intent(
         )
     allocated_open_fee = _allocate_open_fee(lot, qty, full=full)
     realized_pnl = gross_pnl - allocated_open_fee - close_fee
-    state.realized_equity += realized_pnl
+    _record_realized_pnl(state, realized_pnl)
     if full:
         state.lots.remove(lot)
         state.mark_ended(lot)
@@ -897,7 +906,7 @@ def _settle_protective_exit(
             lot.entry_price * Decimal(qty) + gross_pnl - close_fee
         )
     realized_pnl = gross_pnl - lot.open_fee - close_fee
-    state.realized_equity += realized_pnl
+    _record_realized_pnl(state, realized_pnl)
     state.lots.remove(lot)
     state.mark_ended(lot)
     return ExecutionRecord(
