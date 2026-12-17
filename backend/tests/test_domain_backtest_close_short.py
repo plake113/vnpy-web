@@ -1,0 +1,351 @@
+"""v1 空头全平与抵押释放测试（issue #9）。
+
+只通过公开 ``run_backtest`` 入口验收：空头全平意图只在紧邻下一根 ``buyable`` 为真时
+按开盘价加不利滑点成交；平仓释放冻结抵押、结算空头价差盈亏并扣除结转的开仓费用与
+本次平仓费用；已实现权益与可用资金即时更新；批次退出且 ``lot_id`` 不复用；后续开仓
+按更新后的已实现权益重算 2% 预算并受剩余可用资金重新约束。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.enums import Direction
+from app.domain.strategy import (
+    Action,
+    Bar,
+    Close,
+    InstrumentSpec,
+    Observation,
+    Open,
+)
+
+TZ = timezone(timedelta(hours=8))
+BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
+KEY = "rb2410.XSGE"
+
+
+def make_spec(**overrides: Any) -> InstrumentSpec:
+    values: dict[str, Any] = {
+        "instrument_key": KEY,
+        "price_tick": Decimal("1"),
+        "min_trade_unit": 1,
+        "slippage": Decimal("0"),
+        "fee_per_unit": Decimal("0"),
+    }
+    values.update(overrides)
+    return InstrumentSpec(**values)
+
+
+def make_bar(index: int = 0, **overrides: Any) -> Bar:
+    values: dict[str, Any] = {
+        "ts": BASE_TS + timedelta(minutes=index),
+        "open": Decimal("100"),
+        "high": Decimal("101"),
+        "low": Decimal("99"),
+        "close": Decimal("100"),
+        "volume": Decimal("1000"),
+        "buyable": True,
+        "sellable": True,
+    }
+    values.update(overrides)
+    return Bar(**values)
+
+
+def standard_bar(index: int, **overrides: Any) -> Bar:
+    values: dict[str, Any] = {
+        "open": Decimal("100"),
+        "high": Decimal("101"),
+        "low": Decimal("99"),
+        "close": Decimal("100"),
+    }
+    values.update(overrides)
+    return make_bar(index, **values)
+
+
+class ScriptedPolicy:
+    """按调用序号返回预设 Action，并记录收到的 Observation。"""
+
+    def __init__(self, actions: dict[int, Action] | None = None) -> None:
+        self.actions = actions or {}
+        self.observations: list[Observation] = []
+
+    def __call__(self, observation: Observation) -> Action:
+        index = len(self.observations)
+        self.observations.append(observation)
+        return self.actions.get(index, Action())
+
+
+def run(
+    bars: list[Bar],
+    *,
+    spec: InstrumentSpec | None = None,
+    capital: Decimal = Decimal("100000"),
+    lookback_bars: int = 5,
+    policy: Any = None,
+) -> BacktestResult:
+    return run_backtest(
+        initial_capital=capital,
+        bars=bars,
+        instrument_spec=make_spec() if spec is None else spec,
+        lookback_bars=lookback_bars,
+        policy=ScriptedPolicy() if policy is None else policy,
+    )
+
+
+def open_short_action(stop_price: Decimal = Decimal("104")) -> Action:
+    return Action(opens=[Open(instrument_key=KEY, stop_price=stop_price)])
+
+
+def close_action(lot_id: int = 1) -> Action:
+    return Action(closes=[Close(lot_id=lot_id)])
+
+
+@pytest.mark.parametrize(
+    ("exit_open", "expected_pnl", "expected_equity"),
+    [
+        (Decimal("97"), Decimal("-571"), Decimal("99429")),
+        (Decimal("95"), Decimal("571"), Decimal("100571")),
+    ],
+)
+def test_short_full_close_releases_collateral_and_settles_pnl(
+    exit_open: Decimal,
+    expected_pnl: Decimal,
+    expected_equity: Decimal,
+) -> None:
+    bars = [
+        standard_bar(0, close=Decimal("100")),
+        make_bar(
+            1,
+            open=Decimal("101"),
+            high=Decimal("103"),
+            low=Decimal("99"),
+            close=Decimal("102"),
+        ),
+        make_bar(
+            2,
+            open=exit_open,
+            high=exit_open + Decimal("1"),
+            low=exit_open - Decimal("1"),
+            close=exit_open,
+        ),
+    ]
+    spec = make_spec(slippage=Decimal("0.5"), fee_per_unit=Decimal("2"))
+    policy = ScriptedPolicy({0: open_short_action(Decimal("104")), 1: close_action(1)})
+
+    result = run(bars, spec=spec, policy=policy)
+
+    # 手算：入场 101 - 0.5 = 100.5，止损 104，风险 3.5；预算 2000/3.5 = 571 单位。
+    qty = 571
+    entry_price = Decimal("100.5")
+    open_fee = Decimal(qty) * Decimal("2")
+    notional = Decimal(qty) * entry_price
+    available_after_open = Decimal("100000") - notional - open_fee
+
+    exit_price = exit_open + Decimal("0.5")
+    close_fee = Decimal(qty) * Decimal("2")
+    gross_pnl = (entry_price - exit_price) * Decimal(qty)
+    realized_pnl = gross_pnl - open_fee - close_fee
+    assert realized_pnl == expected_pnl
+    expected_available = (
+        available_after_open + notional + gross_pnl - close_fee
+    )
+    assert expected_available == expected_equity
+
+    final = result.final_observation
+    assert final.positions == ()
+    assert final.account.realized_equity == expected_equity
+    assert final.account.available_funds == expected_available
+    assert final.account.month_reserved_risk == Decimal("0")
+
+    assert final.last_execution is not None
+    assert len(final.last_execution) == 1
+    record = final.last_execution[0]
+    assert record.kind == "close"
+    assert record.reason == "策略全量平仓"
+    assert record.instrument_key == KEY
+    assert record.lot_id == 1
+    assert record.price == exit_price
+    assert record.qty == qty
+    assert record.fee == close_fee
+    assert record.realized_pnl == realized_pnl
+
+    assert len(result.executions) == 2
+    open_record, close_record = result.executions
+    assert open_record.kind == "open"
+    assert open_record.lot_id == 1
+    assert close_record == record
+
+
+def test_unbuyable_next_bar_expires_short_close_and_keeps_lot_without_retry() -> None:
+    bars = [
+        standard_bar(0, close=Decimal("100")),
+        standard_bar(1, close=Decimal("100")),
+        standard_bar(2, buyable=False, close=Decimal("100")),
+        standard_bar(3, buyable=True, close=Decimal("100")),
+    ]
+    policy = ScriptedPolicy(
+        {0: open_short_action(Decimal("110")), 1: close_action(1)}
+    )
+
+    result = run(bars, capital=Decimal("100000"), policy=policy)
+
+    # 入场 100，风险 10，预算 2000 -> 200 单位；开空冻结 20000。
+    bar2_observation = policy.observations[2]
+    assert bar2_observation.last_execution is not None
+    expired = bar2_observation.last_execution[0]
+    assert expired.kind == "expired"
+    assert expired.instrument_key == KEY
+    assert expired.lot_id == 1
+    assert expired.reason is not None
+    assert "不可买入" in expired.reason
+    assert [lot.lot_id for lot in bar2_observation.positions] == [1]
+
+    final = result.final_observation
+    assert len(final.positions) == 1
+    lot = final.positions[0]
+    assert lot.lot_id == 1
+    assert lot.direction is Direction.SHORT
+    assert lot.remaining_qty == 200
+    assert lot.entry_price == Decimal("100")
+    assert final.account.realized_equity == Decimal("100000")
+    assert final.account.available_funds == Decimal("80000")
+    assert final.account.month_reserved_risk == Decimal("2000")
+    assert final.last_execution is None
+    assert len(result.executions) == 2
+    assert result.executions[1] == expired
+
+
+@pytest.mark.parametrize(
+    ("exit_open", "expected_equity", "expected_next_qty"),
+    [
+        (Decimal("90"), Decimal("102000"), 102),
+        (Decimal("110"), Decimal("98000"), 98),
+    ],
+)
+def test_next_short_open_recomputes_budget_from_updated_equity(
+    exit_open: Decimal,
+    expected_equity: Decimal,
+    expected_next_qty: int,
+) -> None:
+    bars = [
+        standard_bar(0, close=Decimal("100")),
+        make_bar(
+            1,
+            open=Decimal("100"),
+            high=Decimal("101"),
+            low=Decimal("99"),
+            close=Decimal("100"),
+        ),
+        make_bar(
+            2,
+            open=exit_open,
+            high=exit_open + Decimal("1"),
+            low=exit_open - Decimal("1"),
+            close=exit_open,
+        ),
+        make_bar(
+            3,
+            open=Decimal("100"),
+            high=Decimal("101"),
+            low=Decimal("99"),
+            close=Decimal("100"),
+        ),
+    ]
+    policy = ScriptedPolicy(
+        {
+            0: open_short_action(Decimal("110")),
+            1: close_action(1),
+            2: open_short_action(Decimal("120")),
+        }
+    )
+
+    result = run(bars, policy=policy)
+
+    final = result.final_observation
+    assert len(final.positions) == 1
+    second_lot = final.positions[0]
+    assert second_lot.lot_id == 2
+    assert second_lot.direction is Direction.SHORT
+    assert second_lot.entry_price == Decimal("100")
+    assert second_lot.remaining_qty == expected_next_qty
+    assert final.account.realized_equity == expected_equity
+    assert [record.kind for record in result.executions] == ["open", "close", "open"]
+    assert [record.lot_id for record in result.executions] == [1, 1, 2]
+
+
+def test_next_short_open_is_constrained_by_remaining_available_funds() -> None:
+    bars = [
+        standard_bar(0, close=Decimal("100")),
+        make_bar(
+            1,
+            open=Decimal("100"),
+            high=Decimal("101"),
+            low=Decimal("99"),
+            close=Decimal("100"),
+        ),
+        make_bar(
+            2,
+            open=Decimal("90"),
+            high=Decimal("91"),
+            low=Decimal("89"),
+            close=Decimal("90"),
+        ),
+        make_bar(
+            3,
+            open=Decimal("90"),
+            high=Decimal("91"),
+            low=Decimal("89"),
+            close=Decimal("90"),
+        ),
+    ]
+    spec = make_spec(price_tick=Decimal("0.01"))
+    policy = ScriptedPolicy(
+        {
+            0: open_short_action(Decimal("110")),
+            1: close_action(1),
+            2: open_short_action(Decimal("90.01")),
+        }
+    )
+
+    result = run(bars, spec=spec, capital=Decimal("1000"), policy=policy)
+
+    # 首笔空头：预算 20/10 = 2 单位，冻结 200；90 买回盈利 20，可用 1020、权益 1020。
+    # 第二笔风险 0.01，预算允许 2040 单位，但资金 1020/90 = 11.33 → 11 单位。
+    final = result.final_observation
+    assert final.account.realized_equity == Decimal("1020")
+    assert len(final.positions) == 1
+    second_lot = final.positions[0]
+    assert second_lot.lot_id == 2
+    assert second_lot.remaining_qty == 11
+    assert final.account.available_funds == Decimal("1020") - Decimal("11") * Decimal("90")
+    assert final.account.month_reserved_risk == Decimal("0.01") * Decimal("11")
+
+
+def test_second_open_after_short_close_does_not_reuse_lot_id() -> None:
+    bars = [
+        standard_bar(0, close=Decimal("100")),
+        standard_bar(1, close=Decimal("100")),
+        standard_bar(2, close=Decimal("100")),
+        standard_bar(3, close=Decimal("100")),
+    ]
+    policy = ScriptedPolicy(
+        {
+            0: open_short_action(Decimal("110")),
+            1: close_action(1),
+            2: open_short_action(Decimal("110")),
+        }
+    )
+
+    result = run(bars, policy=policy)
+
+    final = result.final_observation
+    assert [lot.lot_id for lot in final.positions] == [2]
+    assert [record.kind for record in result.executions] == ["open", "close", "open"]
+    assert [record.lot_id for record in result.executions] == [1, 1, 2]
+    assert final.positions[0].direction is Direction.SHORT

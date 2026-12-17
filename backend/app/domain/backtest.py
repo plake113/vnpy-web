@@ -8,8 +8,9 @@
 预热不足或非有限值为空），支持多标的共用同一决策时钟与晚上市标的；上一根收盘的
 开仓意图按止损位于决策收盘价的多空侧在紧邻下一根开盘按滑点成交，按 2% 单笔预算、
 可用资金与最小交易单位定量并登记独立批次，空头冻结名义金额且卖券所得不进入可用
-资金；多头全平意图在紧邻下一根可卖时按开盘价减不利滑点成交，结算结转的开仓费用、
-平仓费用与已实现盈亏；后续票在此骨架上接入空头平仓、部分平仓、止损与月度规则。
+资金；全平意图在紧邻下一根按各自可交易方向开盘成交（多头减、空头加不利滑点），
+结算结转的开仓费用、平仓费用与已实现盈亏，空头平仓释放冻结抵押；后续票在此骨架上
+接入部分平仓、止损与月度规则。
 """
 
 from __future__ import annotations
@@ -458,13 +459,6 @@ def _execute_close_intent(
             instrument_key=lot.instrument_key,
             lot_id=lot.lot_id,
         )
-    if lot.direction is not Direction.LONG:
-        return ExecutionRecord(
-            kind="skipped",
-            reason="空头平仓暂未实现",
-            instrument_key=lot.instrument_key,
-            lot_id=lot.lot_id,
-        )
     spec = specs[lot.instrument_key]
     bar = current_bars.get(lot.instrument_key)
     if bar is None:
@@ -474,20 +468,35 @@ def _execute_close_intent(
             instrument_key=lot.instrument_key,
             lot_id=lot.lot_id,
         )
-    if not bar.sellable:
-        return ExecutionRecord(
-            kind="expired",
-            reason="下一根不可卖出，平仓意图过期",
-            instrument_key=lot.instrument_key,
-            lot_id=lot.lot_id,
-        )
 
     qty = lot.remaining_qty
-    exit_price = bar.open - spec.slippage
     close_fee = Decimal(qty) * spec.fee_per_unit
-    gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
+    if lot.direction is Direction.LONG:
+        if not bar.sellable:
+            return ExecutionRecord(
+                kind="expired",
+                reason="下一根不可卖出，平仓意图过期",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+        exit_price = bar.open - spec.slippage
+        gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
+        state.available_funds += exit_price * Decimal(qty) - close_fee
+    else:
+        if not bar.buyable:
+            return ExecutionRecord(
+                kind="expired",
+                reason="下一根不可买入，平仓意图过期",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+        exit_price = bar.open + spec.slippage
+        gross_pnl = (lot.entry_price - exit_price) * Decimal(qty)
+        # 释放冻结抵押，结算空头价差盈亏并扣本次平仓费用。
+        state.available_funds += (
+            lot.entry_price * Decimal(qty) + gross_pnl - close_fee
+        )
     realized_pnl = gross_pnl - lot.open_fee - close_fee
-    state.available_funds += exit_price * Decimal(qty) - close_fee
     state.realized_equity += realized_pnl
     state.lots.remove(lot)
     return ExecutionRecord(
