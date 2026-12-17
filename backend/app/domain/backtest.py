@@ -2,19 +2,22 @@
 
 本模块是策略契约的第一个公开接缝：调用方提供初始本金、已收盘 bar 序列、
 品种交易规格、``lookback_bars`` 与 ``Policy``，同步按统一 K 线时钟逐根推进。
-当前切片建立只读 Observation 与固定长度回看窗口（每根观测只纳入可用时间不晚于
-``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；``atr14``
-仍为空、账户为初始快照），支持多标的共用同一决策时钟与晚上市标的，不产生任何成交；
-后续票在此骨架上接入 ATR 与撮合。
+当前切片建立只读 Observation、固定长度回看窗口与全历史 ATR14（每根观测只纳入可用
+时间不晚于 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；
+``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
+预热不足或非有限值为空；账户为初始快照），支持多标的共用同一决策时钟与晚上市标的，
+不产生任何成交；后续票在此骨架上接入撮合与风险规则。
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+from app.domain.indicators import wilder_atr
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
     AccountSnapshot,
@@ -225,6 +228,19 @@ def _resolve_bar_series(
     return {spec_key: _validate_bars(bars)}
 
 
+_ATR_PERIOD = 14
+
+
+def _decimal_atr14(
+    highs: list[float], lows: list[float], closes: list[float]
+) -> Decimal | None:
+    """用截至当前 bar 的完整历史算 ATR14 并转成 Decimal；非有限值为空。"""
+    raw = wilder_atr(highs, lows, closes, _ATR_PERIOD)
+    if not math.isfinite(raw):
+        return None
+    return Decimal(str(raw))
+
+
 def _decision_clock(bar_series: Mapping[str, list[Bar]]) -> list[datetime]:
     """合并全部标的的收盘时刻并校验每个标的与其首次出现后的时钟完全对齐。"""
     decision_times = sorted(
@@ -289,6 +305,9 @@ def run_backtest(
 
     final_observation: Observation | None = None
     histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
+    atr_history: dict[str, tuple[list[float], list[float], list[float]]] = {
+        key: ([], [], []) for key in bar_series
+    }
     for step, as_of in enumerate(decision_times):
         features: dict[str, FeatureWindow] = {}
         for key in ordered_keys:
@@ -299,9 +318,14 @@ def run_backtest(
             series = bar_series[key]
             bar = series[step - first_index]
             histories[key].append(bar)
+            highs, lows, closes = atr_history[key]
+            highs.append(float(bar.high))
+            lows.append(float(bar.low))
+            closes.append(float(bar.close))
             # 点时边界：已收盘 bar 的可用时间就是收盘时刻，只纳入不晚于 as_of 的输入。
             window_bars = tuple(histories[key][-lookback_bars:])
-            features[key] = FeatureWindow(bars=window_bars, atr14=None)
+            atr_value = _decimal_atr14(highs, lows, closes)
+            features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
         known_at = max(bar.ts for window in features.values() for bar in window.bars)
         observation = Observation(
             as_of=as_of,

@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from numbers import Integral, Real
 from typing import Literal, cast, overload
 
@@ -33,7 +34,7 @@ import talib
 
 from app.domain.market import BarData
 
-__all__ = ["ArrayManager"]
+__all__ = ["ArrayManager", "wilder_atr"]
 
 #: TA-Lib 移动平均类型（``matype`` 参数）：0=SMA、1=EMA、2=WMA、
 #: 3=DEMA、4=TEMA、5=TRIMA、6=KAMA、7=MAMA、8=T3。
@@ -84,6 +85,31 @@ def _check_positive(value: float, name: str) -> float:
     if value <= 0:
         raise ValueError(f"{name} 必须为正数：{value}")
     return float(value)
+
+
+def wilder_atr(
+    high: Sequence[float],
+    low: Sequence[float],
+    close: Sequence[float],
+    period: int = 14,
+) -> float:
+    """计算给定完整价格序列截至最后一根的 TA-Lib Wilder ATR 标量。
+
+    本函数只接收调用方传入的已收盘历史（调用方负责保证序列截至决策时刻）；
+    序列长度不一致或为空时抛 ``ValueError``。预热不足时 TA-Lib 返回 ``nan``，
+    非有限值由调用方按契约处理。
+    """
+    period = _check_period(period, "period")
+    if len(high) != len(low) or len(high) != len(close):
+        raise ValueError("high / low / close 序列长度必须一致")
+    if not close:
+        raise ValueError("high / low / close 不能为空")
+
+    high_array = np.asarray(high, dtype=float)
+    low_array = np.asarray(low, dtype=float)
+    close_array = np.asarray(close, dtype=float)
+    result: np.ndarray = talib.ATR(high_array, low_array, close_array, period)
+    return float(result[-1])
 
 
 class ArrayManager:
