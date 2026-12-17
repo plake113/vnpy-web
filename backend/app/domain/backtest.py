@@ -19,7 +19,11 @@
 起即接受保护性止损检查（当根高低价触及初始止损则按盘中止损规则退出并结算开平仓两次
 费用）；方向不可交易的 bar 不产生任何成交：开平仓市价意图在紧邻下一根过期并报告、
 不占用更晚 bar，保护性止损跳过该根的 OHLC 继续等待，直到之后第一个真正可交易的 bar
-按自身开盘与高低价重新判断；后续票在此骨架上接入部分平仓、调止损与月度规则。
+按自身开盘与高低价重新判断；上一 Action 的 ``stop_updates`` 在下一根任何撮合前
+校验并应用：只有正数、对齐 ``price_tick``、多头严格高于当前止损或空头严格低于
+当前止损的新价才更新 ``current_stop``（``initial_stop`` 永远不变），随后该根用
+新止损执行开盘跳空与盘中止损；调止损可位于上一收盘价的非保护侧，仍按保护性止损
+规则成交而非限价；后续票在此骨架上接入部分平仓与月度规则。
 """
 
 from __future__ import annotations
@@ -449,6 +453,80 @@ def _execute_open_intent(
     )
 
 
+def _execute_stop_updates(
+    state: _RunState,
+    updates: Iterable[StopUpdate],
+    specs: Mapping[str, InstrumentSpec],
+) -> list[ExecutionRecord]:
+    """校验并应用上一 Action 的调止损意图；非法更新不修改当前止损。"""
+    records: list[ExecutionRecord] = []
+    for intent in updates:
+        lot = next((item for item in state.lots if item.lot_id == intent.lot_id), None)
+        if lot is None:
+            records.append(
+                ExecutionRecord(kind="skipped", reason="未知批次", lot_id=intent.lot_id)
+            )
+            continue
+        spec = specs[lot.instrument_key]
+        stop_price = intent.stop_price
+        if (
+            not isinstance(stop_price, Decimal)
+            or not stop_price.is_finite()
+            or stop_price <= 0
+        ):
+            records.append(
+                ExecutionRecord(
+                    kind="skipped",
+                    reason="止损价必须为正数",
+                    instrument_key=lot.instrument_key,
+                    lot_id=lot.lot_id,
+                )
+            )
+            continue
+        if stop_price % spec.price_tick != Decimal("0"):
+            records.append(
+                ExecutionRecord(
+                    kind="skipped",
+                    reason="止损价未对齐价格 tick",
+                    instrument_key=lot.instrument_key,
+                    lot_id=lot.lot_id,
+                )
+            )
+            continue
+        if lot.direction is Direction.LONG:
+            if stop_price <= lot.current_stop:
+                records.append(
+                    ExecutionRecord(
+                        kind="skipped",
+                        reason="多头调止损必须严格高于当前止损",
+                        instrument_key=lot.instrument_key,
+                        lot_id=lot.lot_id,
+                    )
+                )
+                continue
+        elif stop_price >= lot.current_stop:
+            records.append(
+                ExecutionRecord(
+                    kind="skipped",
+                    reason="空头调止损必须严格低于当前止损",
+                    instrument_key=lot.instrument_key,
+                    lot_id=lot.lot_id,
+                )
+            )
+            continue
+        lot.current_stop = stop_price
+        records.append(
+            ExecutionRecord(
+                kind="stop_update",
+                reason="止损收紧",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+                price=stop_price,
+            )
+        )
+    return records
+
+
 def _execute_close_intent(
     state: _RunState,
     intent: Close,
@@ -703,16 +781,21 @@ def run_backtest(
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
 
         bar_records: list[ExecutionRecord] = []
-        if pending_action is not None and _action_has_intents(pending_action):
+        if pending_action is not None:
+            # 调止损先于开盘跳空检查与本根任何撮合生效。
             bar_records.extend(
-                _execute_action(
-                    state,
-                    pending_action,
-                    decision_closes=pending_closes,
-                    current_bars=current_bars,
-                    specs=specs,
-                )
+                _execute_stop_updates(state, pending_action.stop_updates, specs)
             )
+            if _action_has_intents(pending_action):
+                bar_records.extend(
+                    _execute_action(
+                        state,
+                        pending_action,
+                        decision_closes=pending_closes,
+                        current_bars=current_bars,
+                        specs=specs,
+                    )
+                )
         bar_records.extend(
             _trigger_protective_stops(
                 state,
