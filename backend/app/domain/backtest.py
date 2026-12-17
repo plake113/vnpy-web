@@ -11,7 +11,10 @@
 资金；全平意图在紧邻下一根按各自可交易方向开盘成交（多头减、空头加不利滑点），
 结算结转的开仓费用、平仓费用与已实现盈亏，空头平仓释放冻结抵押；空头跳空尾部亏损
 超过冻结抵押时可用资金与已实现权益如实允许为负，不截零、不做逐日盯市或强制平仓，
-后续新开仓由非正预算或不足可用资金挡住；后续票在此骨架上接入部分平仓、止损与月度规则。
+后续新开仓由非正预算或不足可用资金挡住；已在场多头批次在后续可卖 bar 上按当前止损
+检查保护性止损（开盘不高于止损以开盘为触发基准，否则最低触及止损以止损价为基准），
+施加不利滑点并扣平仓费用后全量退出、结转批次开仓费用并更新已实现权益与可用资金，
+不可卖 bar 不成交且继续等待；后续票在此骨架上接入部分平仓、空头与同根止损、调止损与月度规则。
 """
 
 from __future__ import annotations
@@ -555,6 +558,55 @@ def _update_favorable_extremes(state: _RunState, current_bars: Mapping[str, Bar]
             lot.favorable_extreme = bar.low
 
 
+def _trigger_protective_stops(
+    state: _RunState,
+    *,
+    existing_lots: tuple[_Lot, ...],
+    current_bars: Mapping[str, Bar],
+    specs: Mapping[str, InstrumentSpec],
+) -> list[ExecutionRecord]:
+    """对已在场的多头批次检查保护性止损并全量结算退出。"""
+    records: list[ExecutionRecord] = []
+    for lot in existing_lots:
+        if not any(item is lot for item in state.lots):
+            continue
+        if lot.direction is not Direction.LONG:
+            continue
+        bar = current_bars.get(lot.instrument_key)
+        if bar is None or not bar.sellable:
+            continue
+        if bar.open <= lot.current_stop:
+            trigger_price = bar.open
+            reason = "开盘跳空触发保护性止损"
+        elif bar.low <= lot.current_stop:
+            trigger_price = lot.current_stop
+            reason = "最低价触及保护性止损"
+        else:
+            continue
+        spec = specs[lot.instrument_key]
+        exit_price = trigger_price - spec.slippage
+        qty = lot.remaining_qty
+        close_fee = Decimal(qty) * spec.fee_per_unit
+        gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
+        realized_pnl = gross_pnl - lot.open_fee - close_fee
+        state.available_funds += exit_price * Decimal(qty) - close_fee
+        state.realized_equity += realized_pnl
+        state.lots.remove(lot)
+        records.append(
+            ExecutionRecord(
+                kind="stop_loss",
+                reason=reason,
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+                price=exit_price,
+                qty=qty,
+                fee=close_fee,
+                realized_pnl=realized_pnl,
+            )
+        )
+    return records
+
+
 def run_backtest(
     *,
     initial_capital: Decimal,
@@ -627,17 +679,30 @@ def run_backtest(
             atr_value = _decimal_atr14(highs, lows, closes)
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
 
-        last_execution: tuple[ExecutionRecord, ...] | None = None
+        existing_lots = tuple(state.lots)
+        bar_records: list[ExecutionRecord] = []
         if pending_action is not None and _action_has_intents(pending_action):
-            records = _execute_action(
+            bar_records.extend(
+                _execute_action(
+                    state,
+                    pending_action,
+                    decision_closes=pending_closes,
+                    current_bars=current_bars,
+                    specs=specs,
+                )
+            )
+        bar_records.extend(
+            _trigger_protective_stops(
                 state,
-                pending_action,
-                decision_closes=pending_closes,
+                existing_lots=existing_lots,
                 current_bars=current_bars,
                 specs=specs,
             )
-            executions.extend(records)
-            last_execution = tuple(records)
+        )
+        executions.extend(bar_records)
+        last_execution: tuple[ExecutionRecord, ...] | None = (
+            tuple(bar_records) if bar_records else None
+        )
         _update_favorable_extremes(state, current_bars)
 
         known_at = max(
