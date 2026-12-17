@@ -19,7 +19,10 @@
 ``close_fraction`` 数量语义：省略或为 1 时清空全部剩余数量（含零股尾量），
 小于 1 时按执行前剩余数量乘比例向下取到 ``min_trade_unit``，只减少目标批次
 的剩余数量而保留其 ``lot_id``、入场价、止损与有利极值，并按已平数量占初始
-数量的比例结转开仓费用；新开批次从成交后的同一根 bar
+数量的比例结转开仓费用，未平数量继续携带剩余未结转成本，最终全平或止损退出
+时恰好清零、全部开仓费用只进入已实现盈亏一次；部分平仓净盈亏为方向价差减本次
+结转开仓费用与平仓费用，多头按平掉数量收到扣费净价款，空头按平掉数量释放冻结
+抵押并结算价差，剩余数量继续保留应有的冻结抵押与风险占用；新开批次从成交后的同一根 bar
 起即接受保护性止损检查（当根高低价触及初始止损则按盘中止损规则退出并结算开平仓两次
 费用）；方向不可交易的 bar 不产生任何成交：开平仓市价意图在紧邻下一根过期并报告、
 不占用更晚 bar，保护性止损跳过该根的 OHLC 继续等待，直到之后第一个真正可交易的 bar
@@ -550,7 +553,7 @@ def _close_quantity(
 
 
 def _allocate_open_fee(lot: _Lot, qty: int, *, full: bool) -> Decimal:
-    """把批次尚未结转的开仓费用按已平数量占初始数量的比例结转。"""
+    """按已平数量占初始数量的比例结转批次成本；清尾时一次性结转剩余费用。"""
     if full:
         return lot.open_fee
     allocated = lot.open_fee_total * Decimal(qty) / Decimal(lot.initial_qty)
@@ -604,6 +607,8 @@ def _execute_close_intent(
         )
     qty, full = quantity
     close_fee = Decimal(qty) * spec.fee_per_unit
+    # 开仓费用在开仓时已从可用资金扣除，平仓只按比例结转批次成本进入已实现盈亏，
+    # 不重复扣减现金；空头按所平数量释放对应冻结抵押。
     if lot.direction is Direction.LONG:
         if not bar.sellable:
             return ExecutionRecord(
