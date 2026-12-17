@@ -2,8 +2,9 @@
 
 本模块是策略契约的第一个公开接缝：调用方提供初始本金、已收盘 bar 序列、
 品种交易规格、``lookback_bars`` 与 ``Policy``，同步按统一 K 线时钟逐根推进。
-当前切片建立只读 Observation 与逐根观察骨架（特征页只含当根 bar、``atr14`` 为空、
-账户为初始快照），不产生任何成交；后续票在此骨架上接入固定回看窗口、多标的时钟与撮合。
+当前切片建立只读 Observation 与固定长度回看窗口（每根观测只纳入可用时间不晚于
+``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；``atr14``
+仍为空、账户为初始快照），不产生任何成交；后续票在此骨架上接入 ATR、多标的时钟与撮合。
 """
 
 from __future__ import annotations
@@ -178,14 +179,20 @@ def run_backtest(
     )
 
     final_observation: Observation | None = None
+    history: list[Bar] = []
     for index, bar in enumerate(bar_list):
+        history.append(bar)
         as_of = bar.ts
+        # 点时边界：已收盘 bar 的可用时间就是收盘时刻，只纳入不晚于 as_of 的输入。
+        visible_bars = [item for item in history if item.ts <= as_of]
+        window_bars = tuple(visible_bars[-lookback_bars:])
+        known_at = max(item.ts for item in window_bars)
         features = {
-            spec.instrument_key: FeatureWindow(bars=(bar,), atr14=None),
+            spec.instrument_key: FeatureWindow(bars=window_bars, atr14=None),
         }
         observation = Observation(
             as_of=as_of,
-            known_at=as_of,
+            known_at=known_at,
             features=features,
             account=account,
             positions=(),

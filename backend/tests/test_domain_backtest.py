@@ -130,13 +130,102 @@ def test_policy_receives_every_bar_except_last_and_observations_are_ordered() ->
     assert len(policy.observations) == 2
     assert [observation.as_of for observation in policy.observations] == [bars[0].ts, bars[1].ts]
     assert result.final_observation.as_of == bars[2].ts
-    for observation, bar in zip(policy.observations, bars[:2], strict=True):
+    expected_windows = [(bars[0],), (bars[0], bars[1])]
+    for observation, bar, expected_window in zip(
+        policy.observations, bars[:2], expected_windows, strict=True
+    ):
         assert observation.known_at == bar.ts
-        assert observation.features[INSTRUMENT_KEY].bars == (bar,)
+        assert observation.features[INSTRUMENT_KEY].bars == expected_window
         assert observation.features[INSTRUMENT_KEY].atr14 is None
         assert observation.account.initial_capital == Decimal("100000")
         assert observation.positions == ()
         assert observation.last_execution is None
+
+
+def test_feature_window_is_capped_to_lookback_and_ends_at_current_bar() -> None:
+    bars = [make_bar(index) for index in range(5)]
+    policy = RecordingPolicy()
+
+    result = run(bars, lookback_bars=3, policy=policy)
+
+    observations = [*policy.observations, result.final_observation]
+    expected = [
+        (bars[0],),
+        (bars[0], bars[1]),
+        (bars[0], bars[1], bars[2]),
+        (bars[1], bars[2], bars[3]),
+        (bars[2], bars[3], bars[4]),
+    ]
+    assert [observation.as_of for observation in observations] == [bar.ts for bar in bars]
+    for observation, expected_bars in zip(observations, expected, strict=True):
+        window = observation.features[INSTRUMENT_KEY]
+        assert window.bars == expected_bars
+        assert len(window.bars) <= 3
+        assert window.bars[-1].ts == observation.as_of
+        timestamps = [bar.ts for bar in window.bars]
+        assert timestamps == sorted(timestamps)
+        assert len(set(timestamps)) == len(timestamps)
+
+
+def test_lookback_one_exposes_only_the_current_bar() -> None:
+    bars = [make_bar(index) for index in range(4)]
+    policy = RecordingPolicy()
+
+    result = run(bars, lookback_bars=1, policy=policy)
+
+    observations = [*policy.observations, result.final_observation]
+    for observation, bar in zip(observations, bars, strict=True):
+        assert observation.features[INSTRUMENT_KEY].bars == (bar,)
+
+
+def test_lookback_setting_controls_the_window_boundary_per_run() -> None:
+    bars = [make_bar(index) for index in range(4)]
+
+    short = run(bars, lookback_bars=2, policy=RecordingPolicy())
+    long = run(bars, lookback_bars=5, policy=RecordingPolicy())
+
+    short_window = short.final_observation.features[INSTRUMENT_KEY].bars
+    long_window = long.final_observation.features[INSTRUMENT_KEY].bars
+    assert short_window == (bars[2], bars[3])
+    assert long_window == tuple(bars)
+
+
+def test_observation_only_contains_inputs_available_by_as_of() -> None:
+    bars = [make_bar(index) for index in range(4)]
+    policy = RecordingPolicy()
+
+    result = run(bars, lookback_bars=2, policy=policy)
+
+    observations = [*policy.observations, result.final_observation]
+    for observation in observations:
+        window_bars = observation.features[INSTRUMENT_KEY].bars
+        assert observation.known_at <= observation.as_of
+        assert observation.known_at == max(bar.ts for bar in window_bars)
+        assert observation.known_at == observation.as_of
+        assert all(bar.ts <= observation.as_of for bar in window_bars)
+        future = [bar for bar in bars if bar.ts > observation.as_of]
+        assert all(bar not in window_bars for bar in future)
+
+
+def test_policy_cannot_mutate_or_extend_received_window() -> None:
+    bars = [make_bar(index) for index in range(4)]
+    received: list[Observation] = []
+
+    def policy(observation: Observation) -> Action:
+        received.append(observation)
+        window = observation.features[INSTRUMENT_KEY]
+        with pytest.raises(AttributeError):
+            window.bars.append(bars[0])  # type: ignore[attr-defined]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            window.atr14 = Decimal("1")  # type: ignore[misc]
+        return Action()
+
+    result = run(bars, lookback_bars=2, policy=policy)
+
+    assert len(received) == 3
+    assert received[1].features[INSTRUMENT_KEY].bars == (bars[0], bars[1])
+    assert received[2].features[INSTRUMENT_KEY].bars == (bars[1], bars[2])
+    assert result.final_observation.features[INSTRUMENT_KEY].bars == (bars[2], bars[3])
 
 
 def test_repeated_runs_with_same_input_are_identical() -> None:
@@ -170,7 +259,7 @@ def test_policy_cannot_mutate_received_observation_or_window() -> None:
 
     assert len(received) == 1
     assert received[0].features[INSTRUMENT_KEY].bars == (bars[0],)
-    assert result.final_observation.features[INSTRUMENT_KEY].bars == (bars[1],)
+    assert result.final_observation.features[INSTRUMENT_KEY].bars == (bars[0], bars[1])
 
 
 @pytest.mark.parametrize(
