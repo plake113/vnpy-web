@@ -15,7 +15,11 @@
 检查保护性止损（开盘不高于止损以开盘为触发基准，否则最低触及止损以止损价为基准），
 空头批次在后续可买 bar 上镜像检查（开盘不低于止损以开盘为触发基准，否则最高触及止损
 以止损价为基准）；触发基准施加不利滑点并扣平仓费用后全量退出，多头结转批次开仓费用，
-空头释放冻结抵押并结算价差，更新已实现权益与可用资金；新开批次从成交后的同一根 bar
+空头释放冻结抵押并结算价差，更新已实现权益与可用资金；平仓意图支持
+``close_fraction`` 数量语义：省略或为 1 时清空全部剩余数量（含零股尾量），
+小于 1 时按执行前剩余数量乘比例向下取到 ``min_trade_unit``，只减少目标批次
+的剩余数量而保留其 ``lot_id``、入场价、止损与有利极值，并按已平数量占初始
+数量的比例结转开仓费用；新开批次从成交后的同一根 bar
 起即接受保护性止损检查（当根高低价触及初始止损则按盘中止损规则退出并结算开平仓两次
 费用）；方向不可交易的 bar 不产生任何成交：开平仓市价意图在紧邻下一根过期并报告、
 不占用更晚 bar，保护性止损跳过该根的 OHLC 继续等待，直到之后第一个真正可交易的 bar
@@ -23,7 +27,7 @@
 校验并应用：只有正数、对齐 ``price_tick``、多头严格高于当前止损或空头严格低于
 当前止损的新价才更新 ``current_stop``（``initial_stop`` 永远不变），随后该根用
 新止损执行开盘跳空与盘中止损；调止损可位于上一收盘价的非保护侧，仍按保护性止损
-规则成交而非限价；后续票在此骨架上接入部分平仓与月度规则。
+规则成交而非限价；后续票在此骨架上接入月度规则。
 """
 
 from __future__ import annotations
@@ -288,9 +292,11 @@ class _Lot:
     entry_time: datetime
     entry_price: Decimal
     remaining_qty: int
+    initial_qty: int
     initial_stop: Decimal
     current_stop: Decimal
     favorable_extreme: Decimal
+    open_fee_total: Decimal
     open_fee: Decimal
 
     def view(self) -> LotView:
@@ -437,9 +443,11 @@ def _execute_open_intent(
             entry_time=bar.ts,
             entry_price=entry_price,
             remaining_qty=qty,
+            initial_qty=qty,
             initial_stop=stop_price,
             current_stop=stop_price,
             favorable_extreme=favorable_extreme,
+            open_fee_total=fee,
             open_fee=fee,
         )
     )
@@ -527,6 +535,30 @@ def _execute_stop_updates(
     return records
 
 
+def _close_quantity(
+    lot: _Lot, fraction: Decimal, min_trade_unit: int
+) -> tuple[int, bool] | None:
+    """按比例算平仓数量；非默认比例向下取到最小交易单位，取整为零返回空。"""
+    if fraction == Decimal("1"):
+        return lot.remaining_qty, True
+    qty = _floor_qty(Decimal(lot.remaining_qty) * fraction, min_trade_unit)
+    if qty <= 0:
+        return None
+    if qty >= lot.remaining_qty:
+        return lot.remaining_qty, True
+    return qty, False
+
+
+def _allocate_open_fee(lot: _Lot, qty: int, *, full: bool) -> Decimal:
+    """把批次尚未结转的开仓费用按已平数量占初始数量的比例结转。"""
+    if full:
+        return lot.open_fee
+    allocated = lot.open_fee_total * Decimal(qty) / Decimal(lot.initial_qty)
+    if allocated > lot.open_fee:
+        return lot.open_fee
+    return allocated
+
+
 def _execute_close_intent(
     state: _RunState,
     intent: Close,
@@ -539,10 +571,16 @@ def _execute_close_intent(
         return ExecutionRecord(
             kind="skipped", reason="未知批次", lot_id=intent.lot_id
         )
-    if intent.close_fraction != Decimal("1"):
+    fraction = intent.close_fraction
+    if (
+        not isinstance(fraction, Decimal)
+        or not fraction.is_finite()
+        or fraction <= 0
+        or fraction > 1
+    ):
         return ExecutionRecord(
             kind="skipped",
-            reason="部分平仓暂未实现",
+            reason="平仓比例必须在 (0, 1] 内",
             instrument_key=lot.instrument_key,
             lot_id=lot.lot_id,
         )
@@ -556,7 +594,15 @@ def _execute_close_intent(
             lot_id=lot.lot_id,
         )
 
-    qty = lot.remaining_qty
+    quantity = _close_quantity(lot, fraction, spec.min_trade_unit)
+    if quantity is None:
+        return ExecutionRecord(
+            kind="skipped",
+            reason="部分平仓取整后数量不足一个最小交易单位",
+            instrument_key=lot.instrument_key,
+            lot_id=lot.lot_id,
+        )
+    qty, full = quantity
     close_fee = Decimal(qty) * spec.fee_per_unit
     if lot.direction is Direction.LONG:
         if not bar.sellable:
@@ -583,12 +629,17 @@ def _execute_close_intent(
         state.available_funds += (
             lot.entry_price * Decimal(qty) + gross_pnl - close_fee
         )
-    realized_pnl = gross_pnl - lot.open_fee - close_fee
+    allocated_open_fee = _allocate_open_fee(lot, qty, full=full)
+    realized_pnl = gross_pnl - allocated_open_fee - close_fee
     state.realized_equity += realized_pnl
-    state.lots.remove(lot)
+    if full:
+        state.lots.remove(lot)
+    else:
+        lot.remaining_qty -= qty
+        lot.open_fee -= allocated_open_fee
     return ExecutionRecord(
         kind="close",
-        reason="策略全量平仓",
+        reason="策略全量平仓" if full else "策略部分平仓",
         instrument_key=lot.instrument_key,
         lot_id=lot.lot_id,
         price=exit_price,
