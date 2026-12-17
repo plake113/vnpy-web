@@ -3,7 +3,7 @@
 只通过公开 ``run_backtest`` 入口验收：``stop_updates`` 在紧邻下一根开盘跳空检查之前
 应用；只接受正数、对齐 tick、多头严格上移或空头严格下移的新止损；``initial_stop``
 永远保持开仓首次给出的值；调止损可位于上一收盘价的非保护侧并仍按保护性止损规则
-在下一根成交；相等、放宽、错侧、未对齐或非正数都不能修改当前止损。
+在下一根成交；相等、放宽、错侧、未对齐或非正数都使整批 Action 被拒绝且不能修改当前止损。
 """
 
 from __future__ import annotations
@@ -444,7 +444,7 @@ def test_invalid_long_stop_update_leaves_current_stop_unchanged(
     assert lot.current_stop == Decimal("98")
     assert observation.last_execution is not None
     record = observation.last_execution[0]
-    assert record.kind == "skipped"
+    assert record.kind == "rejected"
     assert record.instrument_key == KEY
     assert record.lot_id == 1
     assert record.reason is not None
@@ -509,7 +509,7 @@ def test_invalid_short_stop_update_leaves_current_stop_unchanged(
     assert lot.current_stop == Decimal("102")
     assert observation.last_execution is not None
     record = observation.last_execution[0]
-    assert record.kind == "skipped"
+    assert record.kind == "rejected"
     assert record.instrument_key == KEY
     assert record.lot_id == 1
     assert record.reason is not None
@@ -579,7 +579,7 @@ def test_stop_update_tick_alignment_accepts_fractional_tick_and_rejects_unaligne
     assert after_invalid.positions[0].current_stop == Decimal("98.5")
     assert after_invalid.last_execution is not None
     rejected = after_invalid.last_execution[0]
-    assert rejected.kind == "skipped"
+    assert rejected.kind == "rejected"
     assert rejected.lot_id == 1
     assert rejected.reason is not None
     assert "tick" in rejected.reason

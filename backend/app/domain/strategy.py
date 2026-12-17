@@ -127,9 +127,9 @@ class AccountSnapshot:
 class ExecutionRecord:
     """执行报告的一条记录。
 
-    ``kind`` 标识结果类别（如 ``open`` 开仓成交、``skipped`` 跳过、``expired`` 过期），
-    ``reason`` 在未成交或需要说明时给出明确原因；成交记录携带品种、批次、成交价、
-    数量、费用与已实现盈亏。
+    ``kind`` 标识结果类别（如 ``open`` 开仓成交、``skipped`` 跳过、``expired`` 过期、
+    ``rejected`` 整批拒绝），``reason`` 在未成交或需要说明时给出明确原因；成交记录携带品种、
+    批次、成交价、数量、费用与已实现盈亏。
     """
 
     kind: str

@@ -30,7 +30,9 @@
 校验并应用：只有正数、对齐 ``price_tick``、多头严格高于当前止损或空头严格低于
 当前止损的新价才更新 ``current_stop``（``initial_stop`` 永远不变），随后该根用
 新止损执行开盘跳空与盘中止损；调止损可位于上一收盘价的非保护侧，仍按保护性止损
-规则成交而非限价；后续票在此骨架上接入月度规则。
+规则成交而非限价；每次 Policy 返回的整批 Action 在决策快照上先整体校验全部引用与
+取值，任意一项非法即整批拒绝且不改变任何状态，下一根 ``last_execution`` 报告唯一
+拒绝记录且不留下半批可执行动作；后续票在此骨架上接入月度规则。
 """
 
 from __future__ import annotations
@@ -362,6 +364,160 @@ def _floor_qty(limit: Decimal, min_trade_unit: int) -> int:
         return 0
     units = (limit / Decimal(min_trade_unit)).to_integral_value(rounding=ROUND_FLOOR)
     return int(units) * min_trade_unit
+
+
+def _rejected(
+    reason: str,
+    *,
+    instrument_key: str | None = None,
+    lot_id: int | None = None,
+) -> ExecutionRecord:
+    """构造一条整批拒绝记录；原因统一带确定前缀便于与业务跳过区分。"""
+    return ExecutionRecord(
+        kind="rejected",
+        reason=f"整批拒绝：{reason}",
+        instrument_key=instrument_key,
+        lot_id=lot_id,
+    )
+
+
+def _validate_action(
+    action: Action,
+    *,
+    positions: Sequence[LotView],
+    decision_closes: Mapping[str, Decimal],
+    specs: Mapping[str, InstrumentSpec],
+) -> ExecutionRecord | None:
+    """在决策快照上整批校验 Action；非法返回唯一拒绝记录，合法返回 ``None``。
+
+    只读观察快照与品种规格，不修改任何运行状态。引用完整性（类型、未知／重复批次、
+    closes 与 stop_updates 冲突、未知品种）先于取值校验（止损价、平仓比例与数量取整），
+    任意一项非法都拒绝整批，不留下半批可执行动作。
+    """
+    if not isinstance(action, Action):
+        return _rejected("Action 类型非法")
+    lots = {lot.lot_id: lot for lot in positions}
+
+    close_entries: list[tuple[Close, LotView]] = []
+    close_ids: set[int] = set()
+    for close_intent in action.closes:
+        if not isinstance(close_intent, Close):
+            return _rejected("平仓意图类型非法")
+        lot_id = close_intent.lot_id
+        if isinstance(lot_id, bool) or not isinstance(lot_id, int):
+            return _rejected("未知批次")
+        if lot_id in close_ids:
+            return _rejected(f"重复的 lot_id：{lot_id}", lot_id=lot_id)
+        close_ids.add(lot_id)
+        lot = lots.get(lot_id)
+        if lot is None:
+            return _rejected("未知批次", lot_id=lot_id)
+        close_entries.append((close_intent, lot))
+
+    stop_entries: list[tuple[StopUpdate, LotView]] = []
+    stop_ids: set[int] = set()
+    for update_intent in action.stop_updates:
+        if not isinstance(update_intent, StopUpdate):
+            return _rejected("调止损意图类型非法")
+        lot_id = update_intent.lot_id
+        if isinstance(lot_id, bool) or not isinstance(lot_id, int):
+            return _rejected("未知批次")
+        if lot_id in stop_ids:
+            return _rejected(f"重复的 lot_id：{lot_id}", lot_id=lot_id)
+        if lot_id in close_ids:
+            return _rejected(
+                f"批次 {lot_id} 同时出现在 closes 与 stop_updates", lot_id=lot_id
+            )
+        stop_ids.add(lot_id)
+        lot = lots.get(lot_id)
+        if lot is None:
+            return _rejected("未知批次", lot_id=lot_id)
+        stop_entries.append((update_intent, lot))
+
+    open_entries: list[tuple[Open, str, InstrumentSpec]] = []
+    for open_intent in action.opens:
+        if not isinstance(open_intent, Open):
+            return _rejected("开仓意图类型非法")
+        key = open_intent.instrument_key
+        if not isinstance(key, str) or key not in specs:
+            return _rejected(
+                "未知品种", instrument_key=key if isinstance(key, str) else None
+            )
+        if key not in decision_closes:
+            return _rejected("决策时无可见特征窗口", instrument_key=key)
+        open_entries.append((open_intent, key, specs[key]))
+
+    for close_intent, lot in close_entries:
+        fraction = close_intent.close_fraction
+        if (
+            not isinstance(fraction, Decimal)
+            or not fraction.is_finite()
+            or fraction <= 0
+            or fraction > 1
+        ):
+            return _rejected(
+                "平仓比例必须在 (0, 1] 内",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+        if fraction < Decimal("1"):
+            spec = specs[lot.instrument_key]
+            qty = _floor_qty(Decimal(lot.remaining_qty) * fraction, spec.min_trade_unit)
+            if qty <= 0:
+                return _rejected(
+                    "部分平仓取整后数量不足一个最小交易单位",
+                    instrument_key=lot.instrument_key,
+                    lot_id=lot.lot_id,
+                )
+
+    for update_intent, lot in stop_entries:
+        spec = specs[lot.instrument_key]
+        stop_price = update_intent.stop_price
+        if (
+            not isinstance(stop_price, Decimal)
+            or not stop_price.is_finite()
+            or stop_price <= 0
+        ):
+            return _rejected(
+                "止损价必须为正数",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+        if stop_price % spec.price_tick != Decimal("0"):
+            return _rejected(
+                "止损价未对齐价格 tick",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+        if lot.direction is Direction.LONG:
+            if stop_price <= lot.current_stop:
+                return _rejected(
+                    "多头调止损必须严格高于当前止损",
+                    instrument_key=lot.instrument_key,
+                    lot_id=lot.lot_id,
+                )
+        elif stop_price >= lot.current_stop:
+            return _rejected(
+                "空头调止损必须严格低于当前止损",
+                instrument_key=lot.instrument_key,
+                lot_id=lot.lot_id,
+            )
+
+    for open_intent, key, spec in open_entries:
+        stop_price = open_intent.stop_price
+        if (
+            not isinstance(stop_price, Decimal)
+            or not stop_price.is_finite()
+            or stop_price <= 0
+        ):
+            return _rejected("开仓止损价必须为正数", instrument_key=key)
+        if stop_price % spec.price_tick != Decimal("0"):
+            return _rejected("开仓止损价未对齐价格 tick", instrument_key=key)
+        if stop_price == decision_closes[key]:
+            return _rejected(
+                "开仓止损价必须严格位于决策收盘价保护侧", instrument_key=key
+            )
+    return None
 
 
 def _execute_open_intent(
@@ -814,6 +970,7 @@ def run_backtest(
         key: ([], [], []) for key in bar_series
     }
     pending_action: Action | None = None
+    pending_rejection: ExecutionRecord | None = None
     pending_closes: dict[str, Decimal] = {}
     for step, as_of in enumerate(decision_times):
         features: dict[str, FeatureWindow] = {}
@@ -837,6 +994,9 @@ def run_backtest(
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
 
         bar_records: list[ExecutionRecord] = []
+        if pending_rejection is not None:
+            bar_records.append(pending_rejection)
+            pending_rejection = None
         if pending_action is not None:
             # 调止损先于开盘跳空检查与本根任何撮合生效。
             bar_records.extend(
@@ -880,10 +1040,24 @@ def run_backtest(
         )
         if step + 1 < len(decision_times):
             action = policy(observation)
-            pending_action = action
-            pending_closes = {
+            decision_closes = {
                 key: window.bars[-1].close for key, window in features.items()
             }
+            rejection = _validate_action(
+                action,
+                positions=observation.positions,
+                decision_closes=decision_closes,
+                specs=specs,
+            )
+            if rejection is not None:
+                # 整批拒绝：下一根只报告拒绝，不执行任何半批动作，也不消耗 lot_id。
+                pending_action = None
+                pending_rejection = rejection
+                pending_closes = {}
+            else:
+                pending_action = action
+                pending_rejection = None
+                pending_closes = decision_closes
         final_observation = observation
 
     if final_observation is None:

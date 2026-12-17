@@ -342,7 +342,7 @@ def test_available_funds_caps_quantity_including_open_fee() -> None:
 def test_available_funds_below_min_unit_skips_open() -> None:
     bar0 = standard_bar(0, close=Decimal("100"))
     bar1 = standard_bar(1)
-    spec = make_spec(min_trade_unit=10)
+    spec = make_spec(min_trade_unit=10, price_tick=Decimal("0.01"))
     policy = ScriptedPolicy({0: open_action(Decimal("99.99"))})
 
     # 资金 100，预算 2，风险 0.01 -> 预算允许 200，但资金只够 0 个最小交易单位（10）。

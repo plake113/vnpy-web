@@ -325,7 +325,7 @@ def test_short_open_skipped_when_next_bar_opens_through_initial_stop(
     assert result.executions == (record,)
 
 
-def test_short_open_skipped_when_stop_equals_decision_close() -> None:
+def test_short_open_with_stop_equal_to_decision_close_rejects_whole_action() -> None:
     bar0 = standard_bar(0, close=Decimal("100"))
     bar1 = standard_bar(1)
     policy = ScriptedPolicy({0: open_action(Decimal("100"))})
@@ -337,9 +337,10 @@ def test_short_open_skipped_when_stop_equals_decision_close() -> None:
     assert final.account.available_funds == Decimal("100000")
     assert final.last_execution is not None
     record = final.last_execution[0]
-    assert record.kind == "skipped"
+    assert record.kind == "rejected"
     assert record.reason is not None
     assert "保护侧" in record.reason
+    assert result.executions == (record,)
 
 
 def test_multiple_short_opens_create_independent_lots_in_order() -> None:
