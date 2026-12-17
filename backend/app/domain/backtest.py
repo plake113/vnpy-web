@@ -15,8 +15,10 @@
 检查保护性止损（开盘不高于止损以开盘为触发基准，否则最低触及止损以止损价为基准），
 空头批次在后续可买 bar 上镜像检查（开盘不低于止损以开盘为触发基准，否则最高触及止损
 以止损价为基准）；触发基准施加不利滑点并扣平仓费用后全量退出，多头结转批次开仓费用，
-空头释放冻结抵押并结算价差，更新已实现权益与可用资金；方向不可交易的 bar 不成交且继续
-等待；后续票在此骨架上接入部分平仓、同根止损、调止损与月度规则。
+空头释放冻结抵押并结算价差，更新已实现权益与可用资金；新开批次从成交后的同一根 bar
+起即接受保护性止损检查（当根高低价触及初始止损则按盘中止损规则退出并结算开平仓两次
+费用）；方向不可交易的 bar 不成交且继续等待；后续票在此骨架上接入部分平仓、调止损与
+月度规则。
 """
 
 from __future__ import annotations
@@ -563,15 +565,12 @@ def _update_favorable_extremes(state: _RunState, current_bars: Mapping[str, Bar]
 def _trigger_protective_stops(
     state: _RunState,
     *,
-    existing_lots: tuple[_Lot, ...],
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
 ) -> list[ExecutionRecord]:
-    """对已在场的多空批次检查保护性止损并全量结算退出。"""
+    """对全部在场批次（含本根新开批次）检查保护性止损并全量结算退出。"""
     records: list[ExecutionRecord] = []
-    for lot in existing_lots:
-        if not any(item is lot for item in state.lots):
-            continue
+    for lot in tuple(state.lots):
         bar = current_bars.get(lot.instrument_key)
         if bar is None:
             continue
@@ -702,7 +701,6 @@ def run_backtest(
             atr_value = _decimal_atr14(highs, lows, closes)
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
 
-        existing_lots = tuple(state.lots)
         bar_records: list[ExecutionRecord] = []
         if pending_action is not None and _action_has_intents(pending_action):
             bar_records.extend(
@@ -717,7 +715,6 @@ def run_backtest(
         bar_records.extend(
             _trigger_protective_stops(
                 state,
-                existing_lots=existing_lots,
                 current_bars=current_bars,
                 specs=specs,
             )

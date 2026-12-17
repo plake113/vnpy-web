@@ -120,7 +120,7 @@ def test_short_gap_loss_beyond_collateral_keeps_negative_cash_and_equity() -> No
         make_bar(
             1,
             open=Decimal("100"),
-            high=Decimal("101"),
+            high=Decimal("100"),
             low=Decimal("99"),
             close=Decimal("100"),
         ),
@@ -232,7 +232,7 @@ def test_negative_equity_blocks_new_open_with_non_positive_budget_reason() -> No
         make_bar(
             1,
             open=Decimal("100"),
-            high=Decimal("101"),
+            high=Decimal("100"),
             low=Decimal("99"),
             close=Decimal("100"),
         ),
@@ -283,7 +283,7 @@ def test_negative_equity_keeps_other_lot_untouched_and_blocks_new_open() -> None
             1,
             open=Decimal("100"),
             high=Decimal("101"),
-            low=Decimal("99"),
+            low=Decimal("100"),
             close=Decimal("100"),
         ),
         make_bar(
@@ -357,7 +357,7 @@ def test_negative_available_funds_blocks_new_open_without_negative_budget() -> N
             1,
             open=Decimal("100"),
             high=Decimal("101"),
-            low=Decimal("99"),
+            low=Decimal("100"),
             close=Decimal("100"),
         ),
         make_bar(
@@ -410,7 +410,7 @@ def test_repeated_short_gap_loss_runs_are_identical() -> None:
             1,
             open=Decimal("100"),
             high=Decimal("101"),
-            low=Decimal("99"),
+            low=Decimal("100"),
             close=Decimal("100"),
         ),
         make_bar(

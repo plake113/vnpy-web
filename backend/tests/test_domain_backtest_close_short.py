@@ -299,7 +299,7 @@ def test_next_short_open_is_constrained_by_remaining_available_funds() -> None:
         make_bar(
             3,
             open=Decimal("90"),
-            high=Decimal("91"),
+            high=Decimal("90"),
             low=Decimal("89"),
             close=Decimal("90"),
         ),

@@ -320,12 +320,12 @@ def test_quantity_floors_to_min_trade_unit_multiple() -> None:
 def test_available_funds_caps_quantity_including_open_fee() -> None:
     bar0 = standard_bar(0, close=Decimal("10"))
     bar1 = standard_bar(
-        1, open=Decimal("10"), high=Decimal("10"), low=Decimal("9"), close=Decimal("10")
+        1, open=Decimal("10"), high=Decimal("10"), low=Decimal("9.99"), close=Decimal("10")
     )
     spec = make_spec(price_tick=Decimal("0.01"), fee_per_unit=Decimal("1"))
-    # 资金 100，预算 2，风险 0.01 -> 预算允许 200 单位；
+    # 资金 100，预算 2，风险 0.02 -> 预算允许 100 单位；
     # 每单位占用 10 + 1 = 11，资金最多 9 单位（9×10 + 9 = 99 ≤ 100；10 单位需 110）。
-    policy = ScriptedPolicy({0: open_action(Decimal("9.99"))})
+    policy = ScriptedPolicy({0: open_action(Decimal("9.98"))})
 
     result = run([bar0, bar1], spec=spec, capital=Decimal("100"), policy=policy)
 
