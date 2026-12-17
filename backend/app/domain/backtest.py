@@ -48,7 +48,13 @@ Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结
 可为负且不截为零，与新仓每单位风险的比值和单笔预算、可用资金一起取最小并向下取到
 最小交易单位；剩余额度不为正时当月不再新开仓，额度不足时向下缩仓，缩到不足一个
 最小交易单位就跳过并说明原因，已有持仓不被自动平仓、止损／调止损／平仓不受月额度
-阻挡；后续票在此骨架上接入月界重置。
+阻挡；月界按品种规格所指交易所的本地日历月识别，新月第一根 bar 的任何事件之前先
+重置月度计量：``month_start_equity`` 设为当时累计已实现权益、``monthly_limit`` 设为
+该值的 6% 并在月内固定、``month_realized_loss`` 清零，累计已实现权益、可用资金、
+冻结抵押与结转批次都不被月界改动，结转批次按当前止损重新占用新月份额度；上月最后
+一个收盘发出的 Action 仍在新月第一根按既定顺序执行（先重置，再调止损、开盘跳空止损、
+排队平仓与开仓），在新月发生的平仓亏损计入新月，月初跳空止损不改变重置基准；
+从月中开始的首月以起始已实现权益为基准，不虚构月初历史或上月已用亏损。
 """
 
 from __future__ import annotations
@@ -58,8 +64,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from zoneinfo import ZoneInfo
 
-from app.domain.enums import Direction
+from app.domain.enums import Direction, Exchange
 from app.domain.indicators import wilder_atr
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
@@ -274,6 +281,78 @@ def _resolve_bar_series(
 
 _ATR_PERIOD = 14
 
+# 月界按交易所所在地的本地日历月判断；无明确场所的 XOFF / XXXX 沿用 bar 自带时区。
+_EXCHANGE_TIMEZONE_NAMES: dict[Exchange, str] = {
+    # 中国内地
+    Exchange.XSHG: "Asia/Shanghai",
+    Exchange.XSHE: "Asia/Shanghai",
+    Exchange.BJSE: "Asia/Shanghai",
+    Exchange.XSSC: "Asia/Shanghai",
+    Exchange.XSEC: "Asia/Shanghai",
+    Exchange.CCFX: "Asia/Shanghai",
+    Exchange.XSGE: "Asia/Shanghai",
+    Exchange.XZCE: "Asia/Shanghai",
+    Exchange.XDCE: "Asia/Shanghai",
+    Exchange.XINE: "Asia/Shanghai",
+    Exchange.GFEX: "Asia/Shanghai",
+    Exchange.SGEX: "Asia/Shanghai",
+    Exchange.CSSX: "Asia/Shanghai",
+    Exchange.XCFE: "Asia/Shanghai",
+    # 北美
+    Exchange.XNYS: "America/New_York",
+    Exchange.XNAS: "America/New_York",
+    Exchange.ARCX: "America/New_York",
+    Exchange.XASE: "America/New_York",
+    Exchange.BATS: "America/New_York",
+    Exchange.IEXG: "America/New_York",
+    Exchange.XCME: "America/Chicago",
+    Exchange.XCBT: "America/Chicago",
+    Exchange.XNYM: "America/Chicago",
+    Exchange.XCEC: "America/Chicago",
+    Exchange.XCBO: "America/Chicago",
+    Exchange.XTSE: "America/Toronto",
+    Exchange.IFUS: "America/New_York",
+    # 欧洲
+    Exchange.XEUR: "Europe/Berlin",
+    Exchange.XLME: "Europe/London",
+    Exchange.IFEU: "Europe/London",
+    # 亚太
+    Exchange.XHKG: "Asia/Hong_Kong",
+    Exchange.XHKF: "Asia/Hong_Kong",
+    Exchange.XSES: "Asia/Singapore",
+    Exchange.XKLS: "Asia/Kuala_Lumpur",
+    Exchange.APEX: "Asia/Singapore",
+    Exchange.XKRX: "Asia/Seoul",
+}
+
+_ZONEINFO_CACHE: dict[str, ZoneInfo] = {}
+
+
+def _zoneinfo(name: str) -> ZoneInfo:
+    tz = _ZONEINFO_CACHE.get(name)
+    if tz is None:
+        tz = ZoneInfo(name)
+        _ZONEINFO_CACHE[name] = tz
+    return tz
+
+
+def _exchange_local_month(moment: datetime, exchange: Exchange) -> tuple[int, int]:
+    """返回某个交易所在该时刻的本地日历月 ``(year, month)``。"""
+    tz_name = _EXCHANGE_TIMEZONE_NAMES.get(exchange)
+    local = moment if tz_name is None else moment.astimezone(_zoneinfo(tz_name))
+    return (local.year, local.month)
+
+
+def _decision_month(
+    as_of: datetime,
+    current_bars: Mapping[str, Bar],
+    exchanges_by_key: Mapping[str, Exchange],
+) -> tuple[int, int]:
+    """取当前在场标的中最靠前的交易所本地月份，兼容跨时区多标的时钟。"""
+    return max(
+        _exchange_local_month(as_of, exchanges_by_key[key]) for key in current_bars
+    )
+
 
 def _decimal_atr14(
     highs: list[float], lows: list[float], closes: list[float]
@@ -344,9 +423,17 @@ class _RunState:
     month_start_equity: Decimal
     monthly_limit: Decimal
     month_realized_loss: Decimal
+    month_key: tuple[int, int] | None = None
     lots: list[_Lot] = field(default_factory=list)
     next_lot_id: int = 1
     ended_instruments: dict[int, str] = field(default_factory=dict)
+
+    def reset_month(self, month: tuple[int, int]) -> None:
+        """月界重置：按当时累计已实现权益重设基准与月限，并清零当月已实现亏损。"""
+        self.month_key = month
+        self.month_start_equity = self.realized_equity
+        self.monthly_limit = self.realized_equity * MONTHLY_RISK_LIMIT_RATIO
+        self.month_realized_loss = Decimal("0")
 
     def mark_ended(self, lot: _Lot) -> None:
         """记录已退出批次及其品种，供同根排队平仓报告“批次已结束”。"""
@@ -1051,6 +1138,9 @@ def run_backtest(
         key: decision_index_by_ts[series[0].ts] for key, series in bar_series.items()
     }
     ordered_keys = sorted(bar_series)
+    exchanges_by_key = {
+        key: parse_instrument_key(key)[1] for key in specs
+    }
 
     state = _RunState(
         initial_capital=capital,
@@ -1090,6 +1180,12 @@ def run_backtest(
             window_bars = tuple(histories[key][-lookback_bars:])
             atr_value = _decimal_atr14(highs, lows, closes)
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
+
+        current_month = _decision_month(as_of, current_bars, exchanges_by_key)
+        if state.month_key is None:
+            state.month_key = current_month
+        elif current_month > state.month_key:
+            state.reset_month(current_month)
 
         bar_records: list[ExecutionRecord] = []
         if pending_rejection is not None:
