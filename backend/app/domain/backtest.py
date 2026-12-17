@@ -4,7 +4,8 @@
 品种交易规格、``lookback_bars`` 与 ``Policy``，同步按统一 K 线时钟逐根推进。
 当前切片建立只读 Observation 与固定长度回看窗口（每根观测只纳入可用时间不晚于
 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；``atr14``
-仍为空、账户为初始快照），不产生任何成交；后续票在此骨架上接入 ATR、多标的时钟与撮合。
+仍为空、账户为初始快照），支持多标的共用同一决策时钟与晚上市标的，不产生任何成交；
+后续票在此骨架上接入 ATR 与撮合。
 """
 
 from __future__ import annotations
@@ -110,12 +111,12 @@ def _is_aware_datetime(value: object) -> bool:
     return value.tzinfo is not None and value.utcoffset() is not None
 
 
-def _validate_bar(bar: object, index: int) -> Bar:
+def _validate_bar(bar: object, index: int, *, label: str = "bars") -> Bar:
+    prefix = f"{label}[{index}]"
     if not isinstance(bar, Bar):
-        raise ValueError(f"bars[{index}] 必须是 Bar：{bar!r}")
+        raise ValueError(f"{prefix} 必须是 Bar：{bar!r}")
     if not _is_aware_datetime(bar.ts):
-        raise ValueError(f"bars[{index}].ts 必须是带时区的 datetime：{bar.ts!r}")
-    prefix = f"bars[{index}]"
+        raise ValueError(f"{prefix}.ts 必须是带时区的 datetime：{bar.ts!r}")
     _require_decimal(bar.open, f"{prefix}.open", strictly_positive=True)
     _require_decimal(bar.high, f"{prefix}.high", strictly_positive=True)
     _require_decimal(bar.low, f"{prefix}.low", strictly_positive=True)
@@ -128,36 +129,137 @@ def _validate_bar(bar: object, index: int) -> Bar:
     return bar
 
 
-def _validate_bars(bars: object) -> list[Bar]:
+def _validate_bars(bars: object, *, label: str = "bars") -> list[Bar]:
     if isinstance(bars, (str, bytes, bytearray, Mapping)) or not isinstance(bars, Iterable):
-        raise ValueError(f"bars 必须是可迭代的 bar 序列：{bars!r}")
-    bar_list = [_validate_bar(item, index) for index, item in enumerate(bars)]
+        raise ValueError(f"{label} 必须是可迭代的 bar 序列：{bars!r}")
+    bar_list = [_validate_bar(item, index, label=label) for index, item in enumerate(bars)]
     if not bar_list:
-        raise ValueError("bars 不能为空")
+        raise ValueError(f"{label} 不能为空")
 
     previous_ts: datetime | None = None
     for index, bar in enumerate(bar_list):
         if previous_ts is not None and bar.ts <= previous_ts:
-            raise ValueError(f"bars[{index}].ts 必须严格递增：{bar.ts!r} <= {previous_ts!r}")
+            raise ValueError(
+                f"{label}[{index}].ts 必须严格递增：{bar.ts!r} <= {previous_ts!r}"
+            )
         previous_ts = bar.ts
     return bar_list
+
+
+def _resolve_instrument_specs(
+    instrument_spec: object, *, multi: bool
+) -> dict[str, InstrumentSpec]:
+    """把单个规格或按 instrument_key 索引的规格集合归一为映射。"""
+    if isinstance(instrument_spec, InstrumentSpec):
+        if multi:
+            raise ValueError(
+                "多标的 bars 必须按 instrument_key 提供 instrument_spec 映射或规格列表"
+            )
+        spec = _validate_instrument_spec(instrument_spec)
+        return {spec.instrument_key: spec}
+
+    if isinstance(instrument_spec, Mapping):
+        if not multi:
+            raise ValueError("单标的 bars 只接受单个 InstrumentSpec")
+        if not instrument_spec:
+            raise ValueError("instrument_spec 不能为空")
+        specs: dict[str, InstrumentSpec] = {}
+        for key, raw_spec in instrument_spec.items():
+            if not isinstance(key, str):
+                raise ValueError(f"instrument_spec 键必须是 instrument_key 字符串：{key!r}")
+            spec = _validate_instrument_spec(raw_spec)
+            if spec.instrument_key != key:
+                raise ValueError(
+                    f"instrument_spec 键 {key!r} 与规格的 instrument_key "
+                    f"{spec.instrument_key!r} 不一致"
+                )
+            specs[key] = spec
+        return specs
+
+    if (
+        multi
+        and not isinstance(instrument_spec, (str, bytes, bytearray))
+        and isinstance(instrument_spec, Iterable)
+    ):
+        specs = {}
+        for index, raw_spec in enumerate(instrument_spec):
+            spec = _validate_instrument_spec(raw_spec)
+            if spec.instrument_key in specs:
+                raise ValueError(
+                    f"instrument_spec[{index}] 重复的 instrument_key：{spec.instrument_key!r}"
+                )
+            specs[spec.instrument_key] = spec
+        if not specs:
+            raise ValueError("instrument_spec 不能为空")
+        return specs
+
+    raise ValueError(
+        f"instrument_spec 必须是 InstrumentSpec 或按 instrument_key 索引的映射：{instrument_spec!r}"
+    )
+
+
+def _resolve_bar_series(
+    bars: object,
+    specs: Mapping[str, InstrumentSpec],
+    *,
+    multi: bool,
+) -> dict[str, list[Bar]]:
+    """把单标的或按 instrument_key 索引的 bar 序列归一为映射并逐项校验。"""
+    if isinstance(bars, Mapping):
+        if not multi:
+            raise ValueError("单标的 bars 只接受单个 bar 序列")
+        if not bars:
+            raise ValueError("bars 不能为空")
+        series_by_key: dict[str, list[Bar]] = {}
+        for key, series in bars.items():
+            if not isinstance(key, str):
+                raise ValueError(f"bars 的键必须是 instrument_key 字符串：{key!r}")
+            if key not in specs:
+                raise ValueError(f"未知品种或缺失品种规格：{key!r}")
+            series_by_key[key] = _validate_bars(series, label=f"bars[{key!r}]")
+        return series_by_key
+
+    if multi:
+        raise ValueError("多标的 instrument_spec 需要配合按 instrument_key 索引的 bars 映射")
+    spec_key = next(iter(specs))
+    return {spec_key: _validate_bars(bars)}
+
+
+def _decision_clock(bar_series: Mapping[str, list[Bar]]) -> list[datetime]:
+    """合并全部标的的收盘时刻并校验每个标的与其首次出现后的时钟完全对齐。"""
+    decision_times = sorted(
+        {bar.ts for series in bar_series.values() for bar in series}
+    )
+    index_by_ts = {ts: index for index, ts in enumerate(decision_times)}
+    for key, series in bar_series.items():
+        first_index = index_by_ts[series[0].ts]
+        expected = decision_times[first_index:]
+        actual = [bar.ts for bar in series]
+        if actual != expected:
+            raise ValueError(
+                f"标的 {key!r} 的 bar 时间未能与统一决策时钟对齐："
+                "从首次出现到运行结束每个决策时刻都必须有该标的的 bar"
+            )
+    return decision_times
 
 
 def run_backtest(
     *,
     initial_capital: Decimal,
-    bars: Sequence[Bar],
-    instrument_spec: InstrumentSpec,
+    bars: Sequence[Bar] | Mapping[str, Sequence[Bar]],
+    instrument_spec: InstrumentSpec | Mapping[str, InstrumentSpec] | Iterable[InstrumentSpec],
     lookback_bars: int,
     policy: Policy,
 ) -> BacktestResult:
-    """同步、纯内存地逐根推进回测并返回最终 Observation 与运行记录。
+    """同步、纯内存地按统一决策时钟逐根推进回测并返回最终 Observation 与运行记录。
 
     :param initial_capital: 初始本金，非负 ``Decimal``
-    :param bars: 单个标的的已收盘 bar 序列，时间严格递增
-    :param instrument_spec: 品种交易规格，与 ``bars`` 属于同一标的
-    :param lookback_bars: 滚动观察窗口长度，正整数
-    :param policy: 无状态 ``Policy``；只在仍有下一根 bar 时接收 Observation
+    :param bars: 单个标的的 bar 序列，或按 ``instrument_key`` 索引的多标的 bar 映射；
+        每个序列时间严格递增，同一决策时刻各启用标的都须有 bar
+    :param instrument_spec: 品种交易规格；单标的传 ``InstrumentSpec``，多标的传按
+        ``instrument_key`` 索引的映射或规格序列
+    :param lookback_bars: 每个标的各自的滚动观察窗口长度，正整数
+    :param policy: 无状态 ``Policy``；只在仍有下一个决策时刻时接收 Observation
     :raises ValueError: 任何输入契约错误都在推进状态前被拒绝
     """
     capital = _require_decimal(initial_capital, "initial_capital", non_negative=True)
@@ -165,8 +267,15 @@ def run_backtest(
     if not callable(policy):
         raise ValueError(f"policy 必须可调用：{policy!r}")
 
-    spec = _validate_instrument_spec(instrument_spec)
-    bar_list = _validate_bars(bars)
+    multi = isinstance(bars, Mapping)
+    specs = _resolve_instrument_specs(instrument_spec, multi=multi)
+    bar_series = _resolve_bar_series(bars, specs, multi=multi)
+    decision_times = _decision_clock(bar_series)
+    decision_index_by_ts = {ts: index for index, ts in enumerate(decision_times)}
+    first_index_by_key = {
+        key: decision_index_by_ts[series[0].ts] for key, series in bar_series.items()
+    }
+    ordered_keys = sorted(bar_series)
 
     account = AccountSnapshot(
         initial_capital=capital,
@@ -179,17 +288,21 @@ def run_backtest(
     )
 
     final_observation: Observation | None = None
-    history: list[Bar] = []
-    for index, bar in enumerate(bar_list):
-        history.append(bar)
-        as_of = bar.ts
-        # 点时边界：已收盘 bar 的可用时间就是收盘时刻，只纳入不晚于 as_of 的输入。
-        visible_bars = [item for item in history if item.ts <= as_of]
-        window_bars = tuple(visible_bars[-lookback_bars:])
-        known_at = max(item.ts for item in window_bars)
-        features = {
-            spec.instrument_key: FeatureWindow(bars=window_bars, atr14=None),
-        }
+    histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
+    for step, as_of in enumerate(decision_times):
+        features: dict[str, FeatureWindow] = {}
+        for key in ordered_keys:
+            first_index = first_index_by_key[key]
+            if step < first_index:
+                # 晚上市标的在首次出现前不进入特征页。
+                continue
+            series = bar_series[key]
+            bar = series[step - first_index]
+            histories[key].append(bar)
+            # 点时边界：已收盘 bar 的可用时间就是收盘时刻，只纳入不晚于 as_of 的输入。
+            window_bars = tuple(histories[key][-lookback_bars:])
+            features[key] = FeatureWindow(bars=window_bars, atr14=None)
+        known_at = max(bar.ts for window in features.values() for bar in window.bars)
         observation = Observation(
             as_of=as_of,
             known_at=known_at,
@@ -198,7 +311,7 @@ def run_backtest(
             positions=(),
             last_execution=None,
         )
-        if index + 1 < len(bar_list):
+        if step + 1 < len(decision_times):
             policy(observation)
         final_observation = observation
 
