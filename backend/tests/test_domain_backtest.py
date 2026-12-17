@@ -1,0 +1,268 @@
+"""v1 最小回测循环与只读 Observation 测试（issue #2）。
+
+只通过公开运行入口验收：逐根观察、特征页骨架、初始账户快照、只读容器与输入契约拒绝。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.strategy import (
+    AccountSnapshot,
+    Action,
+    Bar,
+    FeatureWindow,
+    InstrumentSpec,
+    Observation,
+)
+
+TZ = timezone(timedelta(hours=8))
+BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
+INSTRUMENT_KEY = "rb2410.XSGE"
+
+
+def make_spec(**overrides: Any) -> InstrumentSpec:
+    values: dict[str, Any] = {
+        "instrument_key": INSTRUMENT_KEY,
+        "price_tick": Decimal("1"),
+        "min_trade_unit": 1,
+        "slippage": Decimal("0"),
+        "fee_per_unit": Decimal("0"),
+    }
+    values.update(overrides)
+    return InstrumentSpec(**values)
+
+
+def make_bar(index: int = 0, **overrides: Any) -> Bar:
+    values: dict[str, Any] = {
+        "ts": BASE_TS + timedelta(minutes=index),
+        "open": Decimal("100"),
+        "high": Decimal("101"),
+        "low": Decimal("99"),
+        "close": Decimal("100.5"),
+        "volume": Decimal("1000"),
+        "buyable": True,
+        "sellable": True,
+    }
+    values.update(overrides)
+    return Bar(**values)
+
+
+class RecordingPolicy:
+    def __init__(self) -> None:
+        self.observations: list[Observation] = []
+
+    def __call__(self, observation: Observation) -> Action:
+        self.observations.append(observation)
+        return Action()
+
+
+class SpyPolicy:
+    def __init__(self) -> None:
+        self.calls: list[Observation] = []
+
+    def __call__(self, observation: Observation) -> Action:
+        self.calls.append(observation)
+        return Action()
+
+
+_UNSET = object()
+
+
+def run(
+    bars: Any,
+    *,
+    spec: Any = _UNSET,
+    capital: Decimal = Decimal("100000"),
+    lookback_bars: int = 5,
+    policy: Any = _UNSET,
+) -> BacktestResult:
+    return run_backtest(
+        initial_capital=capital,
+        bars=bars,
+        instrument_spec=make_spec() if spec is _UNSET else spec,
+        lookback_bars=lookback_bars,
+        policy=RecordingPolicy() if policy is _UNSET else policy,
+    )
+
+
+def test_single_bar_produces_final_observation_without_policy_call() -> None:
+    bar = make_bar(0)
+    policy = RecordingPolicy()
+
+    result = run([bar], policy=policy)
+
+    assert isinstance(result, BacktestResult)
+    assert policy.observations == []
+    assert result.executions == ()
+    assert result.observation is result.final_observation
+    observation = result.final_observation
+    assert observation.as_of == bar.ts
+    assert observation.known_at == bar.ts
+    assert set(observation.features) == {INSTRUMENT_KEY}
+    assert observation.features[INSTRUMENT_KEY].bars == (bar,)
+    assert observation.features[INSTRUMENT_KEY].atr14 is None
+    assert observation.positions == ()
+    assert observation.last_execution is None
+    assert observation.account == AccountSnapshot(
+        initial_capital=Decimal("100000"),
+        realized_equity=Decimal("100000"),
+        available_funds=Decimal("100000"),
+        month_start_equity=Decimal("100000"),
+        monthly_limit=Decimal("6000"),
+        month_realized_loss=Decimal("0"),
+        month_reserved_risk=Decimal("0"),
+    )
+
+
+def test_policy_receives_every_bar_except_last_and_observations_are_ordered() -> None:
+    bars = [make_bar(0), make_bar(1), make_bar(2)]
+    policy = RecordingPolicy()
+
+    result = run(bars, policy=policy)
+
+    assert len(policy.observations) == 2
+    assert [observation.as_of for observation in policy.observations] == [bars[0].ts, bars[1].ts]
+    assert result.final_observation.as_of == bars[2].ts
+    for observation, bar in zip(policy.observations, bars[:2], strict=True):
+        assert observation.known_at == bar.ts
+        assert observation.features[INSTRUMENT_KEY].bars == (bar,)
+        assert observation.features[INSTRUMENT_KEY].atr14 is None
+        assert observation.account.initial_capital == Decimal("100000")
+        assert observation.positions == ()
+        assert observation.last_execution is None
+
+
+def test_repeated_runs_with_same_input_are_identical() -> None:
+    bars = [make_bar(0), make_bar(1)]
+    first_policy = RecordingPolicy()
+    second_policy = RecordingPolicy()
+
+    first = run(bars, policy=first_policy)
+    second = run(bars, policy=second_policy)
+
+    assert first.final_observation == second.final_observation
+    assert first_policy.observations == second_policy.observations
+    assert first.executions == second.executions == ()
+
+
+def test_policy_cannot_mutate_received_observation_or_window() -> None:
+    bars = [make_bar(0), make_bar(1)]
+    received: list[Observation] = []
+
+    def policy(observation: Observation) -> Action:
+        received.append(observation)
+        with pytest.raises(TypeError):
+            observation.features[INSTRUMENT_KEY] = FeatureWindow(bars=())  # type: ignore[index]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            observation.features[INSTRUMENT_KEY].bars = ()  # type: ignore[misc]
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            observation.features[INSTRUMENT_KEY].bars[0].close = Decimal("1")  # type: ignore[misc]
+        return Action()
+
+    result = run(bars, policy=policy)
+
+    assert len(received) == 1
+    assert received[0].features[INSTRUMENT_KEY].bars == (bars[0],)
+    assert result.final_observation.features[INSTRUMENT_KEY].bars == (bars[1],)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"bars": []},
+        {"bars": "not-bars"},
+        {"bars": {"rb2410.XSGE": [make_bar(0)]}},
+        {"capital": Decimal("-1")},
+        {"capital": Decimal("NaN")},
+        {"capital": 100000},
+        {"lookback_bars": 0},
+        {"lookback_bars": -1},
+        {"lookback_bars": True},
+        {"spec": None},
+        {"spec": "rb2410.XSGE"},
+    ],
+)
+def test_invalid_run_inputs_are_rejected_before_policy_is_called(kwargs: dict[str, Any]) -> None:
+    policy = SpyPolicy()
+    params: dict[str, Any] = {
+        "bars": [make_bar(0), make_bar(1)],
+        "spec": make_spec(),
+        "capital": Decimal("100000"),
+        "lookback_bars": 5,
+        "policy": policy,
+    }
+    params.update(kwargs)
+
+    with pytest.raises(ValueError):
+        run(**params)
+    assert policy.calls == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"instrument_key": "not-a-key"},
+        {"instrument_key": "rb2410.UNKNOWN"},
+        {"instrument_key": ""},
+        {"price_tick": Decimal("0")},
+        {"price_tick": Decimal("-1")},
+        {"min_trade_unit": 0},
+        {"min_trade_unit": True},
+        {"slippage": Decimal("-0.01")},
+        {"fee_per_unit": Decimal("-0.01")},
+    ],
+)
+def test_invalid_instrument_spec_is_rejected_before_policy_is_called(
+    overrides: dict[str, Any],
+) -> None:
+    policy = SpyPolicy()
+    spec = dataclasses.replace(make_spec(), **overrides)
+
+    with pytest.raises(ValueError):
+        run([make_bar(0), make_bar(1)], spec=spec, policy=policy)
+    assert policy.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_bar",
+    [
+        make_bar(0, ts=datetime(2026, 1, 5, 9, 0)),
+        make_bar(0, open=Decimal("0")),
+        make_bar(0, high=Decimal("-1")),
+        make_bar(0, low=Decimal("0")),
+        make_bar(0, close=Decimal("NaN")),
+        make_bar(0, volume=Decimal("-1")),
+        make_bar(0, buyable=1),
+        make_bar(0, sellable="yes"),
+    ],
+)
+def test_invalid_bar_is_rejected_before_policy_is_called(bad_bar: Bar) -> None:
+    policy = SpyPolicy()
+
+    with pytest.raises(ValueError):
+        run([bad_bar, make_bar(1)], policy=policy)
+    assert policy.calls == []
+
+
+def test_duplicate_or_decreasing_timestamps_are_rejected() -> None:
+    policy = SpyPolicy()
+    duplicate = [make_bar(0), make_bar(0)]
+    decreasing = [make_bar(1), make_bar(0)]
+
+    with pytest.raises(ValueError):
+        run(duplicate, policy=policy)
+    with pytest.raises(ValueError):
+        run(decreasing, policy=policy)
+    assert policy.calls == []
+
+
+def test_policy_must_be_callable() -> None:
+    with pytest.raises(ValueError):
+        run([make_bar(0)], policy="policy")
