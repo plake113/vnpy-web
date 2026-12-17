@@ -189,16 +189,16 @@ def test_underwater_short_is_not_marked_to_market_or_force_closed() -> None:
         make_bar(
             1,
             open=Decimal("100"),
-            high=Decimal("400"),
+            high=Decimal("100"),
             low=Decimal("99"),
-            close=Decimal("400"),
+            close=Decimal("100"),
         ),
         make_bar(
             2,
-            open=Decimal("300"),
-            high=Decimal("401"),
-            low=Decimal("299"),
-            close=Decimal("400"),
+            open=Decimal("100"),
+            high=Decimal("100"),
+            low=Decimal("99"),
+            close=Decimal("100"),
         ),
     ]
     spec = make_spec(slippage=Decimal("1"), fee_per_unit=Decimal("2"))
@@ -206,7 +206,8 @@ def test_underwater_short_is_not_marked_to_market_or_force_closed() -> None:
 
     result = run(bars, spec=spec, capital=Decimal("1000"), policy=policy)
 
-    # 浮亏巨大期间与最后一根收盘都没有逐日盯市、追加保证金或强制平仓。
+    # 价格走高产生浮亏但未触及保护性止损期间与最后一根收盘都没有逐日盯市、
+    # 追加保证金或强制平仓。
     for observation in (*policy.observations[1:], result.final_observation):
         assert observation.account.realized_equity == Decimal("1000")
         assert observation.account.available_funds == Decimal("91")
