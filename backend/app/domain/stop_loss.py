@@ -7,6 +7,14 @@
 确认）的边界根都不合格；ATR14 不可用（空、非有限或负值）或取整后不为正时返回
 ``None``，绝不从截断窗口重算 ATR 或用其他默认值替代。函数只依赖传入输入，
 不读取环境状态、墙钟或随机数。
+
+跟踪止损（:func:`trailing_stop_price`）消费批次视图（有利极值、实际入场价、
+不可变初始止损与当前止损）、最新特征窗口及显式参数：初始风险 ``R`` 按
+``|entry_price - initial_stop|`` 计算；有利极值曾达到 1R 且当前止损尚未到
+成本价时，本次只建议把止损移到成本价（按保守方向对齐 tick），不叠加当次新
+确认分形；当前止损已在成本价或更有利一侧时，只检查最新一根已收盘 bar 确认的
+中间根分形并按当次 ATR14 计算候选价，取整后必须严格收紧且为正才返回，旧分形
+不回头补用。ATR14 不可用或未达到 1R 时返回 ``None``。
 """
 
 from __future__ import annotations
@@ -14,12 +22,13 @@ from __future__ import annotations
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from app.domain.enums import Direction
-from app.domain.strategy import FeatureWindow
+from app.domain.strategy import FeatureWindow, LotView
 
 __all__ = [
     "DEFAULT_ATR_BUFFER_MULTIPLE",
     "DEFAULT_FALLBACK_ATR_MULTIPLE",
     "initial_stop_price",
+    "trailing_stop_price",
 ]
 
 #: 分形止损相对 ATR14 的默认缓冲倍数（已确认规则参数）。
@@ -134,3 +143,114 @@ def initial_stop_price(
     if aligned <= 0:
         return None
     return aligned
+
+
+def trailing_stop_price(
+    lot: LotView,
+    window: FeatureWindow,
+    *,
+    price_tick: Decimal,
+    atr_buffer_multiple: Decimal = DEFAULT_ATR_BUFFER_MULTIPLE,
+) -> Decimal | None:
+    """按批次视图与最新特征窗口计算跟踪止损建议价。
+
+    初始风险 ``R = |entry_price - initial_stop|``，只由不可变初始止损决定，
+    部分平仓（``remaining_qty`` 变化）不改变入场价、``R`` 或 ``favorable_extreme``。
+
+    - 多头 ``favorable_extreme >= entry_price + R``、空头
+      ``favorable_extreme <= entry_price - R`` 视为曾达到 1R；未达到 1R 不产生更新。
+    - 达到 1R 且当前止损尚未到成本价（多头低于 / 空头高于入场价）时，本次只返回
+      按保守方向对齐 tick 的成本价，不叠加当次新确认分形。
+    - 当前止损已在成本价或更有利一侧时，只检查当前决策刚确认的分形（窗口最后
+      三根，中间根为倒数第二根）：多头底分形低点减缓冲、空头顶分形高点加缓冲，
+      用当次 ``window.atr14`` 计算并保守对齐 tick，仅严格收紧且为正才返回。
+
+    :return: 对齐 tick 且严格收紧的止损建议价；无更新或 ATR14 不可用时返回 ``None``
+    """
+    if not isinstance(lot, LotView):
+        raise ValueError(f"lot 必须是 LotView：{lot!r}")
+    if not isinstance(window, FeatureWindow):
+        raise ValueError(f"window 必须是 FeatureWindow：{window!r}")
+    direction = lot.direction
+    if not isinstance(direction, Direction) or direction not in (
+        Direction.LONG,
+        Direction.SHORT,
+    ):
+        raise ValueError(f"direction 必须是 LONG 或 SHORT：{direction!r}")
+    price_tick = _require_decimal(price_tick, "price_tick", strictly_positive=True)
+    atr_buffer_multiple = _require_decimal(
+        atr_buffer_multiple, "atr_buffer_multiple", non_negative=True
+    )
+    entry_price = _require_decimal(
+        lot.entry_price, "entry_price", strictly_positive=True
+    )
+    initial_stop = _require_decimal(
+        lot.initial_stop, "initial_stop", strictly_positive=True
+    )
+    current_stop = _require_decimal(
+        lot.current_stop, "current_stop", strictly_positive=True
+    )
+    favorable_extreme = _require_decimal(
+        lot.favorable_extreme, "favorable_extreme", strictly_positive=True
+    )
+
+    atr14 = window.atr14
+    if atr14 is None:
+        return None
+    if not isinstance(atr14, Decimal):
+        raise ValueError(f"window.atr14 必须是 Decimal：{atr14!r}")
+    if not atr14.is_finite() or atr14 < 0:
+        return None
+
+    initial_risk = abs(entry_price - initial_stop)
+    if initial_risk <= 0:
+        raise ValueError(
+            f"entry_price 与 initial_stop 不能相等：{entry_price!r} / {initial_stop!r}"
+        )
+
+    if direction is Direction.LONG:
+        reached_1r = favorable_extreme >= entry_price + initial_risk
+        at_or_better_cost = current_stop >= entry_price
+    else:
+        reached_1r = favorable_extreme <= entry_price - initial_risk
+        at_or_better_cost = current_stop <= entry_price
+
+    if not reached_1r:
+        return None
+
+    if not at_or_better_cost:
+        candidate = _align_stop(entry_price, price_tick, direction)
+        if candidate <= 0:
+            return None
+        if _is_strictly_tighter(candidate, current_stop, direction):
+            return candidate
+        return None
+
+    bars = window.bars
+    if len(bars) < 3:
+        return None
+    left, middle, right = bars[-3], bars[-2], bars[-1]
+    if direction is Direction.LONG:
+        if not (middle.low < left.low and middle.low < right.low):
+            return None
+        raw_stop = middle.low - atr_buffer_multiple * atr14
+    else:
+        if not (middle.high > left.high and middle.high > right.high):
+            return None
+        raw_stop = middle.high + atr_buffer_multiple * atr14
+
+    candidate = _align_stop(raw_stop, price_tick, direction)
+    if candidate <= 0:
+        return None
+    if not _is_strictly_tighter(candidate, current_stop, direction):
+        return None
+    return candidate
+
+
+def _is_strictly_tighter(
+    candidate: Decimal, current_stop: Decimal, direction: Direction
+) -> bool:
+    """候选止损是否严格收紧：多头更高、空头更低。"""
+    if direction is Direction.LONG:
+        return candidate > current_stop
+    return candidate < current_stop
