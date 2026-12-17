@@ -7,7 +7,9 @@
 ``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
 预热不足或非有限值为空），支持多标的共用同一决策时钟与晚上市标的；上一根收盘的
 多头开仓意图在紧邻下一根开盘按滑点成交，按 2% 单笔预算、可用资金与最小交易单位
-定量并登记独立批次；后续票在此骨架上接入空头、平仓、止损与月度规则。
+定量并登记独立批次；多头全平意图在紧邻下一根可卖时按开盘价减不利滑点成交，结算
+结转的开仓费用、平仓费用与已实现盈亏；后续票在此骨架上接入空头、部分平仓、止损
+与月度规则。
 """
 
 from __future__ import annotations
@@ -425,6 +427,69 @@ def _execute_open_intent(
     )
 
 
+def _execute_close_intent(
+    state: _RunState,
+    intent: Close,
+    *,
+    current_bars: Mapping[str, Bar],
+    specs: Mapping[str, InstrumentSpec],
+) -> ExecutionRecord:
+    lot = next((item for item in state.lots if item.lot_id == intent.lot_id), None)
+    if lot is None:
+        return ExecutionRecord(
+            kind="skipped", reason="未知批次", lot_id=intent.lot_id
+        )
+    if intent.close_fraction != Decimal("1"):
+        return ExecutionRecord(
+            kind="skipped",
+            reason="部分平仓暂未实现",
+            instrument_key=lot.instrument_key,
+            lot_id=lot.lot_id,
+        )
+    if lot.direction is not Direction.LONG:
+        return ExecutionRecord(
+            kind="skipped",
+            reason="空头平仓暂未实现",
+            instrument_key=lot.instrument_key,
+            lot_id=lot.lot_id,
+        )
+    spec = specs[lot.instrument_key]
+    bar = current_bars.get(lot.instrument_key)
+    if bar is None:
+        return ExecutionRecord(
+            kind="skipped",
+            reason="当前决策时刻无可用 bar",
+            instrument_key=lot.instrument_key,
+            lot_id=lot.lot_id,
+        )
+    if not bar.sellable:
+        return ExecutionRecord(
+            kind="expired",
+            reason="下一根不可卖出，平仓意图过期",
+            instrument_key=lot.instrument_key,
+            lot_id=lot.lot_id,
+        )
+
+    qty = lot.remaining_qty
+    exit_price = bar.open - spec.slippage
+    close_fee = Decimal(qty) * spec.fee_per_unit
+    gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
+    realized_pnl = gross_pnl - lot.open_fee - close_fee
+    state.available_funds += exit_price * Decimal(qty) - close_fee
+    state.realized_equity += realized_pnl
+    state.lots.remove(lot)
+    return ExecutionRecord(
+        kind="close",
+        reason="策略全量平仓",
+        instrument_key=lot.instrument_key,
+        lot_id=lot.lot_id,
+        price=exit_price,
+        qty=qty,
+        fee=close_fee,
+        realized_pnl=realized_pnl,
+    )
+
+
 def _execute_action(
     state: _RunState,
     action: Action,
@@ -434,11 +499,20 @@ def _execute_action(
     specs: Mapping[str, InstrumentSpec],
 ) -> list[ExecutionRecord]:
     records: list[ExecutionRecord] = []
-    for intent in action.opens:
+    for intent in action.closes:
+        records.append(
+            _execute_close_intent(
+                state,
+                intent,
+                current_bars=current_bars,
+                specs=specs,
+            )
+        )
+    for open_intent in action.opens:
         records.append(
             _execute_open_intent(
                 state,
-                intent,
+                open_intent,
                 decision_closes=decision_closes,
                 current_bars=current_bars,
                 specs=specs,
