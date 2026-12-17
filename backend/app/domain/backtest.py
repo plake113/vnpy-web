@@ -5,21 +5,24 @@
 当前切片建立只读 Observation、固定长度回看窗口与全历史 ATR14（每根观测只纳入可用
 时间不晚于 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；
 ``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
-预热不足或非有限值为空；账户为初始快照），支持多标的共用同一决策时钟与晚上市标的，
-不产生任何成交；后续票在此骨架上接入撮合与风险规则。
+预热不足或非有限值为空），支持多标的共用同一决策时钟与晚上市标的；上一根收盘的
+多头开仓意图在紧邻下一根开盘按滑点成交，按 2% 单笔预算、可用资金与最小交易单位
+定量并登记独立批次；后续票在此骨架上接入空头、平仓、止损与月度规则。
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 
+from app.domain.enums import Direction
 from app.domain.indicators import wilder_atr
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
+    PER_TRADE_RISK_RATIO,
     AccountSnapshot,
     Action,
     Bar,
@@ -259,6 +262,203 @@ def _decision_clock(bar_series: Mapping[str, list[Bar]]) -> list[datetime]:
     return decision_times
 
 
+@dataclass(slots=True)
+class _Lot:
+    """回测内部的可变批次状态；对外只暴露只读 :class:`LotView`。"""
+
+    lot_id: int
+    instrument_key: str
+    direction: Direction
+    entry_time: datetime
+    entry_price: Decimal
+    remaining_qty: int
+    initial_stop: Decimal
+    current_stop: Decimal
+    favorable_extreme: Decimal
+    open_fee: Decimal
+
+    def view(self) -> LotView:
+        return LotView(
+            lot_id=self.lot_id,
+            instrument_key=self.instrument_key,
+            direction=self.direction,
+            entry_time=self.entry_time,
+            entry_price=self.entry_price,
+            remaining_qty=self.remaining_qty,
+            initial_stop=self.initial_stop,
+            current_stop=self.current_stop,
+            favorable_extreme=self.favorable_extreme,
+        )
+
+
+@dataclass(slots=True)
+class _RunState:
+    """一次回测运行的可变现金、权益与批次状态。"""
+
+    initial_capital: Decimal
+    realized_equity: Decimal
+    available_funds: Decimal
+    month_start_equity: Decimal
+    monthly_limit: Decimal
+    month_realized_loss: Decimal
+    lots: list[_Lot] = field(default_factory=list)
+    next_lot_id: int = 1
+
+    def month_reserved_risk(self) -> Decimal:
+        total = Decimal("0")
+        for lot in self.lots:
+            if lot.direction is Direction.LONG:
+                risk_per_unit = lot.entry_price - lot.current_stop
+            else:
+                risk_per_unit = lot.current_stop - lot.entry_price
+            if risk_per_unit > 0:
+                total += risk_per_unit * Decimal(lot.remaining_qty)
+        return total
+
+    def snapshot(self) -> AccountSnapshot:
+        return AccountSnapshot(
+            initial_capital=self.initial_capital,
+            realized_equity=self.realized_equity,
+            available_funds=self.available_funds,
+            month_start_equity=self.month_start_equity,
+            monthly_limit=self.monthly_limit,
+            month_realized_loss=self.month_realized_loss,
+            month_reserved_risk=self.month_reserved_risk(),
+        )
+
+
+def _action_has_intents(action: Action) -> bool:
+    return bool(action.closes or action.stop_updates or action.opens)
+
+
+def _floor_qty(limit: Decimal, min_trade_unit: int) -> int:
+    """把数量上限向下取到 ``min_trade_unit`` 的整数倍；非正上限返回 0。"""
+    if limit <= 0:
+        return 0
+    units = (limit / Decimal(min_trade_unit)).to_integral_value(rounding=ROUND_FLOOR)
+    return int(units) * min_trade_unit
+
+
+def _execute_open_intent(
+    state: _RunState,
+    intent: Open,
+    *,
+    decision_closes: Mapping[str, Decimal],
+    current_bars: Mapping[str, Bar],
+    specs: Mapping[str, InstrumentSpec],
+) -> ExecutionRecord:
+    key = intent.instrument_key
+    spec = specs.get(key)
+    if spec is None:
+        return ExecutionRecord(kind="skipped", reason="未知品种", instrument_key=key)
+    decision_close = decision_closes.get(key)
+    if decision_close is None:
+        return ExecutionRecord(kind="skipped", reason="决策时无可见特征窗口", instrument_key=key)
+    stop_price = intent.stop_price
+    if not isinstance(stop_price, Decimal) or not stop_price.is_finite() or stop_price <= 0:
+        return ExecutionRecord(kind="skipped", reason="止损价必须为正数", instrument_key=key)
+    if stop_price == decision_close:
+        return ExecutionRecord(
+            kind="skipped", reason="止损价必须严格位于决策收盘价保护侧", instrument_key=key
+        )
+    if stop_price > decision_close:
+        return ExecutionRecord(
+            kind="skipped", reason="空头开仓暂未实现", instrument_key=key
+        )
+    bar = current_bars.get(key)
+    if bar is None:
+        return ExecutionRecord(kind="skipped", reason="当前决策时刻无可用 bar", instrument_key=key)
+    if not bar.buyable:
+        return ExecutionRecord(
+            kind="expired", reason="下一根不可买入，开仓意图过期", instrument_key=key
+        )
+
+    entry_price = bar.open + spec.slippage
+    if bar.open <= stop_price or entry_price <= stop_price:
+        return ExecutionRecord(kind="skipped", reason="开盘已穿过初始止损", instrument_key=key)
+
+    risk_per_unit = entry_price - stop_price
+    budget = state.realized_equity * PER_TRADE_RISK_RATIO
+    budget_qty = _floor_qty(budget / risk_per_unit, spec.min_trade_unit)
+    fund_denom = entry_price + spec.fee_per_unit
+    funds_qty = _floor_qty(state.available_funds / fund_denom, spec.min_trade_unit)
+    qty = min(budget_qty, funds_qty)
+    if qty < spec.min_trade_unit:
+        if budget <= 0:
+            reason = "单笔预算不为正"
+        elif budget_qty < spec.min_trade_unit and funds_qty < spec.min_trade_unit:
+            reason = "单笔预算与可用资金均不足一个最小交易单位"
+        elif budget_qty < spec.min_trade_unit:
+            reason = "单笔预算不足一个最小交易单位"
+        elif funds_qty < spec.min_trade_unit:
+            reason = "可用资金不足一个最小交易单位"
+        else:
+            reason = "可开数量不足一个最小交易单位"
+        return ExecutionRecord(kind="skipped", reason=reason, instrument_key=key)
+
+    fee = Decimal(qty) * spec.fee_per_unit
+    notional = Decimal(qty) * entry_price
+    state.available_funds -= notional + fee
+    lot_id = state.next_lot_id
+    state.next_lot_id += 1
+    state.lots.append(
+        _Lot(
+            lot_id=lot_id,
+            instrument_key=key,
+            direction=Direction.LONG,
+            entry_time=bar.ts,
+            entry_price=entry_price,
+            remaining_qty=qty,
+            initial_stop=stop_price,
+            current_stop=stop_price,
+            favorable_extreme=bar.high,
+            open_fee=fee,
+        )
+    )
+    return ExecutionRecord(
+        kind="open",
+        instrument_key=key,
+        lot_id=lot_id,
+        price=entry_price,
+        qty=qty,
+        fee=fee,
+    )
+
+
+def _execute_action(
+    state: _RunState,
+    action: Action,
+    *,
+    decision_closes: Mapping[str, Decimal],
+    current_bars: Mapping[str, Bar],
+    specs: Mapping[str, InstrumentSpec],
+) -> list[ExecutionRecord]:
+    records: list[ExecutionRecord] = []
+    for intent in action.opens:
+        records.append(
+            _execute_open_intent(
+                state,
+                intent,
+                decision_closes=decision_closes,
+                current_bars=current_bars,
+                specs=specs,
+            )
+        )
+    return records
+
+
+def _update_favorable_extremes(state: _RunState, current_bars: Mapping[str, Bar]) -> None:
+    for lot in state.lots:
+        bar = current_bars.get(lot.instrument_key)
+        if bar is None:
+            continue
+        if lot.direction is Direction.LONG:
+            if bar.high > lot.favorable_extreme:
+                lot.favorable_extreme = bar.high
+        elif bar.low < lot.favorable_extreme:
+            lot.favorable_extreme = bar.low
+
+
 def run_backtest(
     *,
     initial_capital: Decimal,
@@ -293,23 +493,26 @@ def run_backtest(
     }
     ordered_keys = sorted(bar_series)
 
-    account = AccountSnapshot(
+    state = _RunState(
         initial_capital=capital,
         realized_equity=capital,
         available_funds=capital,
         month_start_equity=capital,
         monthly_limit=capital * MONTHLY_RISK_LIMIT_RATIO,
         month_realized_loss=Decimal("0"),
-        month_reserved_risk=Decimal("0"),
     )
 
     final_observation: Observation | None = None
+    executions: list[ExecutionRecord] = []
     histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
     atr_history: dict[str, tuple[list[float], list[float], list[float]]] = {
         key: ([], [], []) for key in bar_series
     }
+    pending_action: Action | None = None
+    pending_closes: dict[str, Decimal] = {}
     for step, as_of in enumerate(decision_times):
         features: dict[str, FeatureWindow] = {}
+        current_bars: dict[str, Bar] = {}
         for key in ordered_keys:
             first_index = first_index_by_key[key]
             if step < first_index:
@@ -317,6 +520,7 @@ def run_backtest(
                 continue
             series = bar_series[key]
             bar = series[step - first_index]
+            current_bars[key] = bar
             histories[key].append(bar)
             highs, lows, closes = atr_history[key]
             highs.append(float(bar.high))
@@ -326,19 +530,41 @@ def run_backtest(
             window_bars = tuple(histories[key][-lookback_bars:])
             atr_value = _decimal_atr14(highs, lows, closes)
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
-        known_at = max(bar.ts for window in features.values() for bar in window.bars)
+
+        last_execution: tuple[ExecutionRecord, ...] | None = None
+        if pending_action is not None and _action_has_intents(pending_action):
+            records = _execute_action(
+                state,
+                pending_action,
+                decision_closes=pending_closes,
+                current_bars=current_bars,
+                specs=specs,
+            )
+            executions.extend(records)
+            last_execution = tuple(records)
+        _update_favorable_extremes(state, current_bars)
+
+        known_at = max(
+            bar.ts
+            for window in features.values()
+            for bar in window.bars
+        )
         observation = Observation(
             as_of=as_of,
             known_at=known_at,
             features=features,
-            account=account,
-            positions=(),
-            last_execution=None,
+            account=state.snapshot(),
+            positions=tuple(lot.view() for lot in state.lots),
+            last_execution=last_execution,
         )
         if step + 1 < len(decision_times):
-            policy(observation)
+            action = policy(observation)
+            pending_action = action
+            pending_closes = {
+                key: window.bars[-1].close for key, window in features.items()
+            }
         final_observation = observation
 
     if final_observation is None:
         raise ValueError("bars 不能为空")
-    return BacktestResult(final_observation=final_observation, executions=())
+    return BacktestResult(final_observation=final_observation, executions=tuple(executions))

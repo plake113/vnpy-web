@@ -127,11 +127,24 @@ class AccountSnapshot:
 class ExecutionRecord:
     """执行报告的一条记录。
 
-    本票先建立记录骨架；后续票按需要补充成交价格、数量、费用、盈亏与明确原因。
+    ``kind`` 标识结果类别（如 ``open`` 开仓成交、``skipped`` 跳过、``expired`` 过期），
+    ``reason`` 在未成交或需要说明时给出明确原因；成交记录携带品种、批次、成交价、
+    数量、费用与已实现盈亏。
     """
 
     kind: str
     reason: str | None = None
+    instrument_key: str | None = None
+    lot_id: int | None = None
+    price: Decimal | None = None
+    qty: int | None = None
+    fee: Decimal | None = None
+    realized_pnl: Decimal | None = None
+
+    @property
+    def quantity(self) -> int | None:
+        """成交数量的别名（与 ``qty`` 等价）。"""
+        return self.qty
 
 
 @dataclass(frozen=True, slots=True)
