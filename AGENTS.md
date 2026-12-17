@@ -33,7 +33,9 @@
   领域对象、网关 / 数据源端口、OMS 与交易运行时、Parquet 行情库（DuckDB）、
   交易 / 行情 API、历史数据导入 CLI、测试与 Docker；
 - 前端只有空白模板与最小数据层，等待重新设计；
-- 策略层、回测引擎、纸面 / 回放网关尚未开始；
+- 策略契约与 v1 纯内存回测核心、初始 / 跟踪止损 helper 已在领域层落地
+  （`domain/strategy.py`、`domain/backtest.py`、`domain/stop_loss.py`）；
+  尚未接入 API、数据库、行情库或 OMS，纸面 / 回放网关尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；

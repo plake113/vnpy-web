@@ -9,7 +9,8 @@
 
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；前端只有空白模板；
-策略层、回测引擎与纸面 / 回放网关尚未开始。
+策略契约与 v1 纯内存回测核心及初始 / 跟踪止损 helper 已在领域层落地（尚未接入 API、
+数据库、行情库或网关）；纸面 / 回放网关尚未开始。
 协作约定见 [AGENTS.md](AGENTS.md)。
 
 ## 特性
@@ -18,6 +19,9 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 - **统一契约**：分页响应 `Page<T>`、错误响应 `{ error: { code, message, details }, request_id }`；
 - **可观测性**：请求级 `request_id`、访问日志、`X-Request-ID` / `X-Process-Time` 响应头、JSON 日志开关；
 - **数据库**：SQLAlchemy 2.0 异步会话 + `backend/schema.sql`（当前结构的唯一事实）；默认 PostgreSQL，SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换）；
+- **策略契约与回测**：领域层只读 `Observation` / `Action` / `Policy` 契约、同步纯内存批次级
+  回测核心（2% 单笔预算、6% 月度额度、多空现金账与保护性止损）以及初始 / 跟踪止损纯函数
+  helper；不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -46,7 +50,7 @@ vnpy/                            # 仓库根目录
 │   │   │       ├── router.py
 │   │   │       └── endpoints/   # health.py、items.py、market.py、trading.py
 │   │   ├── core/                # config / database / logging / exceptions / events（异步事件总线）
-│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators）
+│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators/strategy/backtest/stop_loss）
 │   │   ├── integrations/        # 网关 / 数据源异步端口（gateway.py、datafeed.py）
 │   │   ├── middleware/          # request_context.py
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
@@ -314,7 +318,8 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- 策略层、回测引擎与纸面 / 回放网关（设计中，只做纸面与回放）；
+- 纸面 / 回放网关，以及策略契约 / 回测核心与 API、数据库、行情库、OMS 的集成
+  （v1 纯领域回测核心与止损 helper 已落地）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
