@@ -383,7 +383,7 @@ def test_multiple_opens_create_independent_lots_in_order() -> None:
     assert result.executions == final.last_execution
 
 
-def test_stop_above_decision_close_is_not_opened_as_long() -> None:
+def test_stop_above_decision_close_is_opened_as_short() -> None:
     bar0 = standard_bar(0, close=Decimal("100"))
     bar1 = standard_bar(1)
     policy = ScriptedPolicy({0: open_action(Decimal("102"))})
@@ -391,13 +391,22 @@ def test_stop_above_decision_close_is_not_opened_as_long() -> None:
     result = run([bar0, bar1], policy=policy)
 
     final = result.final_observation
-    assert final.positions == ()
-    assert final.account.available_funds == Decimal("100000")
+    assert len(final.positions) == 1
+    lot = final.positions[0]
+    assert lot.direction is Direction.SHORT
+    assert lot.entry_price == Decimal("100")
+    assert lot.initial_stop == Decimal("102")
+    assert lot.current_stop == Decimal("102")
+    assert lot.favorable_extreme == Decimal("99")
+    assert lot.remaining_qty == 1000
+    assert final.account.realized_equity == Decimal("100000")
+    assert final.account.available_funds == Decimal("0")
+    assert final.account.month_reserved_risk == Decimal("2000")
     assert final.last_execution is not None
     record = final.last_execution[0]
-    assert record.kind == "skipped"
-    assert record.lot_id is None
-    assert record.reason is not None
+    assert record.kind == "open"
+    assert record.lot_id == 1
+    assert record.price == Decimal("100")
 
 
 def test_repeated_runs_with_open_produce_identical_results() -> None:

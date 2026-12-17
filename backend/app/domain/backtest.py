@@ -6,10 +6,10 @@
 时间不晚于 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；
 ``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
 预热不足或非有限值为空），支持多标的共用同一决策时钟与晚上市标的；上一根收盘的
-多头开仓意图在紧邻下一根开盘按滑点成交，按 2% 单笔预算、可用资金与最小交易单位
-定量并登记独立批次；多头全平意图在紧邻下一根可卖时按开盘价减不利滑点成交，结算
-结转的开仓费用、平仓费用与已实现盈亏；后续票在此骨架上接入空头、部分平仓、止损
-与月度规则。
+开仓意图按止损位于决策收盘价的多空侧在紧邻下一根开盘按滑点成交，按 2% 单笔预算、
+可用资金与最小交易单位定量并登记独立批次，空头冻结名义金额且卖券所得不进入可用
+资金；多头全平意图在紧邻下一根可卖时按开盘价减不利滑点成交，结算结转的开仓费用、
+平仓费用与已实现盈亏；后续票在此骨架上接入空头平仓、部分平仓、止损与月度规则。
 """
 
 from __future__ import annotations
@@ -363,23 +363,33 @@ def _execute_open_intent(
         return ExecutionRecord(
             kind="skipped", reason="止损价必须严格位于决策收盘价保护侧", instrument_key=key
         )
-    if stop_price > decision_close:
-        return ExecutionRecord(
-            kind="skipped", reason="空头开仓暂未实现", instrument_key=key
-        )
+    direction = Direction.LONG if stop_price < decision_close else Direction.SHORT
     bar = current_bars.get(key)
     if bar is None:
         return ExecutionRecord(kind="skipped", reason="当前决策时刻无可用 bar", instrument_key=key)
-    if not bar.buyable:
-        return ExecutionRecord(
-            kind="expired", reason="下一根不可买入，开仓意图过期", instrument_key=key
-        )
+    if direction is Direction.LONG:
+        if not bar.buyable:
+            return ExecutionRecord(
+                kind="expired", reason="下一根不可买入，开仓意图过期", instrument_key=key
+            )
+        entry_price = bar.open + spec.slippage
+        if bar.open <= stop_price or entry_price <= stop_price:
+            return ExecutionRecord(
+                kind="skipped", reason="开盘已穿过初始止损", instrument_key=key
+            )
+        risk_per_unit = entry_price - stop_price
+    else:
+        if not bar.sellable:
+            return ExecutionRecord(
+                kind="expired", reason="下一根不可卖出，开仓意图过期", instrument_key=key
+            )
+        entry_price = bar.open - spec.slippage
+        if bar.open >= stop_price or entry_price >= stop_price:
+            return ExecutionRecord(
+                kind="skipped", reason="开盘已穿过初始止损", instrument_key=key
+            )
+        risk_per_unit = stop_price - entry_price
 
-    entry_price = bar.open + spec.slippage
-    if bar.open <= stop_price or entry_price <= stop_price:
-        return ExecutionRecord(kind="skipped", reason="开盘已穿过初始止损", instrument_key=key)
-
-    risk_per_unit = entry_price - stop_price
     budget = state.realized_equity * PER_TRADE_RISK_RATIO
     budget_qty = _floor_qty(budget / risk_per_unit, spec.min_trade_unit)
     fund_denom = entry_price + spec.fee_per_unit
@@ -400,20 +410,22 @@ def _execute_open_intent(
 
     fee = Decimal(qty) * spec.fee_per_unit
     notional = Decimal(qty) * entry_price
+    # 多头扣名义金额；空头冻结等额名义金额并扣费用，卖券所得不进入可用资金。
     state.available_funds -= notional + fee
     lot_id = state.next_lot_id
     state.next_lot_id += 1
+    favorable_extreme = bar.high if direction is Direction.LONG else bar.low
     state.lots.append(
         _Lot(
             lot_id=lot_id,
             instrument_key=key,
-            direction=Direction.LONG,
+            direction=direction,
             entry_time=bar.ts,
             entry_price=entry_price,
             remaining_qty=qty,
             initial_stop=stop_price,
             current_stop=stop_price,
-            favorable_extreme=bar.high,
+            favorable_extreme=favorable_extreme,
             open_fee=fee,
         )
     )
