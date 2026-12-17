@@ -1,14 +1,15 @@
-﻿# vnpy Web 迁移项目 · 全栈架构骨架
+# vnpy-web · 个人量化研究与回测平台
 
-将 vnpy（VeighNa）量化交易框架从桌面端迁移为 Web 系统：
+单人自用的策略研究与回测系统，浏览器访问：
 **Python 后端（FastAPI + SQLAlchemy 异步）+ TypeScript 前端（React 19 + Vite）**。
-原始 vnpy 源码位于 `vnpy/`，仅作迁移参考。
 
-当前阶段：架构骨架已就绪，vnpy 核心内容审计完成，已完成领域对象、异步事件总线、网关 / 数据源端口、
-开平转换、行情加工、指标容器、OMS 服务、交易运行时、持久化与交易 / 行情 API 共十四个迁移单元
-（`domain/` + `core/events.py` + `integrations/` + `services/trading/` + `models/` / `crud/` +
-`api/`）；前端为空白模板（入口 + 最小数据层 + 设计令牌），等待重新设计；
-交易、具体网关适配等业务逻辑大部分尚未接入。
+项目起源于 vnpy 的 Web 迁移，迁移已收口：`vnpy/` 只作历史参考，已落地的部分作为现在的基架，
+后续按研究平台的需要自己长。不接真实柜台，交易链路只到纸面与回放；
+现阶段 AI 只用于研究辅助，守卫由人承担。
+
+当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
+OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；前端只有空白模板；
+策略层、回测引擎与纸面 / 回放网关尚未开始。
 协作约定见 [AGENTS.md](AGENTS.md)。
 
 ## 特性
@@ -20,8 +21,6 @@
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
-- **按能力迁移**：新增 `backend/app/domain` 纯领域层与 `backend/app/integrations` 外部系统端口，
-  先审计再按业务概念拆分，不镜像 vnpy 目录；进度与映射见 [MIGRATION.md](MIGRATION.md)。
 
 ## 目录结构
 
@@ -31,7 +30,7 @@ vnpy/                            # 仓库根目录
 ├── docker-compose.yml           # db + backend + frontend
 ├── README.md                    # 使用说明
 ├── AGENTS.md                    # 项目定位与协作约定
-├── MIGRATION.md                 # vnpy 内容审计、迁移方案与进度
+├── MIGRATION.md                 # 历史迁移台账（已归档，不再维护）
 ├── docs/
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
@@ -315,7 +314,7 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- PaperGateway / 回放网关与回测引擎（回测不在 vnpy/vnpy 仓库，alpha 走新架构另起）；
+- 策略层、回测引擎与纸面 / 回放网关（设计中，只做纸面与回放）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
@@ -334,4 +333,3 @@ npm run build          # 生产构建
 - 真实柜台接入（CTP/IB/易盛等）；只做 PaperGateway 与回放，保留 `Gateway` 端口；
 - 第三方动态应用插件、Excel RTD / PyXLL 兼容；分别用内部 manifest、CSV/Excel 导出 + API 替代；
 - 行情与历史数据的对外再分发；账号与许可自备，仅本机单用户使用。
-

@@ -5,8 +5,15 @@
 
 ## 1. 项目定位
 
-**vnpy Web 迁移项目**：把 [vnpy（VeighNa）](https://github.com/vnpy/vnpy) 量化交易框架从桌面端
-（PySide6 + 本地事件引擎）迁移为浏览器可用的 Web 系统，同时保留 Python 作为后端语言。
+**单人自用的量化研究与回测平台**：浏览器访问，Python 后端 + TypeScript 前端，
+用于策略研究、回测与结果查看。
+
+- **使用者**：只有维护者本人；单用户、无认证，本机或受信网络访问。
+- **边界**：不接真实柜台，交易链路只到纸面（Paper）与回放；数据账号自备，不对外分发。
+- **策略形态**：允许两种——模型本身就是策略；或规则 + 模型给出参数，由规则判断是否执行。
+- **AI 的位置**：AI 技术结合是关键方向，现阶段只用于研究辅助；稳定盈利之前由人守卫，不做自动拦截。
+- **与 vnpy 的关系**：项目起源于 vnpy 的 Web 迁移，迁移已收口；`vnpy/` 源码不再迁移，
+  只作历史参考（不修改、不纳入版本管理、不作为运行依赖）。已落地的部分是现在的基架。
 
 目标架构：
 
@@ -17,21 +24,16 @@
 | 数据库 | 默认 PostgreSQL；SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换，测试用内存库） |
 | 部署 | Docker Compose：PostgreSQL + 后端 + Nginx 托管前端 |
 
-仓库中的 `vnpy/` 子目录是**原始 vnpy 源码，仅供迁移参考**：不修改、不纳入版本管理
+仓库中的 `vnpy/` 子目录是**原始 vnpy 源码，仅作历史参考**：不修改、不纳入版本管理
 （`.gitignore` 已忽略）、不作为本项目的运行依赖。所有新代码写在 `backend/` 与 `frontend/`。
 
 ### 当前阶段
 
-- 架构骨架已完成：分层、统一响应契约、请求追踪、数据库结构（`schema.sql`）、示例 CRUD、测试、Docker；
-  前端为空白模板，等待重新设计；
-- **内容审计已完成，按能力切片迁移**：不再镜像 vnpy 目录；已完成单元 1–14、19（`domain/` 下的
-  `enums`、`base`、`market`、`contracts`、`symbols`、`orders`、`trades`、`positions`、
-  `accounts`、`quotes`、`offset_converter`、`pricing`、`bar_generator`、`indicators`，`core/events.py`，
-  `integrations/` 的网关 / 数据源端口与数据源适配器，`services/trading/` 的 OMS、运行时与持久化订阅，
-  行情库（`services/market_store.py`：Parquet + DuckDB）、证券主数据与交易持久化，交易 / 行情 HTTP API，
-  以及历史数据导入 CLI）；
-  单元 15–17 已判不迁，详见 `MIGRATION.md`；
-- vnpy 的交易、行情、网关、策略、回测等业务逻辑**大部分尚未迁移**；
+- 基架已就绪：分层、统一响应契约、请求追踪、数据库结构（`schema.sql`）、异步事件总线、
+  领域对象、网关 / 数据源端口、OMS 与交易运行时、Parquet 行情库（DuckDB）、
+  交易 / 行情 API、历史数据导入 CLI、测试与 Docker；
+- 前端只有空白模板与最小数据层，等待重新设计；
+- 策略层、回测引擎、纸面 / 回放网关尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
@@ -68,7 +70,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-文档现状：根目录 README / AGENTS / MIGRATION；`docs/agents/`（协作约定）、`docs/design/`（设计）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+文档现状：根目录 README / AGENTS；`docs/agents/`（协作约定）、`docs/design/`（设计）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
 新的重大取舍先写一条决策记录（目录按需重建）。
 
 ## 3. 后端约定
@@ -111,19 +113,16 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 - 行情图表统一使用 TradingView Lightweight Charts（图表库选型）；
   不引入 pyqtgraph/Qt 或其他图表库；图表组件只负责渲染，数据通过 `api/` + `hooks/` 获取。
 
-## 5. 迁移原则
+## 5. 工程原则
 
-1. **按能力切片迁移，不搬目录**：`MIGRATION.md` 是唯一台账；一个单元可以来自同一源文件的一部分
-   （例如 `object.py` 拆成多个单元），单元尽量小（参考 ≤2 个目标模块），实现 + 测试 + 更新台账后再继续。
-2. **先理解再迁移**：阅读 `vnpy/` 中对应模块，明确字段、事件流与业务规则，再按 Web 架构重切；
-   不要照搬 PySide6 组件、线程模型、全局单例、gettext 与文件状态。
-3. **Web 原生设计**：以 FastAPI 异步服务、REST/WebSocket、数据库持久化为中心重新组织；
-   事件引擎改用 asyncio；外部系统走 `integrations` 端口 + 适配器；禁止在 `domain` 引入框架依赖。
-4. **不擅自引入 vnpy 依赖**：`backend/pyproject.toml` 当前不依赖 vnpy；数值依赖只允许进入
+1. **Web 原生设计**：以 FastAPI 异步服务、REST、数据库持久化为中心；事件引擎用 asyncio；
+   外部系统走 `integrations` 端口 + 适配器；禁止在 `domain` 引入框架依赖。
+2. **不擅自引入 vnpy 依赖**：`backend/pyproject.toml` 不依赖 vnpy；数值依赖只允许进入
    `domain/indicators.py`（`numpy` / `TA-Lib` 是数值依赖例外）；若确需复用某个纯 Python 模块，
    先说明原因与方案，再改动依赖。
-5. **控制范围**：默认不主动实现交易、行情、回测等业务逻辑，任务明确要求时再做；保持骨架可运行、可测试。
-6. **保持契约稳定**：改动统一错误结构、分页结构或认证方式属于架构级变更，需要同步更新前后端、
+3. **控制范围**：默认不主动实现交易、行情、回测、策略等业务逻辑，任务明确要求时再做；
+   保持骨架可运行、可测试。
+4. **保持契约稳定**：改动统一错误结构、分页结构或认证方式属于架构级变更，需要同步更新前后端、
    README 与测试。
 
 ## 6. 常用命令
@@ -160,19 +159,7 @@ docker compose up --build                    # 前端 http://localhost:8080
 - 不提交 `.env`、`.venv`、`node_modules`、`dist`、`backend/data` 与各类缓存（见各目录 `.gitignore`）。
   任何凭据只通过环境变量注入，不写入代码、日志或文档。
 
-## 8. 后续迁移路线（建议顺序）
-
-1. 领域模型与数据字典：账户、合约、委托、成交、持仓、Tick / Bar、策略配置；
-2. 基础数据与账户体系：合约信息、交易日历；
-3. 行情接入：数据源适配、订阅管理、实时推送（WebSocket）；
-4. 交易链路：Paper/回放网关适配、委托 / 成交 / 持仓同步、风控前置校验；
-5. 策略与回测：策略生命周期、参数管理、回测任务与结果查看；
-6. 前端交易终端：行情看板、下单面板、持仓与委托监控；
-7. 运维与交付：运行日志/操作记录、任务队列、CI/CD、生产部署。
-
-具体模块的落地步骤与占位模块替换方法见 [README.md](README.md#新增一个业务模块)。
-
-## 9. 与维护者协作的纪律
+## 8. 与维护者协作的纪律
 
 > 2026-12-12 维护者要求写入（对应一次返工复盘），是本文件里少数**有明确拍板记录**的章节之一。
 
@@ -188,8 +175,8 @@ docker compose up --build                    # 前端 http://localhost:8080
    `scripts/verify_parquet.py`（4 处查已删表，跑即崩）和 `move_pgdata.ps1`。
 
 2. **规则先验授权，不默认执行。**
-   `AGENTS.md` 里的强制条款**不等于**维护者拍板。执行前先查 `MIGRATION.md` 有没有
-   「维护者确认 / 拍板」记录；没有记录的，先问一句「这条是你定的吗」，再决定做不做。
+   `AGENTS.md` 里的强制条款**不等于**维护者拍板。执行前先确认有没有维护者的拍板记录；
+   没有记录的，先问一句「这条是你定的吗」，再决定做不做。
    反例：把「新增表必须写 Alembic 迁移」当铁律执行了很久，而它从未被拍板。
 
 3. **表结构、建库 / 迁移机制、新增依赖或目录，由维护者选。**

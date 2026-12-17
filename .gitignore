@@ -18,6 +18,12 @@ __pycache__/
 # 会话过程文件：交接草稿、临时核对笔记（本地过程文件，不入库）
 .scratch/
 
+# Ralph AFK 开发循环（本地工具文件，不入库；见 ralph/ralph-usage.md）
+ralph/
+Dockerfile.together
+Dockerfile.together.dockerignore
+docker.env
+
 # 系统 / 编辑器
 .DS_Store
 .idea/
