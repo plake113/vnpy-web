@@ -19,10 +19,23 @@ from typing import Any
 
 import pytest
 
-from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.backtest import (
+    BacktestResult,
+    DailySnapshot,
+    LotReport,
+    run_backtest,
+)
 from app.domain.enums import Direction
 from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
-from app.domain.strategy import Action, Bar, Close, Observation, Open, StopUpdate
+from app.domain.strategy import (
+    AccountSnapshot,
+    Action,
+    Bar,
+    Close,
+    Observation,
+    Open,
+    StopUpdate,
+)
 from app.services.backtest import DailyPositionReport, build_daily_report
 from tests.backtest_env import environment_for_bars
 
@@ -504,3 +517,205 @@ def test_build_daily_report_rejects_invalid_results_and_snapshots() -> None:
     changed = dataclasses.replace(second, account=changed_account)
     with pytest.raises(ValueError, match="initial_capital"):
         build_daily_report(dataclasses.replace(result, snapshots=(first, changed)))
+
+
+def make_curve_result(
+    *,
+    initial_capital: Decimal,
+    nav_values: list[Decimal],
+    realized_values: list[Decimal],
+) -> BacktestResult:
+    """构造两条收盘曲线可控的合成结果（单笔多头批次桥接 nav 与已实现权益差异）。"""
+    if not nav_values or len(nav_values) != len(realized_values):
+        raise ValueError("两条曲线必须非空且长度一致")
+    entry_price = Decimal("1000")
+    snapshots: list[DailySnapshot] = []
+    for index, (nav, realized) in enumerate(
+        zip(nav_values, realized_values, strict=True)
+    ):
+        ts = BASE_TS + timedelta(days=index)
+        account = AccountSnapshot(
+            initial_capital=initial_capital,
+            realized_equity=realized,
+            available_funds=realized,
+            month_start_equity=initial_capital,
+            monthly_limit=Decimal("0"),
+            month_realized_loss=Decimal("0"),
+            month_reserved_risk=Decimal("0"),
+        )
+        lot = LotReport(
+            lot_id=1,
+            instrument_key=KEY,
+            direction=Direction.LONG,
+            entry_time=BASE_TS,
+            entry_price=entry_price,
+            remaining_qty=1,
+            initial_stop=Decimal("1"),
+            current_stop=Decimal("1"),
+            favorable_extreme=entry_price,
+            unamortized_open_fee=Decimal("0"),
+        )
+        snapshots.append(
+            DailySnapshot(
+                as_of=ts,
+                account=account,
+                positions=(lot,),
+                mark_prices={KEY: entry_price + (nav - realized)},
+            )
+        )
+    last = snapshots[-1]
+    return BacktestResult(
+        final_observation=Observation(
+            as_of=last.as_of,
+            known_at=last.as_of,
+            features={},
+            account=last.account,
+        ),
+        snapshots=tuple(snapshots),
+    )
+
+
+def test_drawdown_golden_no_single_and_multiple_drawdowns() -> None:
+    initial = Decimal("100")
+    nav_values = [Decimal(v) for v in ("100", "120", "110", "105", "130", "125", "140")]
+    realized_values = [
+        Decimal(v) for v in ("100", "100", "95", "90", "100", "80", "105")
+    ]
+    rows = build_daily_report(
+        make_curve_result(
+            initial_capital=initial,
+            nav_values=nav_values,
+            realized_values=realized_values,
+        )
+    ).rows
+
+    expected_nav = [
+        # (peak, drawdown_amount, drawdown_pct)
+        (Decimal("100"), Decimal("0"), Decimal("0")),
+        (Decimal("120"), Decimal("0"), Decimal("0")),
+        (Decimal("120"), Decimal("10"), Decimal("1") - Decimal("110") / Decimal("120")),
+        (Decimal("120"), Decimal("15"), Decimal("1") - Decimal("105") / Decimal("120")),
+        (Decimal("130"), Decimal("0"), Decimal("0")),
+        (Decimal("130"), Decimal("5"), Decimal("1") - Decimal("125") / Decimal("130")),
+        (Decimal("140"), Decimal("0"), Decimal("0")),
+    ]
+    expected_realized = [
+        (Decimal("100"), Decimal("0"), Decimal("0")),
+        (Decimal("100"), Decimal("0"), Decimal("0")),
+        (Decimal("100"), Decimal("5"), Decimal("0.05")),
+        (Decimal("100"), Decimal("10"), Decimal("0.1")),
+        (Decimal("100"), Decimal("0"), Decimal("0")),
+        (Decimal("100"), Decimal("20"), Decimal("0.2")),
+        (Decimal("105"), Decimal("0"), Decimal("0")),
+    ]
+    assert len(rows) == len(expected_nav) == len(expected_realized)
+    for row, (nav_peak, nav_amount, nav_pct), (
+        realized_peak,
+        realized_amount,
+        realized_pct,
+    ) in zip(rows, expected_nav, expected_realized, strict=True):
+        assert row.nav_peak == nav_peak
+        assert row.nav_drawdown_amount == nav_amount
+        assert row.nav_drawdown_pct == nav_pct
+        assert row.nav_drawdown_pct_unavailable_reason is None
+        assert row.realized_equity_peak == realized_peak
+        assert row.realized_equity_drawdown_amount == realized_amount
+        assert row.realized_equity_drawdown_pct == realized_pct
+        assert row.realized_equity_drawdown_pct_unavailable_reason is None
+
+    # 两条曲线各自使用各自的峰值：第 1 日 nav 创新高但已实现权益没有。
+    day1 = rows[1]
+    assert day1.nav_peak == Decimal("120")
+    assert day1.realized_equity_peak == Decimal("100")
+    # 创新高后回撤归零。
+    assert rows[4].nav_peak == Decimal("130")
+    assert rows[4].nav_drawdown_amount == Decimal("0")
+    assert rows[4].nav_drawdown_pct == Decimal("0")
+    assert rows[6].realized_equity_peak == Decimal("105")
+    assert rows[6].realized_equity_drawdown_amount == Decimal("0")
+    assert rows[6].realized_equity_drawdown_pct == Decimal("0")
+
+
+def test_drawdown_golden_non_positive_peak_and_negative_values() -> None:
+    initial = Decimal("0")
+    values = [Decimal(v) for v in ("0", "-10", "-5", "0", "5", "-20")]
+    rows = build_daily_report(
+        make_curve_result(
+            initial_capital=initial,
+            nav_values=values,
+            realized_values=values,
+        )
+    ).rows
+
+    expected = [
+        # (peak, drawdown_amount, drawdown_pct)
+        (Decimal("0"), Decimal("0"), None),
+        (Decimal("0"), Decimal("10"), None),
+        (Decimal("0"), Decimal("5"), None),
+        (Decimal("0"), Decimal("0"), None),
+        (Decimal("5"), Decimal("0"), Decimal("0")),
+        (Decimal("5"), Decimal("25"), Decimal("5")),
+    ]
+    for row, (peak, amount, pct) in zip(rows, expected, strict=True):
+        assert row.nav_peak == peak
+        assert row.nav_drawdown_amount == amount
+        assert row.nav_drawdown_pct == pct
+        assert row.realized_equity_peak == peak
+        assert row.realized_equity_drawdown_amount == amount
+        assert row.realized_equity_drawdown_pct == pct
+        if pct is None:
+            assert row.nav_drawdown_pct_unavailable_reason is not None
+            assert "非正" in row.nav_drawdown_pct_unavailable_reason
+            assert "盯市净值" in row.nav_drawdown_pct_unavailable_reason
+            assert row.realized_equity_drawdown_pct_unavailable_reason is not None
+            assert "非正" in row.realized_equity_drawdown_pct_unavailable_reason
+            assert "已实现权益" in row.realized_equity_drawdown_pct_unavailable_reason
+        else:
+            assert row.nav_drawdown_pct_unavailable_reason is None
+            assert row.realized_equity_drawdown_pct_unavailable_reason is None
+
+
+def test_drawdown_golden_negative_nav_with_positive_peak() -> None:
+    initial = Decimal("1000")
+    nav_values = [Decimal(v) for v in ("1000", "973", "-854", "-854")]
+    realized_values = [Decimal(v) for v in ("1000", "1000", "-854", "-854")]
+    rows = build_daily_report(
+        make_curve_result(
+            initial_capital=initial,
+            nav_values=nav_values,
+            realized_values=realized_values,
+        )
+    ).rows
+
+    expected_nav_amounts = [
+        Decimal("0"),
+        Decimal("27"),
+        Decimal("1854"),
+        Decimal("1854"),
+    ]
+    expected_nav_pcts = [
+        Decimal("0"),
+        Decimal("1") - Decimal("973") / Decimal("1000"),
+        Decimal("1") - Decimal("-854") / Decimal("1000"),
+        Decimal("1") - Decimal("-854") / Decimal("1000"),
+    ]
+    expected_realized_amounts = [
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("1854"),
+        Decimal("1854"),
+    ]
+    for index, row in enumerate(rows):
+        assert row.nav_peak == Decimal("1000")
+        assert row.nav_drawdown_amount == expected_nav_amounts[index]
+        assert row.nav_drawdown_pct == expected_nav_pcts[index]
+        assert row.nav_drawdown_pct_unavailable_reason is None
+        assert row.realized_equity_peak == Decimal("1000")
+        assert row.realized_equity_drawdown_amount == expected_realized_amounts[index]
+        assert row.realized_equity_drawdown_pct is not None
+        assert row.realized_equity_drawdown_pct_unavailable_reason is None
+
+    assert rows[1].nav_drawdown_amount == Decimal("27")
+    assert rows[1].realized_equity_drawdown_amount == Decimal("0")
+    assert rows[2].nav_drawdown_pct == Decimal("1.854")
+    assert rows[2].realized_equity_drawdown_pct == Decimal("1.854")

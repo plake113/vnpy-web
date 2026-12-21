@@ -14,6 +14,10 @@
 - 暴露按收盘标记价计算：``gross_exposure = Σ |remaining_qty| × mark_price``，
   ``net_exposure = Σ 方向符号 × remaining_qty × mark_price``；``market_value`` 与
   ``gross_exposure`` 同按收盘市值绝对值合计；
+- 逐日回撤分别为盯市 ``nav`` 曲线与已实现权益曲线独立计算，两条曲线都以
+  ``initial_capital`` 作为历史峰值起点：``peak_t = max(initial, values_1..t)``，
+  ``drawdown_amount = peak_t − value_t``，``drawdown_pct = 1 − value_t / peak_t``；
+  ``peak_t <= 0`` 时幅度无定义，置 ``None`` 并在同一行记录原因；
 - 盯市结果只存在于报告层对象，不写回 :class:`AccountSnapshot`。
 """
 
@@ -67,6 +71,14 @@ class DailyReportRow:
     :param market_value: 收盘持仓市值 ``Σ |remaining_qty| × mark_price``
     :param gross_exposure: 总敞口 ``Σ |remaining_qty| × mark_price``
     :param net_exposure: 净敞口 ``Σ 方向符号 × remaining_qty × mark_price``
+    :param nav_peak: 盯市净值历史峰值 ``max(initial_capital, nav_1..nav_t)``
+    :param nav_drawdown_amount: 盯市净值回撤金额 ``nav_peak − nav``
+    :param nav_drawdown_pct: 盯市净值回撤幅度 ``1 − nav / nav_peak``；峰值非正时为 ``None``
+    :param nav_drawdown_pct_unavailable_reason: 盯市净值回撤幅度无定义时的原因
+    :param realized_equity_peak: 已实现权益历史峰值
+    :param realized_equity_drawdown_amount: 已实现权益回撤金额 ``peak − realized_equity``
+    :param realized_equity_drawdown_pct: 已实现权益回撤幅度；峰值非正时为 ``None``
+    :param realized_equity_drawdown_pct_unavailable_reason: 已实现权益回撤幅度无定义时的原因
     :param positions: 按批次创建顺序排列的逐日持仓明细
     """
 
@@ -88,6 +100,14 @@ class DailyReportRow:
     market_value: Decimal
     gross_exposure: Decimal
     net_exposure: Decimal
+    nav_peak: Decimal
+    nav_drawdown_amount: Decimal
+    nav_drawdown_pct: Decimal | None
+    nav_drawdown_pct_unavailable_reason: str | None
+    realized_equity_peak: Decimal
+    realized_equity_drawdown_amount: Decimal
+    realized_equity_drawdown_pct: Decimal | None
+    realized_equity_drawdown_pct_unavailable_reason: str | None
     positions: tuple[DailyPositionReport, ...] = ()
 
     def __post_init__(self) -> None:
@@ -202,11 +222,30 @@ def _mark_position(snapshot: DailySnapshot, lot: LotReport) -> DailyPositionRepo
     )
 
 
+def _drawdown_fields(
+    value: Decimal,
+    previous_peak: Decimal,
+    *,
+    curve_name: str,
+) -> tuple[Decimal, Decimal, Decimal | None, str | None]:
+    peak = max(previous_peak, value)
+    amount = peak - value
+    if peak > 0:
+        pct: Decimal | None = Decimal("1") - value / peak
+        reason: str | None = None
+    else:
+        pct = None
+        reason = f"{curve_name}历史峰值非正数（{peak}），回撤幅度无定义"
+    return peak, amount, pct, reason
+
+
 def _build_row(
     snapshot: DailySnapshot,
     *,
     previous_nav: Decimal,
-) -> tuple[DailyReportRow, Decimal]:
+    previous_nav_peak: Decimal,
+    previous_realized_equity_peak: Decimal,
+) -> tuple[DailyReportRow, Decimal, Decimal, Decimal]:
     account = snapshot.account
     positions = tuple(_mark_position(snapshot, lot) for lot in snapshot.positions)
     unrealized_pnl = sum(
@@ -242,6 +281,21 @@ def _build_row(
         ),
         Decimal("0"),
     )
+    nav_peak, nav_dd_amount, nav_dd_pct, nav_dd_reason = _drawdown_fields(
+        nav,
+        previous_nav_peak,
+        curve_name="盯市净值",
+    )
+    (
+        realized_peak,
+        realized_dd_amount,
+        realized_dd_pct,
+        realized_dd_reason,
+    ) = _drawdown_fields(
+        account.realized_equity,
+        previous_realized_equity_peak,
+        curve_name="已实现权益",
+    )
     row = DailyReportRow(
         as_of=snapshot.as_of,
         initial_capital=account.initial_capital,
@@ -261,9 +315,17 @@ def _build_row(
         market_value=market_value,
         gross_exposure=market_value,
         net_exposure=net_exposure,
+        nav_peak=nav_peak,
+        nav_drawdown_amount=nav_dd_amount,
+        nav_drawdown_pct=nav_dd_pct,
+        nav_drawdown_pct_unavailable_reason=nav_dd_reason,
+        realized_equity_peak=realized_peak,
+        realized_equity_drawdown_amount=realized_dd_amount,
+        realized_equity_drawdown_pct=realized_dd_pct,
+        realized_equity_drawdown_pct_unavailable_reason=realized_dd_reason,
         positions=positions,
     )
-    return row, nav
+    return row, nav, nav_peak, realized_peak
 
 
 def build_daily_report(result: BacktestResult) -> DailyReport:
@@ -272,6 +334,8 @@ def build_daily_report(result: BacktestResult) -> DailyReport:
     只做只读派生：不修改 ``result``、账户快照或策略可见对象。首日前值取
     ``initial_capital``，其后以前一交易日 ``nav`` 为前值；每个交易日的
     ``nav`` 均可由 ``realized_equity + 未实现盈亏合计 − 未摊销开仓费`` 逐批复算。
+    盯市净值与已实现权益的回撤各自以 ``initial_capital`` 为峰值起点独立派生，
+    互不混用，也不计算最大回撤、修复日、最长水下期或补偿比率。
 
     :raises ValueError: 结果类型非法、没有快照、时间未严格递增、初始资金不一致
         或持仓缺少/带有非法收盘标记价等输入契约错误
@@ -288,6 +352,8 @@ def build_daily_report(result: BacktestResult) -> DailyReport:
     rows: list[DailyReportRow] = []
     previous_ts: datetime | None = None
     previous_nav = initial_capital
+    previous_nav_peak = initial_capital
+    previous_realized_equity_peak = initial_capital
     for index, snapshot in enumerate(snapshots):
         if not isinstance(snapshot, DailySnapshot):
             raise ValueError(f"snapshots[{index}] 必须是 DailySnapshot：{snapshot!r}")
@@ -306,7 +372,12 @@ def build_daily_report(result: BacktestResult) -> DailyReport:
                 f"snapshots[{index}].account.initial_capital 必须与首份快照一致："
                 f"{snapshot.account.initial_capital!r} != {initial_capital!r}"
             )
-        row, nav = _build_row(snapshot, previous_nav=previous_nav)
+        row, nav, previous_nav_peak, previous_realized_equity_peak = _build_row(
+            snapshot,
+            previous_nav=previous_nav,
+            previous_nav_peak=previous_nav_peak,
+            previous_realized_equity_peak=previous_realized_equity_peak,
+        )
         rows.append(row)
         previous_ts = snapshot.as_of
         previous_nav = nav
