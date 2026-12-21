@@ -15,14 +15,15 @@ import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -49,8 +50,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -87,6 +87,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -94,6 +95,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -210,12 +212,17 @@ def test_unsellable_next_bar_expires_close_and_keeps_lot_without_retry() -> None
     bars = [
         standard_bar(0, close=Decimal("100")),
         standard_bar(1, close=Decimal("100")),
-        standard_bar(2, sellable=False, close=Decimal("100")),
-        standard_bar(3, sellable=True, close=Decimal("100")),
+        standard_bar(2, close=Decimal("100")),
+        standard_bar(3, close=Decimal("100")),
     ]
     policy = ScriptedPolicy({0: open_action(Decimal("90")), 1: close_action(1)})
 
-    result = run(bars, capital=Decimal("100000"), policy=policy)
+    result = run(
+        bars,
+        capital=Decimal("100000"),
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (True, False)}),
+    )
 
     # 入场 100，风险 10，预算 2000 -> 200 单位；开仓占用 20000。
     bar2_observation = policy.observations[2]

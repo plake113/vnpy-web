@@ -20,15 +20,16 @@ from typing import Any
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
     StopUpdate,
 )
+from tests.tradability import ScriptedTradability
 
 KEY = "rb2410.XSGE"
 
@@ -77,8 +78,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("100"),
             close=Decimal("100"),
             volume=Decimal("1000"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         # 交易所本地（Asia/Shanghai）2026-01-30 09:00。
         Bar(
@@ -88,8 +88,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("99"),
             close=Decimal("100"),
             volume=Decimal("1000"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         # 交易所本地 2026-01-31 09:00，1 月最后一个决策时刻。
         Bar(
@@ -99,8 +98,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("97"),
             close=Decimal("99"),
             volume=Decimal("1000"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         # UTC 仍是 1 月 31 日，但交易所本地已是 2026-02-01 00:30。
         Bar(
@@ -110,8 +108,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("88"),
             close=Decimal("92"),
             volume=Decimal("1000"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         # 交易所本地 2026-02-01 09:00：显式不可买、不可卖。
         Bar(
@@ -121,8 +118,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("89"),
             close=Decimal("92"),
             volume=Decimal("1000"),
-            buyable=False,
-            sellable=False,
+            amount=Decimal("100000"),
         ),
         # 交易所本地 2026-02-01 10:00：最后一根，不再调用 Policy。
         Bar(
@@ -132,8 +128,7 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
             low=Decimal("92"),
             close=Decimal("95"),
             volume=Decimal("1000"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     policy = ScriptedPolicy(
@@ -165,13 +160,23 @@ def build_scenario() -> tuple[list[Bar], ScriptedPolicy]:
     return bars, policy
 
 
-def run_scenario(bars: list[Bar], policy: ScriptedPolicy) -> BacktestResult:
+def scenario_tradability(bars: list[Bar]) -> ScriptedTradability:
+    return ScriptedTradability(by_time={bars[4].ts: (False, False)})
+
+
+def run_scenario(
+    bars: list[Bar],
+    policy: ScriptedPolicy,
+    *,
+    tradability: Tradability | None = None,
+) -> BacktestResult:
     return run_backtest(
         initial_capital=Decimal("100000"),
         bars=bars,
         instrument_spec=make_spec(),
         lookback_bars=5,
         policy=policy,
+        tradability=scenario_tradability(bars) if tradability is None else tradability,
     )
 
 

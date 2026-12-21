@@ -37,8 +37,7 @@ def make_bar(
         low=low_d,
         close=close,
         volume=Decimal("1000"),
-        buyable=True,
-        sellable=True,
+        amount=Decimal("100000"),
     )
 
 

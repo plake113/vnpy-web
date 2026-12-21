@@ -13,14 +13,15 @@ from typing import Any
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     AccountSnapshot,
     Action,
     Bar,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -47,8 +48,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -85,6 +85,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -92,6 +93,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -209,11 +211,15 @@ def test_open_intent_only_executes_on_immediately_next_bar() -> None:
 
 def test_unbuyable_next_bar_expires_intent_and_does_not_retry() -> None:
     bar0 = make_bar(0)
-    bar1 = make_bar(1, buyable=False)
-    bar2 = make_bar(2, buyable=True)
+    bar1 = make_bar(1)
+    bar2 = make_bar(2)
     policy = ScriptedPolicy({0: open_action(Decimal("98"))})
 
-    result = run([bar0, bar1, bar2], policy=policy)
+    result = run(
+        [bar0, bar1, bar2],
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bar1.ts: (False, True)}),
+    )
 
     bar1_observation = policy.observations[1] if len(policy.observations) > 1 else None
     assert bar1_observation is not None

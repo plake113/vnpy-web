@@ -13,12 +13,12 @@ from typing import Any
 import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     AccountSnapshot,
     Action,
     Bar,
     FeatureWindow,
-    InstrumentSpec,
     Observation,
 )
 
@@ -47,8 +47,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100.5"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -82,6 +81,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = _UNSET,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -89,6 +89,7 @@ def run(
         instrument_spec=make_spec() if spec is _UNSET else spec,
         lookback_bars=lookback_bars,
         policy=RecordingPolicy() if policy is _UNSET else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -328,8 +329,9 @@ def test_invalid_instrument_spec_is_rejected_before_policy_is_called(
         make_bar(0, low=Decimal("0")),
         make_bar(0, close=Decimal("NaN")),
         make_bar(0, volume=Decimal("-1")),
-        make_bar(0, buyable=1),
-        make_bar(0, sellable="yes"),
+        make_bar(0, amount=Decimal("-1")),
+        make_bar(0, amount=Decimal("NaN")),
+        make_bar(0, amount="100000"),
     ],
 )
 def test_invalid_bar_is_rejected_before_policy_is_called(bad_bar: Bar) -> None:

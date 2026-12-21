@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
-from app.domain.strategy import Action, Bar, InstrumentSpec, Observation
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
+from app.domain.strategy import Action, Bar, Observation
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -48,8 +49,7 @@ def make_bar(
         "low": close - Decimal("1"),
         "close": close,
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -81,6 +81,7 @@ def run_multi(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -88,6 +89,7 @@ def run_multi(
         instrument_spec=specs,
         lookback_bars=lookback_bars,
         policy=RecordingPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -213,6 +215,7 @@ def test_multi_single_instrument_mapping_matches_legacy_single_input() -> None:
         instrument_spec=make_spec(KEY_A),
         lookback_bars=2,
         policy=legacy_policy,
+        tradability=AlwaysTradable(),
     )
     mapped_policy = RecordingPolicy()
     mapped = run_multi(

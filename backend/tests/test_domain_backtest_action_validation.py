@@ -16,15 +16,16 @@ from typing import Any
 import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
     StopUpdate,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -51,8 +52,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -89,6 +89,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -96,6 +97,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -319,9 +321,11 @@ def test_valid_business_skip_and_expiry_are_not_reported_as_batch_rejection() ->
 
     # 合法开仓止损但下一根不可买：过期，不是整批拒绝。
     expired_policy = ScriptedPolicy({0: open_long_action()})
+    expired_bars = [standard_bar(0), standard_bar(1), standard_bar(2)]
     expired_result = run(
-        [standard_bar(0), standard_bar(1, buyable=False), standard_bar(2)],
+        expired_bars,
         policy=expired_policy,
+        tradability=ScriptedTradability(by_time={expired_bars[1].ts: (False, True)}),
     )
     expired_record = expired_policy.observations[1].last_execution
     assert expired_record is not None

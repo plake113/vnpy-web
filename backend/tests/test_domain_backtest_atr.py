@@ -15,7 +15,8 @@ import pytest
 import talib
 
 from app.domain.backtest import BacktestResult, run_backtest
-from app.domain.strategy import Action, Bar, InstrumentSpec, Observation
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
+from app.domain.strategy import Action, Bar, Observation
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -46,8 +47,7 @@ def make_bar(index: int, *, base: Decimal = Decimal("100")) -> Bar:
         low=low,
         close=close,
         volume=Decimal("1000"),
-        buyable=True,
-        sellable=True,
+        amount=Decimal("100000"),
     )
 
 
@@ -78,6 +78,7 @@ def run(
     specs: Any = None,
     lookback_bars: int = 5,
     policy: RecordingPolicy | None = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     recorder = RecordingPolicy() if policy is None else policy
     return run_backtest(
@@ -86,6 +87,7 @@ def run(
         instrument_spec=make_spec(KEY_A) if specs is None else specs,
         lookback_bars=lookback_bars,
         policy=recorder,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -94,12 +96,14 @@ def run_multi(
     *,
     lookback_bars: int = 5,
     policy: RecordingPolicy | None = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run(
         bars,
         specs={KEY_A: make_spec(KEY_A), KEY_B: make_spec(KEY_B)},
         lookback_bars=lookback_bars,
         policy=policy,
+        tradability=tradability,
     )
 
 
@@ -162,8 +166,7 @@ def test_atr14_still_depends_on_history_outside_the_visible_window() -> None:
             low=bar.low - Decimal("8"),
             close=bar.close,
             volume=bar.volume,
-            buyable=bar.buyable,
-            sellable=bar.sellable,
+            amount=bar.amount,
         )
         for bar in head_a
     ]
@@ -197,8 +200,7 @@ def test_atr14_does_not_read_bars_after_as_of() -> None:
             low=bar.low,
             close=bar.close,
             volume=bar.volume,
-            buyable=bar.buyable,
-            sellable=bar.sellable,
+            amount=bar.amount,
         )
         for bar in future_a
     ]
@@ -230,8 +232,7 @@ def test_late_listing_instrument_uses_only_its_own_full_history() -> None:
             low=bar.low * Decimal("2") + Decimal("900"),
             close=bar.close * Decimal("2") + Decimal("900"),
             volume=bar.volume,
-            buyable=bar.buyable,
-            sellable=bar.sellable,
+            amount=bar.amount,
         )
         for index, bar in enumerate(make_series(16))
     ]
@@ -266,8 +267,7 @@ def test_non_finite_talib_atr_is_exposed_as_none() -> None:
         low=huge,
         close=huge,
         volume=Decimal("1000"),
-        buyable=True,
-        sellable=True,
+        amount=Decimal("100000"),
     )
     policy = RecordingPolicy()
 

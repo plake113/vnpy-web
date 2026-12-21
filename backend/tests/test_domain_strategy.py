@@ -1,6 +1,7 @@
-"""v1 策略契约值对象测试（issue #2）。
+"""V2 策略可见契约值对象测试（issue #2、#36）。
 
-覆盖只读 Observation / Action 契约、风险常量与 ``Policy`` 协议，不依赖环境内部状态。
+覆盖只读 Observation / Action 契约、OHLCVA bar、风险常量与 ``Policy`` 协议，
+不依赖环境内部状态；交易规格与可交易性不属于策略可见契约。
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from app.domain.strategy import (
     Close,
     ExecutionRecord,
     FeatureWindow,
-    InstrumentSpec,
     LotView,
     Observation,
     Open,
@@ -41,8 +41,7 @@ def make_bar(ts: datetime | None = None) -> Bar:
         low=Decimal("99"),
         close=Decimal("100.5"),
         volume=Decimal("1000"),
-        buyable=True,
-        sellable=True,
+        amount=Decimal("100000"),
     )
 
 
@@ -177,23 +176,25 @@ def test_action_is_empty_by_default_and_coerces_sequences_to_tuples() -> None:
     assert Close(lot_id=1).close_fraction == Decimal("1")
 
 
-def test_instrument_spec_is_a_read_only_value_object() -> None:
-    spec = InstrumentSpec(
-        instrument_key="rb2410.XSGE",
-        price_tick=Decimal("1"),
-        min_trade_unit=1,
-        slippage=Decimal("0"),
-        fee_per_unit=Decimal("0"),
-    )
-    assert [field.name for field in dataclasses.fields(InstrumentSpec)] == [
-        "instrument_key",
+def test_strategy_contract_has_no_instrument_spec_or_tradability_fields() -> None:
+    forbidden = {
+        "instrument_spec",
         "price_tick",
         "min_trade_unit",
         "slippage",
         "fee_per_unit",
-    ]
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        spec.price_tick = Decimal("2")  # type: ignore[misc]
+        "buyable",
+        "sellable",
+        "tradability",
+    }
+    for cls in (Bar, FeatureWindow, Observation, LotView, AccountSnapshot, Action):
+        assert {
+            field.name for field in dataclasses.fields(cls)
+        }.isdisjoint(forbidden)
+
+    import app.domain.strategy as strategy_module
+
+    assert not hasattr(strategy_module, "InstrumentSpec")
 
 
 def test_policy_protocol_accepts_callable() -> None:

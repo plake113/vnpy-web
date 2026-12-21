@@ -1,6 +1,6 @@
 """v1 空头全平与抵押释放测试（issue #9）。
 
-只通过公开 ``run_backtest`` 入口验收：空头全平意图只在紧邻下一根 ``buyable`` 为真时
+只通过公开 ``run_backtest`` 入口验收：空头全平意图只在紧邻下一根可买入时
 按开盘价加不利滑点成交；平仓释放冻结抵押、结算空头价差盈亏并扣除结转的开仓费用与
 本次平仓费用；已实现权益与可用资金即时更新；批次退出且 ``lot_id`` 不复用；后续开仓
 按更新后的已实现权益重算 2% 预算并受剩余可用资金重新约束。
@@ -16,14 +16,15 @@ import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -50,8 +51,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -88,6 +88,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -95,6 +96,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -186,14 +188,19 @@ def test_unbuyable_next_bar_expires_short_close_and_keeps_lot_without_retry() ->
     bars = [
         standard_bar(0, close=Decimal("100")),
         standard_bar(1, close=Decimal("100")),
-        standard_bar(2, buyable=False, close=Decimal("100")),
-        standard_bar(3, buyable=True, close=Decimal("100")),
+        standard_bar(2, close=Decimal("100")),
+        standard_bar(3, close=Decimal("100")),
     ]
     policy = ScriptedPolicy(
         {0: open_short_action(Decimal("110")), 1: close_action(1)}
     )
 
-    result = run(bars, capital=Decimal("100000"), policy=policy)
+    result = run(
+        bars,
+        capital=Decimal("100000"),
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (False, True)}),
+    )
 
     # 入场 100，风险 10，预算 2000 -> 200 单位；开空冻结 20000。
     bar2_observation = policy.observations[2]

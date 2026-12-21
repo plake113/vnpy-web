@@ -4,7 +4,7 @@
 开盘不低于止损以开盘为触发基准、否则最高触及止损以止损价为触发基准；触发基准施加
 不利滑点并扣平仓费用，释放冻结抵押、结算空头价差盈亏后更新已实现权益与可用资金；
 批次退出且 ``lot_id`` 不复用；不可买 bar 不成交并继续等待；多空止损共用事件时机但
-各自遵循方向的 ``buyable``／``sellable`` 与价格保护规则；最后一根 bar 仍执行检查。
+各自遵循方向的可交易性与价格保护规则；最后一根 bar 仍执行检查。
 """
 
 from __future__ import annotations
@@ -17,13 +17,14 @@ import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -50,8 +51,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -88,6 +88,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -95,6 +96,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -304,7 +306,6 @@ def test_non_buyable_bar_waits_and_next_buyable_bar_uses_its_own_prices() -> Non
             high=Decimal("111"),
             low=Decimal("109"),
             close=Decimal("110"),
-            buyable=False,
         ),
         make_bar(
             3,
@@ -312,13 +313,17 @@ def test_non_buyable_bar_waits_and_next_buyable_bar_uses_its_own_prices() -> Non
             high=Decimal("103"),
             low=Decimal("100"),
             close=Decimal("102"),
-            buyable=True,
         ),
     ]
     spec = make_spec(slippage=Decimal("0.5"), fee_per_unit=Decimal("2"))
     policy = ScriptedPolicy({0: open_short_action(Decimal("102"))})
 
-    result = run(bars, spec=spec, policy=policy)
+    result = run(
+        bars,
+        spec=spec,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (False, True)}),
+    )
 
     # bar2 不可买：即使开盘与最高都穿过止损也不成交，批次与当前止损保持。
     bar2_observation = policy.observations[2]
@@ -528,8 +533,6 @@ def test_long_and_short_stops_share_timing_but_respect_their_own_tradability() -
             high=Decimal("115"),
             low=Decimal("84"),
             close=Decimal("100"),
-            buyable=True,
-            sellable=False,
         ),
         # 可卖：多头按开盘价跳空止损。
         make_bar(
@@ -538,8 +541,7 @@ def test_long_and_short_stops_share_timing_but_respect_their_own_tradability() -
             high=Decimal("86"),
             low=Decimal("84"),
             close=Decimal("85"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     action = Action(
@@ -550,7 +552,11 @@ def test_long_and_short_stops_share_timing_but_respect_their_own_tradability() -
     )
     policy = ScriptedPolicy({0: action})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (True, False)}),
+    )
 
     # 多头批次 1：止损 90、风险 10 -> 200 单位；空头批次 2：止损 110、风险 10 -> 200 单位。
     bar2_observation = policy.observations[2]

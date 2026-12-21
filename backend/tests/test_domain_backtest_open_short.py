@@ -1,7 +1,7 @@
 """v1 空头开盘、抵押冻结与费用测试（issue #8）。
 
 只通过公开 ``run_backtest`` 入口验收：止损位于决策收盘价上方时形成空头，只在紧邻
-下一根 ``sellable`` 为真时按开盘价减不利滑点成交；风险、预算、资金封顶与最小交易
+下一根可卖出时按开盘价减不利滑点成交；风险、预算、资金封顶与最小交易
 单位定量与多头镜像；开空冻结等额名义金额并支付费用、卖券所得不进入可用资金；
 批次记录有利极值从成交 bar 最低价起算，初始风险计入月风险占用快照。
 """
@@ -16,14 +16,15 @@ import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     AccountSnapshot,
     Action,
     Bar,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -50,8 +51,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -88,6 +88,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -95,6 +96,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -265,11 +267,15 @@ def test_short_available_funds_below_min_unit_skips_open() -> None:
 
 def test_unsellable_next_bar_expires_short_open_and_does_not_retry() -> None:
     bar0 = standard_bar(0, close=Decimal("100"))
-    bar1 = standard_bar(1, sellable=False)
-    bar2 = standard_bar(2, sellable=True)
+    bar1 = standard_bar(1)
+    bar2 = standard_bar(2)
     policy = ScriptedPolicy({0: open_action(Decimal("102"))})
 
-    result = run([bar0, bar1, bar2], policy=policy)
+    result = run(
+        [bar0, bar1, bar2],
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bar1.ts: (True, False)}),
+    )
 
     bar1_observation = policy.observations[1]
     assert bar1_observation.positions == ()

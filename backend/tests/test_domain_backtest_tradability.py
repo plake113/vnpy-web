@@ -1,9 +1,9 @@
-"""v1 显式 buyable／sellable 规则测试（issue #14）。
+"""V2 环境侧可交易性规则测试（issue #14、#36）。
 
-只通过公开 ``run_backtest`` 入口验收：多空开平仓各按方向所需的可交易标记成交或过期，
-不把不可交易 bar 的 OHLC 当作可成交价格；保护性止损在不可交易 bar 上不触发、继续等待，
-在之后第一个真正可交易的 bar 上按自身的开盘与高低价重新判断；上一收盘发出的市价意图
-只在紧邻下一根有效，遇到不可交易 bar 即过期并报告，不占用更晚 bar。
+只通过公开 ``run_backtest`` 入口验收：多空开平仓各按方向所需的 ``Tradability`` 判定成交
+或过期，不把不可交易 bar 的 OHLC 当作可成交价格；保护性止损在不可交易 bar 上不触发、
+继续等待，在之后第一个真正可交易的 bar 上按自身的开盘与高低价重新判断；上一收盘发出的
+市价意图只在紧邻下一根有效，遇到不可交易 bar 即过期并报告，不占用更晚 bar。
 """
 
 from __future__ import annotations
@@ -14,14 +14,15 @@ from typing import Any
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -50,8 +51,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -88,6 +88,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -95,6 +96,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -113,12 +115,16 @@ def close_action(lot_id: int = 1) -> Action:
 def test_long_open_expires_on_unbuyable_bar_without_consuming_price() -> None:
     bars = [
         standard_bar(0),
-        standard_bar(1, buyable=False),
+        standard_bar(1),
         standard_bar(2),
     ]
     policy = ScriptedPolicy({0: open_long_action()})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[1].ts: (False, True)}),
+    )
 
     bar1_observation = policy.observations[1]
     assert bar1_observation.positions == ()
@@ -151,8 +157,6 @@ def test_long_open_fills_when_buyable_and_same_bar_stop_waits_for_sellable() -> 
             high=Decimal("101"),
             low=Decimal("97"),
             close=Decimal("100"),
-            buyable=True,
-            sellable=False,
         ),
         make_bar(
             2,
@@ -160,8 +164,7 @@ def test_long_open_fills_when_buyable_and_same_bar_stop_waits_for_sellable() -> 
             high=Decimal("102"),
             low=Decimal("99"),
             close=Decimal("101"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         make_bar(
             3,
@@ -169,13 +172,16 @@ def test_long_open_fills_when_buyable_and_same_bar_stop_waits_for_sellable() -> 
             high=Decimal("100"),
             low=Decimal("97"),
             close=Decimal("98"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     policy = ScriptedPolicy({0: open_long_action(Decimal("98"))})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[1].ts: (True, False)}),
+    )
 
     # bar1 可买不可卖：开盘 100 建仓 1000 单位；当根最低 97 穿过止损，但不可卖不成交。
     bar1_observation = policy.observations[1]
@@ -214,12 +220,16 @@ def test_long_open_fills_when_buyable_and_same_bar_stop_waits_for_sellable() -> 
 def test_short_open_expires_on_unsellable_bar_without_consuming_price() -> None:
     bars = [
         standard_bar(0),
-        standard_bar(1, sellable=False),
+        standard_bar(1),
         standard_bar(2),
     ]
     policy = ScriptedPolicy({0: open_short_action()})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[1].ts: (True, False)}),
+    )
 
     bar1_observation = policy.observations[1]
     assert bar1_observation.positions == ()
@@ -247,8 +257,6 @@ def test_short_open_fills_when_sellable_and_same_bar_stop_waits_for_buyable() ->
             high=Decimal("103"),
             low=Decimal("99"),
             close=Decimal("100"),
-            buyable=False,
-            sellable=True,
         ),
         make_bar(
             2,
@@ -256,8 +264,7 @@ def test_short_open_fills_when_sellable_and_same_bar_stop_waits_for_buyable() ->
             high=Decimal("101"),
             low=Decimal("98"),
             close=Decimal("100"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         make_bar(
             3,
@@ -265,13 +272,16 @@ def test_short_open_fills_when_sellable_and_same_bar_stop_waits_for_buyable() ->
             high=Decimal("103"),
             low=Decimal("99"),
             close=Decimal("100"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     policy = ScriptedPolicy({0: open_short_action(Decimal("102"))})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[1].ts: (False, True)}),
+    )
 
     # bar1 可卖不可买：开盘 100 建空 1000 单位；当根最高 103 穿过止损，但不可买不成交。
     bar1_observation = policy.observations[1]
@@ -311,24 +321,31 @@ def test_long_close_expires_on_unsellable_bar_and_later_uses_sellable_only() -> 
     bars = [
         standard_bar(0),
         standard_bar(1),
-        standard_bar(2, buyable=True, sellable=False),
+        standard_bar(2),
         make_bar(
             3,
             open=Decimal("101"),
             high=Decimal("102"),
             low=Decimal("100"),
             close=Decimal("101"),
-            buyable=False,
-            sellable=True,
         ),
     ]
     policy = ScriptedPolicy(
         {0: open_long_action(Decimal("95")), 1: close_action(1), 2: close_action(1)}
     )
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(
+            by_time={
+                bars[2].ts: (True, False),
+                bars[3].ts: (False, True),
+            }
+        ),
+    )
 
-    # bar2 不可卖：平仓过期且不成交；下一根可卖即按开盘 101 成交，不受 buyable 影响。
+    # bar2 不可卖：平仓过期且不成交；下一根可卖即按开盘 101 成交，不受买入限制影响。
     bar2_observation = policy.observations[2]
     assert [lot.lot_id for lot in bar2_observation.positions] == [1]
     assert bar2_observation.last_execution is not None
@@ -360,24 +377,31 @@ def test_short_close_expires_on_unbuyable_bar_and_later_uses_buyable_only() -> N
     bars = [
         standard_bar(0),
         standard_bar(1),
-        standard_bar(2, buyable=False, sellable=True),
+        standard_bar(2),
         make_bar(
             3,
             open=Decimal("99"),
             high=Decimal("100"),
             low=Decimal("98"),
             close=Decimal("99"),
-            buyable=True,
-            sellable=False,
         ),
     ]
     policy = ScriptedPolicy(
         {0: open_short_action(Decimal("105")), 1: close_action(1), 2: close_action(1)}
     )
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(
+            by_time={
+                bars[2].ts: (False, True),
+                bars[3].ts: (True, False),
+            }
+        ),
+    )
 
-    # bar2 不可买：空头平仓过期且不成交；下一根可买即按开盘 99 成交，不受 sellable 影响。
+    # bar2 不可买：空头平仓过期且不成交；下一根可买即按开盘 99 成交，不受卖出限制影响。
     bar2_observation = policy.observations[2]
     assert [lot.lot_id for lot in bar2_observation.positions] == [1]
     assert bar2_observation.last_execution is not None
@@ -417,8 +441,6 @@ def test_untradable_bar_expires_pending_market_intents_while_stop_waits_for_gap_
             high=Decimal("91"),
             low=Decimal("89"),
             close=Decimal("90"),
-            buyable=False,
-            sellable=False,
         ),
         make_bar(
             3,
@@ -426,8 +448,7 @@ def test_untradable_bar_expires_pending_market_intents_while_stop_waits_for_gap_
             high=Decimal("96"),
             low=Decimal("94"),
             close=Decimal("95"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     policy = ScriptedPolicy(
@@ -440,7 +461,11 @@ def test_untradable_bar_expires_pending_market_intents_while_stop_waits_for_gap_
         }
     )
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (False, False)}),
+    )
 
     # bar2 不可买卖：平仓与开仓意图都过期；批次仍在、止损不变、无成交。
     bar2_observation = policy.observations[2]
@@ -499,8 +524,6 @@ def test_untradable_bar_crossed_stop_is_rejudged_on_each_later_tradable_bar() ->
             high=Decimal("91"),
             low=Decimal("89"),
             close=Decimal("90"),
-            buyable=False,
-            sellable=False,
         ),
         make_bar(
             3,
@@ -508,8 +531,7 @@ def test_untradable_bar_crossed_stop_is_rejudged_on_each_later_tradable_bar() ->
             high=Decimal("100"),
             low=Decimal("99"),
             close=Decimal("99"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
         make_bar(
             4,
@@ -517,13 +539,16 @@ def test_untradable_bar_crossed_stop_is_rejudged_on_each_later_tradable_bar() ->
             high=Decimal("100"),
             low=Decimal("97"),
             close=Decimal("98"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     policy = ScriptedPolicy({0: open_long_action(Decimal("98"))})
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (False, False)}),
+    )
 
     # bar2 不可卖：开盘与最低都穿过止损 98，但不成交，批次与止损保持。
     bar2_observation = policy.observations[2]
@@ -567,8 +592,6 @@ def test_short_untradable_bar_expires_intents_and_next_tradable_bar_uses_own_ope
             high=Decimal("111"),
             low=Decimal("109"),
             close=Decimal("110"),
-            buyable=False,
-            sellable=False,
         ),
         make_bar(
             3,
@@ -576,8 +599,6 @@ def test_short_untradable_bar_expires_intents_and_next_tradable_bar_uses_own_ope
             high=Decimal("106"),
             low=Decimal("104"),
             close=Decimal("105"),
-            buyable=True,
-            sellable=False,
         ),
     ]
     policy = ScriptedPolicy(
@@ -590,7 +611,16 @@ def test_short_untradable_bar_expires_intents_and_next_tradable_bar_uses_own_ope
         }
     )
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(
+            by_time={
+                bars[2].ts: (False, False),
+                bars[3].ts: (True, False),
+            }
+        ),
+    )
 
     bar2_observation = policy.observations[2]
     assert [lot.lot_id for lot in bar2_observation.positions] == [1]
@@ -607,7 +637,7 @@ def test_short_untradable_bar_expires_intents_and_next_tradable_bar_uses_own_ope
     assert expired_open.reason is not None
     assert "不可卖出" in expired_open.reason
 
-    # bar3 可买（sellable 为假不影响空头买回）：开盘 105 跳空穿过止损 102，按 105 成交。
+    # bar3 可买（卖出受限不影响空头买回）：开盘 105 跳空穿过止损 102，按 105 成交。
     final = result.final_observation
     assert final.positions == ()
     assert final.account.realized_equity == Decimal("95000")
@@ -654,8 +684,6 @@ def test_tradability_flags_apply_per_instrument_bar() -> None:
             high=Decimal("86"),
             low=Decimal("84"),
             close=Decimal("85"),
-            buyable=True,
-            sellable=False,
         ),
     ]
     bars_b = [
@@ -682,8 +710,7 @@ def test_tradability_flags_apply_per_instrument_bar() -> None:
             high=Decimal("176"),
             low=Decimal("174"),
             close=Decimal("175"),
-            buyable=True,
-            sellable=True,
+            amount=Decimal("100000"),
         ),
     ]
     specs = {KEY_A: make_spec(KEY_A), KEY_B: make_spec(KEY_B)}
@@ -698,7 +725,15 @@ def test_tradability_flags_apply_per_instrument_bar() -> None:
         }
     )
 
-    result = run({KEY_A: bars_a, KEY_B: bars_b}, spec=specs, policy=policy)
+    tradability = ScriptedTradability(
+        by_instrument_time={(KEY_A, bars_a[2].ts): (True, False)}
+    )
+    result = run(
+        {KEY_A: bars_a, KEY_B: bars_b},
+        spec=specs,
+        policy=policy,
+        tradability=tradability,
+    )
 
     # bar2：A 不可卖，止损等待；B 可卖，开盘 175 跳空触发止损。
     bar2_observation = result.final_observation

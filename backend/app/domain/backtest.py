@@ -1,7 +1,8 @@
-"""v1 纯内存回测核心的公开运行入口。
+"""V2 纯内存回测核心的公开运行入口。
 
-本模块是策略契约的第一个公开接缝：调用方提供初始本金、已收盘 bar 序列、
-品种交易规格、``lookback_bars`` 与 ``Policy``，同步按统一 K 线时钟逐根推进。
+本模块是策略契约的第一个公开接缝：调用方提供初始本金、已收盘 OHLCVA bar 序列、
+品种交易规格、``lookback_bars``、``Policy`` 与显式 ``Tradability``，同步按统一 K 线
+时钟逐根推进。
 当前切片建立只读 Observation、固定长度回看窗口与全历史 ATR14（每根观测只纳入可用
 时间不晚于 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；
 ``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
@@ -17,7 +18,7 @@
 止损退出后的 ID 不会给后续新批次重新使用；
 ``positions`` 始终按创建顺序排列，关闭、调止损与保护性止损只影响被引用批次，兄弟批次
 保留各自的入场价、数量与止损；空头冻结名义金额且卖券所得不进入可用
-资金；全平意图在紧邻下一根按各自可交易方向开盘成交（多头减、空头加不利滑点），
+资金；全平意图在紧邻下一根按环境可交易性判定开盘成交（多头减、空头加不利滑点），
 结算结转的开仓费用、平仓费用与已实现盈亏，空头平仓释放冻结抵押；空头跳空尾部亏损
 超过冻结抵押时可用资金与已实现权益如实允许为负，不截零、不做逐日盯市或强制平仓，
 后续新开仓由非正预算或不足可用资金挡住；已在场多头批次在后续可卖 bar 上按当前止损
@@ -33,9 +34,9 @@
 结转开仓费用与平仓费用，多头按平掉数量收到扣费净价款，空头按平掉数量释放冻结
 抵押并结算价差，剩余数量继续保留应有的冻结抵押与风险占用；新开批次从成交后的同一根 bar
 起即接受保护性止损检查（当根高低价触及初始止损则按盘中止损规则退出并结算开平仓两次
-费用）；方向不可交易的 bar 不产生任何成交：开平仓市价意图在紧邻下一根过期并报告、
-不占用更晚 bar，保护性止损跳过该根的 OHLC 继续等待，直到之后第一个真正可交易的 bar
-按自身开盘与高低价重新判断；上一 Action 的 ``stop_updates`` 在下一根任何撮合前
+费用）；环境可交易性判定为不可交易时不产生任何成交：开平仓市价意图在紧邻下一根
+过期并报告、不占用更晚 bar，保护性止损跳过该根 OHLC 继续等待，直到之后第一个
+真正可交易的 bar 按自身开盘与高低价重新判断；上一 Action 的 ``stop_updates`` 在下一根任何撮合前
 校验并应用：只有正数、对齐 ``price_tick``、多头严格高于当前止损或空头严格低于
 当前止损的新价才更新 ``current_stop``（``initial_stop`` 永远不变），随后该根用
 新止损执行开盘跳空与盘中止损；调止损可位于上一收盘价的非保护侧，仍按保护性止损
@@ -85,6 +86,7 @@ from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 from app.domain.enums import Direction, Exchange
+from app.domain.environment import InstrumentSpec, Tradability
 from app.domain.indicators import wilder_atr
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
@@ -95,7 +97,6 @@ from app.domain.strategy import (
     Close,
     ExecutionRecord,
     FeatureWindow,
-    InstrumentSpec,
     LotView,
     Observation,
     Open,
@@ -112,7 +113,6 @@ __all__ = [
     "Close",
     "ExecutionRecord",
     "FeatureWindow",
-    "InstrumentSpec",
     "LotView",
     "Observation",
     "Open",
@@ -164,6 +164,29 @@ def _require_positive_int(value: object, name: str) -> int:
     return value
 
 
+def _validate_tradability(tradability: object) -> Tradability:
+    if not isinstance(tradability, Tradability):
+        raise ValueError(
+            "tradability 必须显式提供并实现 Tradability.can_buy / can_sell："
+            f"{tradability!r}"
+        )
+    return tradability
+
+
+def _can_buy(tradability: Tradability, instrument_key: str, as_of: datetime) -> bool:
+    value = tradability.can_buy(instrument_key, as_of)
+    if not isinstance(value, bool):
+        raise ValueError(f"tradability.can_buy 必须返回 bool：{value!r}")
+    return value
+
+
+def _can_sell(tradability: Tradability, instrument_key: str, as_of: datetime) -> bool:
+    value = tradability.can_sell(instrument_key, as_of)
+    if not isinstance(value, bool):
+        raise ValueError(f"tradability.can_sell 必须返回 bool：{value!r}")
+    return value
+
+
 def _validate_instrument_spec(spec: object) -> InstrumentSpec:
     if not isinstance(spec, InstrumentSpec):
         raise ValueError(f"instrument_spec 必须是 InstrumentSpec：{spec!r}")
@@ -194,10 +217,7 @@ def _validate_bar(bar: object, index: int, *, label: str = "bars") -> Bar:
     _require_decimal(bar.low, f"{prefix}.low", strictly_positive=True)
     _require_decimal(bar.close, f"{prefix}.close", strictly_positive=True)
     _require_decimal(bar.volume, f"{prefix}.volume", non_negative=True)
-    if not isinstance(bar.buyable, bool):
-        raise ValueError(f"{prefix}.buyable 必须是 bool：{bar.buyable!r}")
-    if not isinstance(bar.sellable, bool):
-        raise ValueError(f"{prefix}.sellable 必须是 bool：{bar.sellable!r}")
+    _require_decimal(bar.amount, f"{prefix}.amount", non_negative=True)
     return bar
 
 
@@ -654,6 +674,7 @@ def _execute_open_intent(
     decision_closes: Mapping[str, Decimal],
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
+    tradability: Tradability,
 ) -> ExecutionRecord:
     key = intent.instrument_key
     spec = specs.get(key)
@@ -674,7 +695,7 @@ def _execute_open_intent(
     if bar is None:
         return ExecutionRecord(kind="skipped", reason="当前决策时刻无可用 bar", instrument_key=key)
     if direction is Direction.LONG:
-        if not bar.buyable:
+        if not _can_buy(tradability, key, bar.ts):
             return ExecutionRecord(
                 kind="expired", reason="下一根不可买入，开仓意图过期", instrument_key=key
             )
@@ -685,7 +706,7 @@ def _execute_open_intent(
             )
         risk_per_unit = entry_price - stop_price
     else:
-        if not bar.sellable:
+        if not _can_sell(tradability, key, bar.ts):
             return ExecutionRecord(
                 kind="expired", reason="下一根不可卖出，开仓意图过期", instrument_key=key
             )
@@ -882,6 +903,7 @@ def _execute_close_intent(
     *,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
+    tradability: Tradability,
 ) -> ExecutionRecord:
     lot = next((item for item in state.lots if item.lot_id == intent.lot_id), None)
     if lot is None:
@@ -934,7 +956,7 @@ def _execute_close_intent(
     # 开仓费用在开仓时已从可用资金扣除，平仓只按比例结转批次成本进入已实现盈亏，
     # 不重复扣减现金；空头按所平数量释放对应冻结抵押。
     if lot.direction is Direction.LONG:
-        if not bar.sellable:
+        if not _can_sell(tradability, lot.instrument_key, bar.ts):
             return ExecutionRecord(
                 kind="expired",
                 reason="下一根不可卖出，平仓意图过期",
@@ -945,7 +967,7 @@ def _execute_close_intent(
         gross_pnl = (exit_price - lot.entry_price) * Decimal(qty)
         state.available_funds += exit_price * Decimal(qty) - close_fee
     else:
-        if not bar.buyable:
+        if not _can_buy(tradability, lot.instrument_key, bar.ts):
             return ExecutionRecord(
                 kind="expired",
                 reason="下一根不可买入，平仓意图过期",
@@ -986,6 +1008,7 @@ def _execute_action(
     decision_closes: Mapping[str, Decimal],
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
+    tradability: Tradability,
 ) -> list[ExecutionRecord]:
     records: list[ExecutionRecord] = []
     for intent in action.closes:
@@ -995,6 +1018,7 @@ def _execute_action(
                 intent,
                 current_bars=current_bars,
                 specs=specs,
+                tradability=tradability,
             )
         )
     for open_intent in action.opens:
@@ -1005,6 +1029,7 @@ def _execute_action(
                 decision_closes=decision_closes,
                 current_bars=current_bars,
                 specs=specs,
+                tradability=tradability,
             )
         )
     return records
@@ -1065,6 +1090,7 @@ def _trigger_opening_gap_stops(
     *,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
+    tradability: Tradability,
 ) -> list[ExecutionRecord]:
     """在应用调止损后、执行排队平仓与开仓前处理已有批次的开盘跳空止损。"""
     records: list[ExecutionRecord] = []
@@ -1074,10 +1100,15 @@ def _trigger_opening_gap_stops(
             continue
         spec = specs[lot.instrument_key]
         if lot.direction is Direction.LONG:
-            if not bar.sellable or bar.open > lot.current_stop:
+            if not _can_sell(tradability, lot.instrument_key, bar.ts):
                 continue
-        elif not bar.buyable or bar.open < lot.current_stop:
-            continue
+            if bar.open > lot.current_stop:
+                continue
+        else:
+            if not _can_buy(tradability, lot.instrument_key, bar.ts):
+                continue
+            if bar.open < lot.current_stop:
+                continue
         records.append(
             _settle_protective_exit(
                 state,
@@ -1095,6 +1126,7 @@ def _trigger_intraday_protective_stops(
     *,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
+    tradability: Tradability,
 ) -> list[ExecutionRecord]:
     """用当根高低价对全部仍在场批次（含本根新开批次）检查盘中保护性止损。"""
     records: list[ExecutionRecord] = []
@@ -1104,11 +1136,15 @@ def _trigger_intraday_protective_stops(
             continue
         spec = specs[lot.instrument_key]
         if lot.direction is Direction.LONG:
-            if not bar.sellable or bar.low > lot.current_stop:
+            if not _can_sell(tradability, lot.instrument_key, bar.ts):
+                continue
+            if bar.low > lot.current_stop:
                 continue
             reason = "最低价触及保护性止损"
         else:
-            if not bar.buyable or bar.high < lot.current_stop:
+            if not _can_buy(tradability, lot.instrument_key, bar.ts):
+                continue
+            if bar.high < lot.current_stop:
                 continue
             reason = "最高价触及保护性止损"
         records.append(
@@ -1130,6 +1166,7 @@ def run_backtest(
     instrument_spec: InstrumentSpec | Mapping[str, InstrumentSpec] | Iterable[InstrumentSpec],
     lookback_bars: int,
     policy: Policy,
+    tradability: Tradability,
 ) -> BacktestResult:
     """同步、纯内存地按统一决策时钟逐根推进回测并返回最终 Observation 与运行记录。
 
@@ -1140,12 +1177,15 @@ def run_backtest(
         ``instrument_key`` 索引的映射或规格序列
     :param lookback_bars: 每个标的各自的滚动观察窗口长度，正整数
     :param policy: 无状态 ``Policy``；只在仍有下一个决策时刻时接收 Observation
+    :param tradability: 显式提供的环境可交易性判定；引擎不把 ``AlwaysTradable``
+        当作缺省回退
     :raises ValueError: 任何输入契约错误都在推进状态前被拒绝
     """
     capital = _require_decimal(initial_capital, "initial_capital", non_negative=True)
     _require_positive_int(lookback_bars, "lookback_bars")
     if not callable(policy):
         raise ValueError(f"policy 必须可调用：{policy!r}")
+    checked_tradability = _validate_tradability(tradability)
 
     multi = isinstance(bars, Mapping)
     specs = _resolve_instrument_specs(instrument_spec, multi=multi)
@@ -1220,6 +1260,7 @@ def run_backtest(
                 state,
                 current_bars=current_bars,
                 specs=specs,
+                tradability=checked_tradability,
             )
         )
         if pending_action is not None and _action_has_intents(pending_action):
@@ -1230,6 +1271,7 @@ def run_backtest(
                     decision_closes=pending_closes,
                     current_bars=current_bars,
                     specs=specs,
+                    tradability=checked_tradability,
                 )
             )
         # 盘中止损在开平仓之后检查全部仍在场批次，包含本根新开批次。
@@ -1238,6 +1280,7 @@ def run_backtest(
                 state,
                 current_bars=current_bars,
                 specs=specs,
+                tradability=checked_tradability,
             )
         )
         executions.extend(bar_records)

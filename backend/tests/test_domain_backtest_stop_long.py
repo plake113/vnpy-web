@@ -17,13 +17,14 @@ import pytest
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
-    InstrumentSpec,
     Observation,
     Open,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -50,8 +51,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("99"),
         "close": Decimal("100"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -88,6 +88,7 @@ def run(
     capital: Decimal = Decimal("100000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -95,6 +96,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -297,7 +299,6 @@ def test_unsellable_bar_waits_and_next_sellable_bar_uses_its_own_prices() -> Non
             high=Decimal("91"),
             low=Decimal("89"),
             close=Decimal("90"),
-            sellable=False,
         ),
         make_bar(
             3,
@@ -305,13 +306,17 @@ def test_unsellable_bar_waits_and_next_sellable_bar_uses_its_own_prices() -> Non
             high=Decimal("100"),
             low=Decimal("97"),
             close=Decimal("98"),
-            sellable=True,
         ),
     ]
     spec = make_spec(slippage=Decimal("0.5"), fee_per_unit=Decimal("2"))
     policy = ScriptedPolicy({0: open_action(Decimal("98"))})
 
-    result = run(bars, spec=spec, policy=policy)
+    result = run(
+        bars,
+        spec=spec,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (True, False)}),
+    )
 
     # bar2 不可卖：即使开盘与最低都穿过止损也不成交，批次与当前止损保持。
     bar2_observation = policy.observations[2]

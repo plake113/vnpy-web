@@ -19,11 +19,11 @@ import pytest
 
 from app.domain.backtest import run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec
 from app.domain.stop_loss import initial_stop_price, trailing_stop_price
 from app.domain.strategy import (
     Action,
     Bar,
-    InstrumentSpec,
     Observation,
     Open,
     StopUpdate,
@@ -62,8 +62,7 @@ def make_bar(
         low=low,
         close=close,
         volume=Decimal("1000"),
-        buyable=True,
-        sellable=True,
+        amount=Decimal("100000"),
     )
 
 
@@ -76,8 +75,7 @@ def mirror_bar(bar: Bar) -> Bar:
         low=MIRROR_AXIS - bar.high,
         close=MIRROR_AXIS - bar.close,
         volume=bar.volume,
-        buyable=bar.buyable,
-        sellable=bar.sellable,
+        amount=bar.amount,
     )
 
 
@@ -192,6 +190,7 @@ def test_helper_policy_end_to_end_stop_lifecycle(
         instrument_spec=spec,
         lookback_bars=5,
         policy=policy,
+        tradability=AlwaysTradable(),
     )
 
     is_long = direction is Direction.LONG
@@ -347,6 +346,7 @@ def test_policy_with_direct_absolute_stop_works_without_helpers() -> None:
         instrument_spec=spec,
         lookback_bars=5,
         policy=policy,
+        tradability=AlwaysTradable(),
     )
 
     # bar0 只有一根 bar，ATR14 为空且 helper 无法给出初始止损；环境仍接受并保存

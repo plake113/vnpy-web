@@ -1,6 +1,7 @@
-"""v1 策略契约：只读观察、批次级意图与 ``Policy`` 协议。
+"""策略可见契约（V2）：只读观察、批次级意图与 ``Policy`` 协议。
 
-这一层只包含纯领域值对象，不依赖 FastAPI、SQLAlchemy、异步事件总线或交易 OMS：
+这一层只包含策略可见的纯领域值对象，不依赖 FastAPI、SQLAlchemy、异步事件总线、
+交易 OMS 或环境侧的交易规格／可交易性：
 
 - 策略（:class:`Policy`）是无状态可调用对象，只接收截至决策时刻的只读
   :class:`Observation`，返回一次 :class:`Action`；
@@ -28,7 +29,6 @@ __all__ = [
     "Close",
     "ExecutionRecord",
     "FeatureWindow",
-    "InstrumentSpec",
     "LotView",
     "MONTHLY_RISK_LIMIT_RATIO",
     "Observation",
@@ -46,28 +46,11 @@ MONTHLY_RISK_LIMIT_RATIO = Decimal("0.06")
 
 
 @dataclass(frozen=True, slots=True)
-class InstrumentSpec:
-    """回测用的品种交易规格（显式提供，不设隐藏默认值）。
-
-    :param instrument_key: 跨交易所合约键，如 ``rb2410.XSGE``
-    :param price_tick: 最小价格变动，正数
-    :param min_trade_unit: 最小交易单位（数量取整粒度），正整数
-    :param slippage: 每次成交的方向不利滑点（每单位价格），非负
-    :param fee_per_unit: 每单位成交数量收取的费用，非负
-    """
-
-    instrument_key: str
-    price_tick: Decimal
-    min_trade_unit: int
-    slippage: Decimal
-    fee_per_unit: Decimal
-
-
-@dataclass(frozen=True, slots=True)
 class Bar:
-    """已收盘 K 线；``ts`` 是该 bar 的收盘时刻（带时区）。
+    """已收盘 K 线：带时区收盘时刻 ``ts`` 与 OHLCVA。
 
-    ``buyable`` / ``sellable`` 必须由数据显式给出，环境不从 OHLC 或成交量推断。
+    :param ts: 该 bar 的收盘时刻（带时区）
+    :param amount: 成交额，非负 ``Decimal``，必须由数据显式给出
     """
 
     ts: datetime
@@ -76,13 +59,12 @@ class Bar:
     low: Decimal
     close: Decimal
     volume: Decimal
-    buyable: bool
-    sellable: bool
+    amount: Decimal
 
 
 @dataclass(frozen=True, slots=True)
 class FeatureWindow:
-    """某个标的在决策时刻可见的特征窗口。
+    """某个标的在决策时刻可见的特征窗口（每根 bar 只含时间与 OHLCVA）。
 
     :param bars: 时间升序的已收盘 bar，最后一项是当根 ``as_of`` bar
     :param atr14: 按完整可见历史算出的 Wilder ATR(14) 标量；预热不足或不可得时为空

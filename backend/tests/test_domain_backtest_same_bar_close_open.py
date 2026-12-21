@@ -16,15 +16,16 @@ from typing import Any
 
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import (
     Action,
     Bar,
     Close,
-    InstrumentSpec,
     Observation,
     Open,
     StopUpdate,
 )
+from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -51,8 +52,7 @@ def make_bar(index: int = 0, **overrides: Any) -> Bar:
         "low": Decimal("10"),
         "close": Decimal("10"),
         "volume": Decimal("1000"),
-        "buyable": True,
-        "sellable": True,
+        "amount": Decimal("100000"),
     }
     values.update(overrides)
     return Bar(**values)
@@ -78,6 +78,7 @@ def run(
     capital: Decimal = Decimal("1000"),
     lookback_bars: int = 5,
     policy: Any = None,
+    tradability: Tradability | None = None,
 ) -> BacktestResult:
     return run_backtest(
         initial_capital=capital,
@@ -85,6 +86,7 @@ def run(
         instrument_spec=make_spec() if spec is None else spec,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
+        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -345,8 +347,6 @@ def test_expired_close_does_not_release_resources_to_same_bar_open() -> None:
             high=Decimal("10.1"),
             low=Decimal("9.9"),
             close=Decimal("10"),
-            buyable=True,
-            sellable=False,
         ),
     ]
     policy = ScriptedPolicy(
@@ -359,7 +359,11 @@ def test_expired_close_does_not_release_resources_to_same_bar_open() -> None:
         }
     )
 
-    result = run(bars, policy=policy)
+    result = run(
+        bars,
+        policy=policy,
+        tradability=ScriptedTradability(by_time={bars[2].ts: (True, False)}),
+    )
 
     # bar1 开多 100 单位 @10 后可用资金 0、风险占用 10。
     # bar2 可买不可卖：批次 1 的平仓意图过期而不是成交，因此 0 可用资金与
