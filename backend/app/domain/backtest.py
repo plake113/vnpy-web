@@ -83,6 +83,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from enum import StrEnum
 from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
@@ -118,8 +119,10 @@ __all__ = [
     "Action",
     "BacktestEnvironment",
     "BacktestResult",
+    "ClosedTrade",
     "DailySnapshot",
     "TradingCalendar",
+    "TradeOutcome",
     "Bar",
     "Close",
     "ExecutionEvent",
@@ -217,17 +220,62 @@ class ExecutionEvent:
         )
 
 
+class TradeOutcome(StrEnum):
+    """平仓交易的净盈亏分类：严格按已实现净盈亏与 0 比较。"""
+
+    WIN = "WIN"
+    LOSS = "LOSS"
+    BREAKEVEN = "BREAKEVEN"
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedTrade:
+    """由一次平仓成交派生的独立平仓交易明细。
+
+    每次 ``close`` 或 ``stop_loss`` 成交各形成一条；同一批次多次部分平仓各占一行
+    并共享 ``lot_id``。金额口径与执行账本、账户已实现权益一致：
+
+    :param entry_time: 原批次入场成交所属会话的收盘时刻
+    :param entry_price: 原批次入场成交价（已含不利滑点）
+    :param exit_time: 本次出场成交所属会话的收盘时刻
+    :param exit_price: 本次出场成交价（已含不利滑点）
+    :param allocated_open_fee: 本次平仓按比例结转的原批次开仓费用
+    :param close_fee: 本次平仓费用
+    :param realized_pnl: 已实现净盈亏＝方向价差 − 分摊开仓费 − 平仓费
+    :param outcome: 净盈亏分类：>0 盈利、<0 亏损、=0 保本
+    :param holding_sessions: 出场会话序号 − 入场会话序号（同会话为 0）
+    :param holding_calendar_days: 出场时刻 − 入场时刻的整自然日数（同会话为 0）
+    """
+
+    lot_id: int
+    instrument_key: str
+    direction: Direction
+    entry_time: datetime
+    entry_price: Decimal
+    exit_time: datetime
+    exit_price: Decimal
+    qty: int
+    allocated_open_fee: Decimal
+    close_fee: Decimal
+    realized_pnl: Decimal
+    outcome: TradeOutcome
+    holding_sessions: int
+    holding_calendar_days: int
+
+
 @dataclass(frozen=True, slots=True)
 class BacktestResult:
-    """一次运行的结果：最终 Observation、执行事件账本与逐日收盘快照。"""
+    """一次运行的结果：最终 Observation、执行事件账本、逐日收盘快照与平仓交易明细。"""
 
     final_observation: Observation
     execution_ledger: tuple[ExecutionEvent, ...] = ()
     snapshots: tuple[DailySnapshot, ...] = ()
+    trades: tuple[ClosedTrade, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "execution_ledger", tuple(self.execution_ledger))
         object.__setattr__(self, "snapshots", tuple(self.snapshots))
+        object.__setattr__(self, "trades", tuple(self.trades))
 
     @property
     def observation(self) -> Observation:
@@ -495,6 +543,7 @@ class _Lot:
     favorable_extreme: Decimal
     open_fee_total: Decimal
     open_fee: Decimal
+    entry_session_index: int
 
     def view(self) -> LotView:
         return LotView(
@@ -538,6 +587,7 @@ class _RunState:
     lots: list[_Lot] = field(default_factory=list)
     next_lot_id: int = 1
     ended_instruments: dict[int, str] = field(default_factory=dict)
+    trades: list[ClosedTrade] = field(default_factory=list)
 
     def reset_month(self, month: tuple[int, int]) -> None:
         """月界重置：按当时累计已实现权益重设基准与月限，并清零当月已实现亏损。"""
@@ -572,6 +622,45 @@ class _RunState:
             month_realized_loss=self.month_realized_loss,
             month_reserved_risk=self.month_reserved_risk(),
         )
+
+
+def _trade_outcome(realized_pnl: Decimal) -> TradeOutcome:
+    """净盈亏严格大于/小于/等于零对应盈利/亏损/保本。"""
+    if realized_pnl > 0:
+        return TradeOutcome.WIN
+    if realized_pnl < 0:
+        return TradeOutcome.LOSS
+    return TradeOutcome.BREAKEVEN
+
+
+def _closed_trade(
+    *,
+    lot: _Lot,
+    exit_time: datetime,
+    session_index: int,
+    exit_price: Decimal,
+    qty: int,
+    allocated_open_fee: Decimal,
+    close_fee: Decimal,
+    realized_pnl: Decimal,
+) -> ClosedTrade:
+    """由原批次状态与本次平仓成交构造一条平仓交易明细。"""
+    return ClosedTrade(
+        lot_id=lot.lot_id,
+        instrument_key=lot.instrument_key,
+        direction=lot.direction,
+        entry_time=lot.entry_time,
+        entry_price=lot.entry_price,
+        exit_time=exit_time,
+        exit_price=exit_price,
+        qty=qty,
+        allocated_open_fee=allocated_open_fee,
+        close_fee=close_fee,
+        realized_pnl=realized_pnl,
+        outcome=_trade_outcome(realized_pnl),
+        holding_sessions=session_index - lot.entry_session_index,
+        holding_calendar_days=(exit_time - lot.entry_time).days,
+    )
 
 
 def _action_has_intents(action: Action) -> bool:
@@ -744,6 +833,7 @@ def _execute_open_intent(
     state: _RunState,
     intent: Open,
     *,
+    session_index: int,
     decision_closes: Mapping[str, Decimal],
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
@@ -853,6 +943,7 @@ def _execute_open_intent(
             favorable_extreme=favorable_extreme,
             open_fee_total=fee,
             open_fee=fee,
+            entry_session_index=session_index,
         )
     )
     return ExecutionRecord(
@@ -974,6 +1065,7 @@ def _execute_close_intent(
     state: _RunState,
     intent: Close,
     *,
+    session_index: int,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
     tradability: Tradability,
@@ -1056,6 +1148,18 @@ def _execute_close_intent(
     allocated_open_fee = _allocate_open_fee(lot, qty, full=full)
     realized_pnl = gross_pnl - allocated_open_fee - close_fee
     _record_realized_pnl(state, realized_pnl)
+    state.trades.append(
+        _closed_trade(
+            lot=lot,
+            exit_time=bar.ts,
+            session_index=session_index,
+            exit_price=exit_price,
+            qty=qty,
+            allocated_open_fee=allocated_open_fee,
+            close_fee=close_fee,
+            realized_pnl=realized_pnl,
+        )
+    )
     if full:
         state.lots.remove(lot)
         state.mark_ended(lot)
@@ -1078,6 +1182,7 @@ def _execute_action(
     state: _RunState,
     action: Action,
     *,
+    session_index: int,
     decision_closes: Mapping[str, Decimal],
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
@@ -1089,6 +1194,7 @@ def _execute_action(
             _execute_close_intent(
                 state,
                 intent,
+                session_index=session_index,
                 current_bars=current_bars,
                 specs=specs,
                 tradability=tradability,
@@ -1099,6 +1205,7 @@ def _execute_action(
             _execute_open_intent(
                 state,
                 open_intent,
+                session_index=session_index,
                 decision_closes=decision_closes,
                 current_bars=current_bars,
                 specs=specs,
@@ -1125,6 +1232,8 @@ def _settle_protective_exit(
     lot: _Lot,
     spec: InstrumentSpec,
     *,
+    exit_time: datetime,
+    session_index: int,
     trigger_price: Decimal,
     reason: str,
 ) -> ExecutionRecord:
@@ -1142,8 +1251,21 @@ def _settle_protective_exit(
         state.available_funds += (
             lot.entry_price * Decimal(qty) + gross_pnl - close_fee
         )
-    realized_pnl = gross_pnl - lot.open_fee - close_fee
+    allocated_open_fee = lot.open_fee
+    realized_pnl = gross_pnl - allocated_open_fee - close_fee
     _record_realized_pnl(state, realized_pnl)
+    state.trades.append(
+        _closed_trade(
+            lot=lot,
+            exit_time=exit_time,
+            session_index=session_index,
+            exit_price=exit_price,
+            qty=qty,
+            allocated_open_fee=allocated_open_fee,
+            close_fee=close_fee,
+            realized_pnl=realized_pnl,
+        )
+    )
     state.lots.remove(lot)
     state.mark_ended(lot)
     return ExecutionRecord(
@@ -1161,6 +1283,7 @@ def _settle_protective_exit(
 def _trigger_opening_gap_stops(
     state: _RunState,
     *,
+    session_index: int,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
     tradability: Tradability,
@@ -1187,6 +1310,8 @@ def _trigger_opening_gap_stops(
                 state,
                 lot,
                 spec,
+                exit_time=bar.ts,
+                session_index=session_index,
                 trigger_price=bar.open,
                 reason="开盘跳空触发保护性止损",
             )
@@ -1197,6 +1322,7 @@ def _trigger_opening_gap_stops(
 def _trigger_intraday_protective_stops(
     state: _RunState,
     *,
+    session_index: int,
     current_bars: Mapping[str, Bar],
     specs: Mapping[str, InstrumentSpec],
     tradability: Tradability,
@@ -1225,6 +1351,8 @@ def _trigger_intraday_protective_stops(
                 state,
                 lot,
                 spec,
+                exit_time=bar.ts,
+                session_index=session_index,
                 trigger_price=lot.current_stop,
                 reason=reason,
             )
@@ -1350,6 +1478,7 @@ def run_backtest(
         bar_records.extend(
             _trigger_opening_gap_stops(
                 state,
+                session_index=step,
                 current_bars=current_bars,
                 specs=specs,
                 tradability=checked_tradability,
@@ -1360,6 +1489,7 @@ def run_backtest(
                 _execute_action(
                     state,
                     pending_action,
+                    session_index=step,
                     decision_closes=pending_closes,
                     current_bars=current_bars,
                     specs=specs,
@@ -1370,6 +1500,7 @@ def run_backtest(
         bar_records.extend(
             _trigger_intraday_protective_stops(
                 state,
+                session_index=step,
                 current_bars=current_bars,
                 specs=specs,
                 tradability=checked_tradability,
@@ -1451,4 +1582,5 @@ def run_backtest(
         final_observation=final_observation,
         execution_ledger=tuple(ledger),
         snapshots=tuple(snapshots),
+        trades=tuple(state.trades),
     )
