@@ -122,6 +122,7 @@ __all__ = [
     "TradingCalendar",
     "Bar",
     "Close",
+    "ExecutionEvent",
     "ExecutionRecord",
     "FeatureWindow",
     "LotReport",
@@ -175,21 +176,68 @@ class DailySnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionEvent:
+    """全运行执行事件账本的一条记录。
+
+    保留 :class:`ExecutionRecord` 的全部执行语义字段，并补充：
+
+    :param seq: 运行内从 1 起严格递增、唯一且按真实发生顺序排序的序号
+    :param session_ts: 事件所属交易日会话时间戳（该 bar 的收盘时刻）；在下一根
+        才报告的整批拒绝挂在报告发生的会话，而不是产出动作的会话
+    """
+
+    seq: int
+    session_ts: datetime
+    kind: str
+    reason: str | None = None
+    instrument_key: str | None = None
+    lot_id: int | None = None
+    price: Decimal | None = None
+    qty: int | None = None
+    fee: Decimal | None = None
+    realized_pnl: Decimal | None = None
+
+    @property
+    def quantity(self) -> int | None:
+        """成交数量的别名（与 ``qty`` 等价）。"""
+        return self.qty
+
+    @property
+    def record(self) -> ExecutionRecord:
+        """去掉账本定位信息后的原执行记录。"""
+        return ExecutionRecord(
+            kind=self.kind,
+            reason=self.reason,
+            instrument_key=self.instrument_key,
+            lot_id=self.lot_id,
+            price=self.price,
+            qty=self.qty,
+            fee=self.fee,
+            realized_pnl=self.realized_pnl,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestResult:
-    """一次运行的结果：最终 Observation、执行记录与逐日收盘快照。"""
+    """一次运行的结果：最终 Observation、执行事件账本与逐日收盘快照。"""
 
     final_observation: Observation
-    executions: tuple[ExecutionRecord, ...] = ()
+    execution_ledger: tuple[ExecutionEvent, ...] = ()
     snapshots: tuple[DailySnapshot, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "executions", tuple(self.executions))
+        object.__setattr__(self, "execution_ledger", tuple(self.execution_ledger))
         object.__setattr__(self, "snapshots", tuple(self.snapshots))
 
     @property
     def observation(self) -> Observation:
         """最终 Observation 的别名。"""
         return self.final_observation
+
+    @property
+    def executions(self) -> tuple[ExecutionRecord, ...]:
+        """账本中全部执行记录的只读投影（保留既有访问方式）。"""
+        return tuple(event.record for event in self.execution_ledger)
 
 
 def _require_decimal(
@@ -1253,7 +1301,7 @@ def run_backtest(
     )
 
     final_observation: Observation | None = None
-    executions: list[ExecutionRecord] = []
+    ledger: list[ExecutionEvent] = []
     snapshots: list[DailySnapshot] = []
     histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
     atr_history: dict[str, tuple[list[float], list[float], list[float]]] = {
@@ -1327,7 +1375,21 @@ def run_backtest(
                 tradability=checked_tradability,
             )
         )
-        executions.extend(bar_records)
+        for record in bar_records:
+            ledger.append(
+                ExecutionEvent(
+                    seq=len(ledger) + 1,
+                    session_ts=as_of,
+                    kind=record.kind,
+                    reason=record.reason,
+                    instrument_key=record.instrument_key,
+                    lot_id=record.lot_id,
+                    price=record.price,
+                    qty=record.qty,
+                    fee=record.fee,
+                    realized_pnl=record.realized_pnl,
+                )
+            )
         last_execution: tuple[ExecutionRecord, ...] | None = (
             tuple(bar_records) if bar_records else None
         )
@@ -1387,6 +1449,6 @@ def run_backtest(
         raise ValueError("bars 不能为空")
     return BacktestResult(
         final_observation=final_observation,
-        executions=tuple(executions),
+        execution_ledger=tuple(ledger),
         snapshots=tuple(snapshots),
     )
