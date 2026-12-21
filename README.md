@@ -8,10 +8,12 @@
 现阶段 AI 只用于研究辅助，守卫由人承担。
 
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
-OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；前端只有空白模板；
-策略契约与 v1 纯内存回测核心及初始 / 跟踪止损 helper 已在领域层落地（尚未接入 API、
-数据库、行情库或网关）；纸面 / 回放网关尚未开始。
-协作约定见 [AGENTS.md](AGENTS.md)。
+OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
+真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
+`python -m app.cli.backtest run|show`（单标的日线首版，结果只落文件，不接 API / 数据库 /
+页面 / 调度）；前端只有空白模板；纸面 / 回放网关尚未开始。
+回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
+术语见 [GLOSSARY.md](GLOSSARY.md)，协作约定见 [AGENTS.md](AGENTS.md)。
 
 ## 特性
 
@@ -19,9 +21,11 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 - **统一契约**：分页响应 `Page<T>`、错误响应 `{ error: { code, message, details }, request_id }`；
 - **可观测性**：请求级 `request_id`、访问日志、`X-Request-ID` / `X-Process-Time` 响应头、JSON 日志开关；
 - **数据库**：SQLAlchemy 2.0 异步会话 + `backend/schema.sql`（当前结构的唯一事实）；默认 PostgreSQL，SQLite 作为可选本地轻量模式（通过 `DATABASE_URL` 切换）；
-- **策略契约与回测**：领域层只读 `Observation` / `Action` / `Policy` 契约、同步纯内存批次级
-  回测核心（2% 单笔预算、6% 月度额度、多空现金账与保护性止损）以及初始 / 跟踪止损纯函数
-  helper；不依赖 FastAPI、SQLAlchemy 或行情库；
+- **回测 V2**：唯一回测引擎在领域层原地升级（无状态 `Observation` / `Action` / `Policy`，
+  环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
+  多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
+  六文件结果包（临时目录原子发布、不覆盖）、A–E 指标，以及
+  `python -m app.cli.backtest run|show`；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -34,15 +38,18 @@ vnpy/                            # 仓库根目录
 ├── docker-compose.yml           # db + backend + frontend
 ├── README.md                    # 使用说明
 ├── AGENTS.md                    # 项目定位与协作约定
+├── GLOSSARY.md                  # 领域术语
 ├── MIGRATION.md                 # 历史迁移台账（已归档，不再维护）
 ├── docs/
+│   ├── adr/                     # 决策记录（0001–0005）
+│   ├── design/                  # 设计文档（含回测 V2 设计与指标口径）
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
 │   ├── schema.sql               # 当前数据库结构（唯一事实）
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局与时间迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -50,13 +57,13 @@ vnpy/                            # 仓库根目录
 │   │   │       ├── router.py
 │   │   │       └── endpoints/   # health.py、items.py、market.py、trading.py
 │   │   ├── core/                # config / database / logging / exceptions / events（异步事件总线）
-│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators/strategy/backtest/stop_loss）
+│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators/strategy/environment/backtest/stop_loss/smoke_strategy）
 │   │   ├── integrations/        # 网关 / 数据源异步端口（gateway.py、datafeed.py）
 │   │   ├── middleware/          # request_context.py
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、item.py、trading/（OMS、运行时、持久化、查询）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、结果包、发布、指标、只读查看）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -276,6 +283,78 @@ python -m app.cli.market_store merge --month 2026-09
 - **概览来自 `_meta`**：`month=YYYY-MM.json` 是数据集生成时写好的统计，日线概览用
   Parquet 元数据现算（`d` 没有月份文件）。
 
+## 回测 V2（真实日线 + 文件结果包 + CLI）
+
+回测 V2 是当前唯一的回测实现，直接在 v1 领域实现上原地升级，不保留并行 v1 引擎或兼容开关。
+首版交付的是**单标的日线**：真实日线从 `MarketStore` 读取，以 `000300.XSHG` 日线作为参考
+交易日历校验请求区间和候选品种逐会话完整性；交易规格由 `instruments` 元数据与显式参数组装
+（缺失即报错，不默认手数、费用、滑点或最小变动）；可交易性只显式使用 `AlwaysTradable`
+overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
+
+完整契约、事件顺序、结果 schema 与 A–E 全部指标公式见
+[回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，取舍见
+[ADR-0005](docs/adr/0005-回测V2首交付文件结果包与CLI.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
+
+### 前置条件
+
+- 行情库为 `schema_version: 2`，含目标标的的 `d` 日线和参考日历标的 `000300.XSHG` 日线
+  （默认 `MARKET_ROOT`，可用 `--market-root` 覆盖）；
+- 目标标的区间两端是参考日历会话（`Asia/Shanghai` 本地日期、两端包含），区间内该标的自首个
+  有效会话起到区间末逐会话有且仅有一根日线；平台不补行、不换标的、不做标的筛选；
+- 后端数据库可连接以读取 `instruments` 元数据（`tick_size` / `lot_size` / `currency`）；
+  无法映射币种时 manifest 记 `null` 与原因。
+
+### 运行与查看
+
+```bash
+cd backend
+
+# 真实日线冒烟（参数示例；所有影响结果的输入都必须显式给出，0 也必须显式传入）
+python -m app.cli.backtest run \
+    --instrument-key 600000.XSHG \
+    --start-date 2024-01-02 --end-date 2024-01-18 \
+    --initial-capital 100000 --lookback-bars 15 \
+    --risk-free-rate-annual 0.015 \
+    --min-trade-unit 100 --slippage 0.001 --fee-per-unit 0.0003 \
+    --output-root data/backtest-results
+
+# 只读查看已发布结果（不访问行情库，不重算指标）
+python -m app.cli.backtest show data/backtest-results/<结果目录>
+```
+
+- `run` 使用内置 `smoke-long` 冒烟多头策略（`smoke-long` / `1`），只用于产生成交验证链路，
+  **不是可盈利策略**；平台不预选代码、区间或参数。
+- `--price-tick` 可省略，省略时从 `instruments.tick_size` 读取；其余规格
+  （`--min-trade-unit`、`--slippage`、`--fee-per-unit`）与 `--risk-free-rate-annual` 均必须显式。
+- 任一步失败返回非零退出码并打印可读错误，不留下最终结果目录或半成品。
+- 结果发布到 `--output-root` 下唯一新目录（`YYYYMMDDTHHMMSSZ-<slug>-<hash8>[-attempt]`），
+  先写隐藏临时目录再以不覆盖语义原子改名；已有结果永不覆盖。
+- 成功摘要包含实际首末区间、初始/期末净值、交易/成交笔数、指标状态与结果目录路径。
+
+### 结果包与指标
+
+每个结果目录固定包含六个文件，schema 版本为 `1`、口径版本 `formula_version = "1"`、
+引擎标识 `backtest-v2` / `1`：
+
+```text
+manifest.json      运行输入、策略/引擎/口径版本、规格来源、数据快照 ID、未执行验证
+daily.jsonl        逐交易日账户、盯市净值、双曲线回撤与敞口
+positions.jsonl    逐交易日每个在场批次的明细
+executions.jsonl   完整执行事件账本（含跳过、过期、拒绝、调止损等非成交事件）
+trades.jsonl       逐笔平仓交易（含费用、净盈亏、持仓跨度）
+metrics.json       A–E 指标、单位、无定义原因、不适用/未执行项与明细结构
+```
+
+`metrics.json` 中 A–E 共 72 个指标只从落盘的 `trades.jsonl` / `daily.jsonl` 派生：A 基础交易
+统计与已平仓盈亏、B 账户收益/复利年化/实际月度与双曲线回撤及补偿比率、C 利润集中度/连续
+盈亏/持仓周期/去离群辅助/月历季节桶、D 日频风险调整指标与日度分布、E 仓位/时间/占用。收益率与
+比率统一用小数形式（`0.05` = 5%），派生值 `ROUND_HALF_UP` 保留 10 位小数；无定义输出 `null`
+并在 `unavailable` 记原因，不适用或未执行项列在 `inapplicable`；**只给值与口径，不做自动合格
+或淘汰判断**。`show` 只做 schema/一致性校验并打印摘要。
+
+范围边界：结果不写数据库、无 HTTP API、无前端页面、无任务队列或调度；纸面 / 回放、OMS、
+真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
+
 ## API 约定
 
 - 所有业务接口位于 `/api/v1` 下；
@@ -342,8 +421,8 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- 纸面 / 回放网关，以及策略契约 / 回测核心与 API、数据库、行情库、OMS 的集成
-  （v1 纯领域回测核心与止损 helper 已落地）；
+- 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果 API、数据库表、前端页面与任务调度
+  （当前已交付真实日线、文件结果包与 CLI）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

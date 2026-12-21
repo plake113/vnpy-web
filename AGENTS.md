@@ -33,9 +33,12 @@
   领域对象、网关 / 数据源端口、OMS 与交易运行时、Parquet 行情库（DuckDB）、
   交易 / 行情 API、历史数据导入 CLI、测试与 Docker；
 - 前端只有空白模板与最小数据层，等待重新设计；
-- 策略契约与 v1 纯内存回测核心、初始 / 跟踪止损 helper 已在领域层落地
-  （`domain/strategy.py`、`domain/backtest.py`、`domain/stop_loss.py`）；
-  尚未接入 API、数据库、行情库或 OMS，纸面 / 回放网关尚未开始；
+- 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
+  可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
+  版本化六文件结果包（原子发布、不覆盖）与 A–E 指标，入口为
+  `python -m app.cli.backtest run|show`；口径见
+  `docs/design/2026-12-21-回测V2设计与指标口径.md`。首版只交付单标的日线文件结果包与 CLI，
+  尚未接入结果 API、数据库、前端页面或任务调度，纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
@@ -46,8 +49,8 @@
 ```text
 backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
-├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入
-├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口
+├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show
+├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标与只读查看
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
 ├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务
@@ -72,8 +75,8 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-文档现状：根目录 README / AGENTS；`docs/agents/`（协作约定）、`docs/design/`（设计）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
-新的重大取舍先写一条决策记录（目录按需重建）。
+文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0005）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+新的重大取舍先写一条 `docs/adr/` 决策记录并同步相关设计与术语。
 
 ## 3. 后端约定
 
@@ -138,6 +141,8 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 cd backend
 .venv/Scripts/python -m app.cli.db                 # 按 schema.sql 建表（幂等）
 .venv/Scripts/python -m app.cli.market_store merge --month 2026-09 --dry-run  # delta 合并
+.venv/Scripts/python -m app.cli.backtest run --help   # 真实日线回测（参数全部显式；见 README）
+.venv/Scripts/python -m app.cli.backtest show <结果目录> # 只读查看结果包
 .venv/Scripts/python scripts/build_meta.py         # 重算行情库 _meta（几秒）
 .venv/Scripts/python scripts/gen_schema.py --check # schema.sql 与模型是否一致
 .venv/Scripts/uvicorn.exe app.main:app --reload     # http://127.0.0.1:8000/docs
@@ -205,4 +210,4 @@ The five canonical triage roles keep their default label strings. See [docs/agen
 
 ### Domain docs
 
-single-context: 全仓共用一份根目录 `GLOSSARY.md`，决策记录放 `docs/adr/`；两者都按需创建（当前未建立）。 See [docs/agents/domain.md](docs/agents/domain.md).
+single-context: 全仓共用一份根目录 `GLOSSARY.md`，决策记录放 `docs/adr/`；两者均已建立。 See [docs/agents/domain.md](docs/agents/domain.md).
