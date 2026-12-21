@@ -513,8 +513,15 @@ def _manifest_payload(
 
 def _metrics_payload(
     trade_records: Sequence[Mapping[str, Any]],
+    daily_records: Sequence[Mapping[str, Any]],
+    *,
+    instrument_key: str,
 ) -> dict[str, Any]:
-    content = build_metrics_content(trades=trade_records)
+    content = build_metrics_content(
+        trades=trade_records,
+        daily=daily_records,
+        instrument_key=instrument_key,
+    )
     return {
         "schema": METRICS_SCHEMA,
         "schema_version": RESULT_SCHEMA_VERSION,
@@ -633,7 +640,11 @@ def build_result_package(
         created_at=checked_created_at,
         record_counts=record_counts,
     )
-    metrics = _metrics_payload(trade_records)
+    metrics = _metrics_payload(
+        trade_records,
+        daily_records,
+        instrument_key=context.instrument_key,
+    )
     files = {
         MANIFEST_FILENAME: _dump_json(manifest),
         DAILY_FILENAME: _dump_jsonl(daily_records),

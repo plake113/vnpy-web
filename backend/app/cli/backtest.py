@@ -61,9 +61,12 @@ from app.services.backtest import (
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRICS_FILENAME,
+    MONTHLY_RETURN_UNITS,
+    MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
+    SHORT_SAMPLE_KEY,
     TRADE_FILENAME,
     InstrumentMetadata,
     InstrumentSpecPreset,
@@ -447,6 +450,40 @@ def _print_seasonal_calendar_month_buckets(payload: Mapping[str, Any]) -> None:
         print(f"  {'，'.join(parts)}")
 
 
+def _print_monthly_returns(payload: Mapping[str, Any]) -> None:
+    """打印实际逐月收益序列；区分数值 0 与 null 且有原因。"""
+    months = payload.get(MONTHLY_RETURNS_KEY)
+    if not isinstance(months, list) or not months:
+        return
+    print("实际逐月收益（交易所本地日历月，与月历季节桶分开命名）：")
+    for entry in months:
+        if not isinstance(entry, Mapping):
+            continue
+        unavailable = entry.get("unavailable")
+        if not isinstance(unavailable, Mapping):
+            continue
+        parts = [f"month={_format_metric_value(entry.get('month'))}"]
+        for key in MONTHLY_RETURN_UNITS:
+            value = entry.get(key)
+            if value is None:
+                parts.append(f"{key}=null（原因：{unavailable[key]}）")
+            else:
+                parts.append(f"{key}={_format_metric_value(value)}")
+        print(f"  {'，'.join(parts)}")
+
+
+def _print_short_sample(payload: Mapping[str, Any]) -> None:
+    info = payload.get(SHORT_SAMPLE_KEY)
+    if not isinstance(info, Mapping):
+        return
+    flag = "是" if info.get("is_short_sample") else "否"
+    reason = info.get("reason")
+    print(
+        f"短样本标记：{flag}"
+        f"（阈值 {info.get('threshold_days')} 自然日，{reason}）"
+    )
+
+
 def _print_result_view(view: ResultView) -> None:
     """把已校验的只读结果视图格式化为终端文本。"""
     manifest = view.manifest
@@ -495,6 +532,8 @@ def _print_result_view(view: ResultView) -> None:
     print(f"  已平仓交易：{len(view.trades)} 笔")
     print(f"  成交笔数：{fill_count}")
     _print_metrics(view.metrics)
+    _print_short_sample(view.metrics)
+    _print_monthly_returns(view.metrics)
     _print_seasonal_calendar_month_buckets(view.metrics)
     print("明细入口：")
     print(

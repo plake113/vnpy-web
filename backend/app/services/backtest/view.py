@@ -15,15 +15,20 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from app.services.backtest.metrics import (
+    MONTHLY_RETURN_UNITS,
+    MONTHLY_RETURN_UNITS_KEY,
+    MONTHLY_RETURNS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
+    SHORT_SAMPLE_KEY,
 )
 from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
@@ -59,6 +64,8 @@ _RECORD_FILES: tuple[tuple[str, str], ...] = (
     (EXECUTION_FILENAME, EXECUTION_SCHEMA),
     (TRADE_FILENAME, TRADE_SCHEMA),
 )
+
+_MONTH_LABEL_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +323,92 @@ def _validate_artifact_counts(
             )
 
 
+def _validate_monthly_returns(
+    payload: Mapping[str, Any],
+    *,
+    name: str,
+) -> None:
+    months = payload.get(MONTHLY_RETURNS_KEY)
+    if months is None:
+        return
+    if not isinstance(months, list):
+        raise ValueError(f"{name} 的 {MONTHLY_RETURNS_KEY!r} 必须是列表")
+    seen: set[str] = set()
+    previous: str | None = None
+    for index, entry in enumerate(months):
+        label = f"{name}.{MONTHLY_RETURNS_KEY}[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{label} 必须是对象")
+        month = entry.get("month")
+        if not isinstance(month, str) or not _MONTH_LABEL_PATTERN.match(month):
+            raise ValueError(
+                f"{label}.month 必须是 YYYY-MM 字符串：{month!r}"
+            )
+        if month in seen:
+            raise ValueError(f"{label}.month 重复：{month}")
+        if previous is not None and month <= previous:
+            raise ValueError(
+                f"{label}.month 必须按时间升序：{month} <= {previous}"
+            )
+        seen.add(month)
+        previous = month
+        entry_unavailable = entry.get("unavailable")
+        if not isinstance(entry_unavailable, dict):
+            raise ValueError(f"{label} 缺少对象字段 'unavailable'")
+        for key in MONTHLY_RETURN_UNITS:
+            if key not in entry:
+                raise ValueError(f"{label} 缺少指标字段 {key!r}")
+        for key, reason in entry_unavailable.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    f"{label}.unavailable 的键必须是非空字符串：{key!r}"
+                )
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(
+                    f"{label}.unavailable.{key} 必须是非空原因字符串"
+                )
+        for key in MONTHLY_RETURN_UNITS:
+            value = entry[key]
+            if key in entry_unavailable and value is not None:
+                raise ValueError(
+                    f"{label} 指标 {key!r} 同时出现在指标值与 "
+                    "unavailable 原因中"
+                )
+            if value is None and key not in entry_unavailable:
+                raise ValueError(
+                    f"{label} 指标 {key!r} 值为 null 但未在 unavailable 中给出原因"
+                )
+
+
+def _validate_short_sample(
+    payload: Mapping[str, Any],
+    *,
+    name: str,
+) -> None:
+    info = payload.get(SHORT_SAMPLE_KEY)
+    if info is None:
+        return
+    if not isinstance(info, dict):
+        raise ValueError(f"{name} 的 {SHORT_SAMPLE_KEY!r} 必须是对象")
+    label = f"{name}.{SHORT_SAMPLE_KEY}"
+    is_short = info.get("is_short_sample")
+    if not isinstance(is_short, bool):
+        raise ValueError(
+            f"{label}.is_short_sample 必须是布尔值：{is_short!r}"
+        )
+    _require_str(info, "elapsed_days", name=label)
+    threshold = info.get("threshold_days")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, int)
+        or threshold <= 0
+    ):
+        raise ValueError(
+            f"{label}.threshold_days 必须是正整数：{threshold!r}"
+        )
+    _require_str(info, "reason", name=label)
+
+
 def _validate_metrics(
     payload: Mapping[str, Any],
     *,
@@ -346,6 +439,7 @@ def _validate_metrics(
         "metric_units",
         "notes",
         SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
+        MONTHLY_RETURN_UNITS_KEY,
     ):
         if field not in payload:
             continue
@@ -462,6 +556,8 @@ def _validate_metrics(
             raise ValueError(
                 f"{name} 的 inapplicable[{index}] 必须是非空字符串或对象"
             )
+    _validate_monthly_returns(payload, name=name)
+    _validate_short_sample(payload, name=name)
 
 
 def load_result_view(directory: Path | str) -> ResultView:

@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -525,8 +525,27 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert metrics["rounding"]["decimal_places"] == 10
     assert metrics["notes"]["avg_trade_pnl"] == AVG_TRADE_PNL_NOTE
     assert any(item["name"] == "monte_carlo" for item in metrics["inapplicable"])
-    # 指标只依赖落盘 trades.jsonl 记录，可由已发布内容原样复算。
-    recomputed = build_metrics_content(trades=trades)
+    # 账户口径与已平仓交易口径分开，且由落盘 daily/trades 复算一致。
+    initial_capital = Decimal(daily[0]["initial_capital"])
+    nav_last = Decimal(daily[-1]["nav"])
+    assert metrics["metrics"]["nav_total_pnl"] == canonical_decimal(
+        nav_last - initial_capital
+    )
+    expected_total_return = (
+        (nav_last - initial_capital) / initial_capital
+    ).quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_UP)
+    assert metrics["metrics"]["nav_total_return"] == canonical_decimal(
+        expected_total_return
+    )
+    assert len(metrics["monthly_returns"]) == 1
+    assert metrics["monthly_returns"][0]["month"] == "2024-01"
+    assert metrics["monthly_returns"][0]["trade_count"] == len(trades)
+    # 指标只依赖落盘 trades.jsonl / daily.jsonl 记录，可由已发布内容原样复算。
+    recomputed = build_metrics_content(
+        trades=trades,
+        daily=daily,
+        instrument_key=manifest["instrument_key"],
+    )
     for key, value in recomputed.items():
         assert metrics[key] == value
 

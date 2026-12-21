@@ -1,10 +1,12 @@
-"""指标容器与已平仓交易统计测试（issue #52、#53、#54）。
+"""指标容器、已平仓交易统计与账户收益指标测试（issue #52、#53、#54、#55）。
 
-验证 ``metrics.json`` 的统一口径契约、首批 A 组 / 基础交易指标、C 组利润来源
-（集中度、连续盈亏、持仓周期、月历季节桶与去离群辅助）：
+验证 ``metrics.json`` 的统一口径契约、A 组 / 基础交易指标、C 组利润来源
+（集中度、连续盈亏、持仓周期、月历季节桶与去离群辅助）以及 B 组账户收益、
+复利年化与实际月度序列：
 
-- 指标只读取已落盘的 ``trades.jsonl`` 记录形态（记录字典，十进制为规范字符串），
-  仅统计平仓交易；盈利/亏损/保本按净盈亏与 0 比较分类，保本计入总笔数；
+- 指标只读取已落盘的 ``trades.jsonl`` 与 ``daily.jsonl`` 记录形态（记录字典，
+  十进制为规范字符串），仅统计平仓交易；盈利/亏损/保本按净盈亏与 0 比较分类，
+  保本计入总笔数；
 - 文件内容包含口径/公式版本之外的版本、单位约定、取整规则、每指标单位、说明、
   不适用/未执行项；每个指标要么有值，要么为 ``null`` 且在同文件 ``unavailable``
   中给出原因，不出现 NaN / Infinity 或把无定义值冒充 0；
@@ -14,9 +16,12 @@
 - 集中度比率以对应最大单笔为分子、总盈利/总亏损/最大单亏绝对值为分母；
   连续盈利/亏损按落盘平仓顺序统计且被保本交易中断；持仓跨度直接聚合落盘
   ``holding_sessions`` 与 ``holding_calendar_days``，分全部/盈利/亏损求均值；
-- 月历季节桶按出场会话所在交易所本地日历月跨年聚合，与逐月实际收益序列分开
+- 月历季节桶按出场会话所在交易所本地日历月跨年聚合，与实际逐月收益序列分开
   命名；去离群对盈利组和亏损绝对值组各自按 ddof=1 的均值+3×样本标准差严格
-  大于阈值剔除，原始总盈利/总亏损/盈利因子保留为主。
+  大于阈值剔除，原始总盈利/总亏损/盈利因子保留为主；
+- 账户收益、复利年化（365 天复利、首末快照实际自然日间隔）、不足一年短样本
+  标记、按交易所本地日历月聚合的实际逐月序列（首月前值 initial_capital）、
+  月收益几何平均（ddof=1 标准差、月化波动比）及其无定义原因。
 """
 
 from __future__ import annotations
@@ -29,16 +34,24 @@ import pytest
 
 from app.services.backtest.metrics import (
     AVG_TRADE_PNL_NOTE,
+    CAGR_NOTE,
     METRIC_DECIMAL_PLACES,
     METRIC_ROUNDING_MODE,
     METRIC_UNIT_CONVENTIONS,
     METRIC_UNITS,
+    MONTHLY_RETURN_UNITS,
+    MONTHLY_RETURN_UNITS_KEY,
+    MONTHLY_RETURNS_KEY,
+    MONTHLY_RETURNS_NOTE,
+    NAV_TOTAL_PNL_NOTE,
     OUTLIER_NOTE,
     OUTLIER_SIGMA,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE,
+    SHORT_SAMPLE_KEY,
+    SHORT_SAMPLE_THRESHOLD_DAYS,
     build_metrics_content,
 )
 
@@ -96,8 +109,46 @@ def _assert_null_with_reason(content: dict[str, Any], key: str) -> None:
     assert reason.strip()
 
 
+def _daily(
+    navs: list[str] | None = None,
+    *,
+    as_ofs: list[str] | None = None,
+    initial_capital: str = "1000",
+) -> list[dict[str, Any]]:
+    """构造与 ``daily.jsonl`` 行一致的逐日快照记录（只保留指标所需字段）。"""
+    if navs is None:
+        navs = [initial_capital]
+    if as_ofs is None:
+        as_ofs = ["2024-01-31T07:00:00+00:00" for _ in navs]
+    assert len(as_ofs) == len(navs)
+    return [
+        {
+            "schema": "backtest.daily",
+            "schema_version": 1,
+            "as_of": as_ofs[index],
+            "initial_capital": initial_capital,
+            "nav": nav,
+        }
+        for index, nav in enumerate(navs)
+    ]
+
+
+def _build(
+    *,
+    trades: list[dict[str, Any]],
+    daily: list[dict[str, Any]] | None = None,
+    instrument_key: str = "600000.XSHG",
+) -> dict[str, Any]:
+    """以默认单快照逐日曲线调用真实指标构建入口（交易指标测试专用）。"""
+    return build_metrics_content(
+        trades=trades,
+        daily=_daily() if daily is None else daily,
+        instrument_key=instrument_key,
+    )
+
+
 def test_mixed_trades_metrics_match_hand_calculation() -> None:
-    content = build_metrics_content(
+    content = _build(
         trades=_records(
             ["100", "50", "-30", "-70", "0"],
             holding_sessions=[2, 5, 1, 3, 4],
@@ -138,8 +189,19 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "gross_profit_ex_outliers": "150",
         "gross_loss_ex_outliers": "100",
         "profit_factor_ex_outliers": "1.5",
+        "nav_total_pnl": "0",
+        "nav_total_return": "0",
+        "elapsed_days": "0",
+        "cagr": None,
+        "monthly_geometric_return": "0",
+        "monthly_return_std": None,
+        "monthly_return_to_std": None,
     }
-    assert content["unavailable"] == {}
+    assert set(content["unavailable"]) == {
+        "cagr",
+        "monthly_return_std",
+        "monthly_return_to_std",
+    }
 
     # 文件顶部契约：单位约定、每指标单位、取整规则与说明。
     assert content["units"] == dict(METRIC_UNIT_CONVENTIONS)
@@ -199,7 +261,36 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "avg_trade_pnl": AVG_TRADE_PNL_NOTE,
         "outlier_sigma": OUTLIER_NOTE,
         SEASONAL_CALENDAR_MONTH_BUCKETS_KEY: SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE,
+        "nav_total_pnl": NAV_TOTAL_PNL_NOTE,
+        "cagr": CAGR_NOTE,
+        MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
     }
+    assert content["metric_units"]["nav_total_pnl"] == "amount"
+    assert content["metric_units"]["nav_total_return"] == "return"
+    assert content["metric_units"]["cagr"] == "return"
+    assert content["metric_units"]["elapsed_days"] == "calendar_days"
+    assert content["metric_units"]["monthly_geometric_return"] == "return"
+    assert content["metric_units"]["monthly_return_std"] == "ratio"
+    assert content["metric_units"]["monthly_return_to_std"] == "ratio"
+    assert content[MONTHLY_RETURN_UNITS_KEY] == dict(MONTHLY_RETURN_UNITS)
+    monthly = content[MONTHLY_RETURNS_KEY]
+    assert len(monthly) == 1
+    assert monthly[0] == {
+        "month": "2024-01",
+        "month_start_nav": "1000",
+        "month_end_nav": "1000",
+        "previous_nav": "1000",
+        "month_return": "0",
+        "trade_count": 5,
+        "closed_net_pnl": "50",
+        "unavailable": {},
+    }
+    assert content[SHORT_SAMPLE_KEY]["is_short_sample"] is True
+    assert content[SHORT_SAMPLE_KEY]["threshold_days"] == (
+        SHORT_SAMPLE_THRESHOLD_DAYS
+    )
+    assert content[SHORT_SAMPLE_KEY]["elapsed_days"] == "0"
+    assert content[SHORT_SAMPLE_KEY]["reason"]
     assert AVG_TRADE_PNL_NOTE == (
         "仓位随风险预算与权益变化时不等同固定手数，仅作描述统计"
     )
@@ -230,7 +321,7 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
 
 
 def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
-    content = build_metrics_content(trades=[])
+    content = _build(trades=[])
 
     assert content["metrics"]["trade_count"] == 0
     assert content["metrics"]["win_count"] == 0
@@ -265,6 +356,9 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "avg_win_holding_calendar_days",
         "avg_loss_holding_calendar_days",
         "profit_factor_ex_outliers",
+        "cagr",
+        "monthly_return_std",
+        "monthly_return_to_std",
     ):
         _assert_null_with_reason(content, key)
     assert set(content["unavailable"]) == {
@@ -286,11 +380,21 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "avg_win_holding_calendar_days",
         "avg_loss_holding_calendar_days",
         "profit_factor_ex_outliers",
+        "cagr",
+        "monthly_return_std",
+        "monthly_return_to_std",
     }
+    assert content["metrics"]["nav_total_pnl"] == "0"
+    assert content["metrics"]["nav_total_return"] == "0"
+    assert content["metrics"]["monthly_geometric_return"] == "0"
+    monthly = content[MONTHLY_RETURNS_KEY]
+    assert len(monthly) == 1
+    assert monthly[0]["trade_count"] == 0
+    assert monthly[0]["closed_net_pnl"] == "0"
 
 
 def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
-    content = build_metrics_content(trades=_records(["0", "0", "0"]))
+    content = _build(trades=_records(["0", "0", "0"]))
 
     assert content["metrics"] == {
         "trade_count": 3,
@@ -325,6 +429,13 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
         "gross_profit_ex_outliers": "0",
         "gross_loss_ex_outliers": "0",
         "profit_factor_ex_outliers": None,
+        "nav_total_pnl": "0",
+        "nav_total_return": "0",
+        "elapsed_days": "0",
+        "cagr": None,
+        "monthly_geometric_return": "0",
+        "monthly_return_std": None,
+        "monthly_return_to_std": None,
     }
     assert content["unavailable"]["profit_factor"]
     assert content["unavailable"]["avg_win"]
@@ -348,7 +459,7 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
 
 
 def test_wins_only_profit_factor_undefined_when_gross_loss_is_zero() -> None:
-    content = build_metrics_content(trades=_records(["100", "200"]))
+    content = _build(trades=_records(["100", "200"]))
 
     assert content["metrics"]["trade_count"] == 2
     assert content["metrics"]["win_count"] == 2
@@ -391,7 +502,7 @@ def test_wins_only_profit_factor_undefined_when_gross_loss_is_zero() -> None:
 
 
 def test_losses_only_has_defined_zero_profit_factor_and_signed_max_loss() -> None:
-    content = build_metrics_content(trades=_records(["-100", "-50"]))
+    content = _build(trades=_records(["-100", "-50"]))
 
     assert content["metrics"]["trade_count"] == 2
     assert content["metrics"]["win_count"] == 0
@@ -434,7 +545,7 @@ def test_losses_only_has_defined_zero_profit_factor_and_signed_max_loss() -> Non
 
 
 def test_non_terminating_ratios_use_fixed_decimal_places_and_rounding() -> None:
-    content = build_metrics_content(trades=_records(["100", "0", "0"]))
+    content = _build(trades=_records(["100", "0", "0"]))
 
     assert content["metrics"]["win_rate"] == "0.3333333333"
     assert content["metrics"]["avg_trade_pnl"] == "33.3333333333"
@@ -442,7 +553,7 @@ def test_non_terminating_ratios_use_fixed_decimal_places_and_rounding() -> None:
 
 
 def test_breakeven_trade_interrupts_both_consecutive_streaks() -> None:
-    content = build_metrics_content(
+    content = _build(
         trades=_records(["10", "20", "0", "30", "-5", "-10", "0", "-20"])
     )
 
@@ -456,8 +567,8 @@ def test_breakeven_trade_interrupts_both_consecutive_streaks() -> None:
 
 
 def test_consecutive_streaks_follow_record_order() -> None:
-    separated = build_metrics_content(trades=_records(["10", "-5", "10"]))
-    adjacent = build_metrics_content(trades=_records(["10", "10", "-5"]))
+    separated = _build(trades=_records(["10", "-5", "10"]))
+    adjacent = _build(trades=_records(["10", "10", "-5"]))
 
     assert separated["metrics"]["max_consecutive_wins"] == 1
     assert separated["metrics"]["max_consecutive_losses"] == 1
@@ -466,7 +577,7 @@ def test_consecutive_streaks_follow_record_order() -> None:
 
 
 def test_holding_averages_use_recorded_spans_and_round_means() -> None:
-    content = build_metrics_content(
+    content = _build(
         trades=_records(
             ["10", "-20", "0"],
             holding_sessions=[0, 1, 1],
@@ -484,7 +595,7 @@ def test_holding_averages_use_recorded_spans_and_round_means() -> None:
 
 def test_metrics_content_rejects_inconsistent_or_invalid_trade_records() -> None:
     with pytest.raises(ValueError, match="outcome"):
-        build_metrics_content(
+        _build(
             trades=[
                 {
                     "realized_pnl": "10",
@@ -493,13 +604,13 @@ def test_metrics_content_rejects_inconsistent_or_invalid_trade_records() -> None
             ]
         )
     with pytest.raises(ValueError, match="realized_pnl"):
-        build_metrics_content(trades=[{"realized_pnl": "abc", "outcome": "WIN"}])
+        _build(trades=[{"realized_pnl": "abc", "outcome": "WIN"}])
     with pytest.raises(ValueError, match="realized_pnl"):
-        build_metrics_content(trades=[{"realized_pnl": 10, "outcome": "WIN"}])
+        _build(trades=[{"realized_pnl": 10, "outcome": "WIN"}])
     with pytest.raises(ValueError, match="有限"):
-        build_metrics_content(trades=[{"realized_pnl": "NaN"}])
+        _build(trades=[{"realized_pnl": "NaN"}])
     with pytest.raises(ValueError, match="对象"):
-        build_metrics_content(trades=["not-a-mapping"])  # type: ignore[list-item]
+        _build(trades=["not-a-mapping"])  # type: ignore[list-item]
 
     valid = {
         "instrument_key": "600000.XSHG",
@@ -510,7 +621,7 @@ def test_metrics_content_rejects_inconsistent_or_invalid_trade_records() -> None
         "exit_time": "2024-01-15T07:00:00+00:00",
     }
     with pytest.raises(ValueError, match="holding_sessions"):
-        build_metrics_content(
+        _build(
             trades=[
                 {
                     key: value
@@ -520,7 +631,7 @@ def test_metrics_content_rejects_inconsistent_or_invalid_trade_records() -> None
             ]
         )
     with pytest.raises(ValueError, match="holding_calendar_days"):
-        build_metrics_content(
+        _build(
             trades=[
                 {
                     key: value
@@ -539,14 +650,14 @@ def test_metrics_content_rejects_inconsistent_or_invalid_trade_records() -> None
         records = [dict(valid)]
         records[0][key] = bad_value
         with pytest.raises(ValueError, match=key):
-            build_metrics_content(trades=records)
+            _build(trades=records)
 
 
 # ------------------------------------------------------------------ 月历季节桶（#54）
 
 
 def test_seasonal_month_buckets_group_by_exit_exchange_local_month_across_years() -> None:
-    content = build_metrics_content(
+    content = _build(
         trades=_records(
             ["100", "-40", "0", "-10", "25"],
             exit_times=[
@@ -630,7 +741,7 @@ def test_seasonal_month_buckets_group_by_exit_exchange_local_month_across_years(
 
 
 def test_empty_trades_still_produce_twelve_empty_seasonal_buckets() -> None:
-    content = build_metrics_content(trades=[])
+    content = _build(trades=[])
 
     buckets = content[SEASONAL_CALENDAR_MONTH_BUCKETS_KEY]
     assert len(buckets) == 12
@@ -649,7 +760,7 @@ def test_outlier_exclusion_is_strictly_greater_than_mean_plus_three_sample_std()
     # 11 笔盈利：8×99 + 2×98 + 112。样本均值 100，样本标准差(ddof=1) 4，
     # 阈值 = 100 + 3×4 = 112；等于阈值的 112 不得剔除。
     equality_values = ["99"] * 8 + ["98"] * 2 + ["112"]
-    equality = build_metrics_content(trades=_records(equality_values))
+    equality = _build(trades=_records(equality_values))
     assert equality["metrics"]["win_outliers_excluded"] == 0
     assert equality["metrics"]["gross_profit"] == "1100"
     assert equality["metrics"]["gross_profit_ex_outliers"] == "1100"
@@ -659,7 +770,7 @@ def test_outlier_exclusion_is_strictly_greater_than_mean_plus_three_sample_std()
     # 把 112 换成 200：样本均值 108，样本标准差约 30.52，阈值约 199.55，
     # 200 严格大于阈值而被剔除；原始总值保持不变。
     above_values = ["99"] * 8 + ["98"] * 2 + ["200"]
-    above = build_metrics_content(trades=_records(above_values))
+    above = _build(trades=_records(above_values))
     assert above["metrics"]["win_outliers_excluded"] == 1
     assert above["metrics"]["gross_profit"] == "1188"
     assert above["metrics"]["gross_profit_ex_outliers"] == "988"
@@ -672,7 +783,7 @@ def test_outlier_exclusion_is_strictly_greater_than_mean_plus_three_sample_std()
 
 def test_outlier_groups_are_independent_and_losses_use_absolute_values() -> None:
     pnls = ["100", "100"] + ["-99"] * 8 + ["-98"] * 2 + ["-200"]
-    content = build_metrics_content(trades=_records(pnls))
+    content = _build(trades=_records(pnls))
 
     assert content["metrics"]["win_count"] == 2
     assert content["metrics"]["loss_count"] == 11
@@ -687,14 +798,14 @@ def test_outlier_groups_are_independent_and_losses_use_absolute_values() -> None
 
 
 def test_outlier_exclusion_skips_groups_with_fewer_than_two_trades_or_zero_std() -> None:
-    single_each = build_metrics_content(trades=_records(["1000000", "-1"]))
+    single_each = _build(trades=_records(["1000000", "-1"]))
     assert single_each["metrics"]["win_outliers_excluded"] == 0
     assert single_each["metrics"]["loss_outliers_excluded"] == 0
     assert single_each["metrics"]["gross_profit_ex_outliers"] == "1000000"
     assert single_each["metrics"]["gross_loss_ex_outliers"] == "1"
     assert single_each["metrics"]["profit_factor_ex_outliers"] == "1000000"
 
-    zero_std = build_metrics_content(
+    zero_std = _build(
         trades=_records(["50", "50", "50", "-50", "-50"])
     )
     assert zero_std["metrics"]["win_outliers_excluded"] == 0
@@ -718,14 +829,379 @@ def test_metrics_content_rejects_invalid_seasonal_bucket_record_fields() -> None
             key: value for key, value in valid.items() if key != missing_key
         }
         with pytest.raises(ValueError, match=missing_key):
-            build_metrics_content(trades=[record])
+            _build(trades=[record])
     for bad_instrument in ("600000", "600000.NOPE", 123):
         record = dict(valid)
         record["instrument_key"] = bad_instrument
         with pytest.raises(ValueError, match="instrument_key"):
-            build_metrics_content(trades=[record])
+            _build(trades=[record])
     for bad_time in ("not-a-time", "2024-01-15T07:00:00", 123):
         record = dict(valid)
         record["exit_time"] = bad_time
         with pytest.raises(ValueError, match="exit_time"):
-            build_metrics_content(trades=[record])
+            _build(trades=[record])
+
+
+# ---------------------------------------------- 账户收益、复利年化与实际月度（#55）
+
+
+def test_account_returns_cagr_and_monthly_sequence_hand_calculated() -> None:
+    daily = _daily(
+        ["1020", "1200", "1050", "1080"],
+        as_ofs=[
+            "2024-01-02T07:00:00+00:00",
+            "2024-01-31T07:00:00+00:00",
+            "2024-02-15T07:00:00+00:00",
+            "2024-02-29T07:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    trades = _records(
+        ["100", "-40"],
+        exit_times=[
+            "2024-01-31T07:00:00+00:00",
+            "2024-02-29T07:00:00+00:00",
+        ],
+    )
+    content = build_metrics_content(
+        trades=trades,
+        daily=daily,
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    # 账户盯市口径与已平仓交易口径分开命名、分开计算。
+    assert metrics["nav_total_pnl"] == "80"
+    assert metrics["nav_total_return"] == "0.08"
+    assert metrics["closed_net_pnl"] == "60"
+    # 首末快照 2024-01-02 07:00 → 2024-02-29 07:00 = 58 个自然日。
+    assert metrics["elapsed_days"] == "58"
+    assert metrics["cagr"] == "0.4329049414"
+    assert "cagr" not in content["unavailable"]
+    assert content[SHORT_SAMPLE_KEY]["is_short_sample"] is True
+    assert content[SHORT_SAMPLE_KEY]["elapsed_days"] == "58"
+    assert content[SHORT_SAMPLE_KEY]["reason"]
+
+    months = content[MONTHLY_RETURNS_KEY]
+    assert [entry["month"] for entry in months] == ["2024-01", "2024-02"]
+    assert months[0] == {
+        "month": "2024-01",
+        "month_start_nav": "1020",
+        "month_end_nav": "1200",
+        "previous_nav": "1000",
+        "month_return": "0.2",
+        "trade_count": 1,
+        "closed_net_pnl": "100",
+        "unavailable": {},
+    }
+    assert months[1] == {
+        "month": "2024-02",
+        "month_start_nav": "1050",
+        "month_end_nav": "1080",
+        "previous_nav": "1200",
+        "month_return": "-0.1",
+        "trade_count": 1,
+        "closed_net_pnl": "-40",
+        "unavailable": {},
+    }
+    # 几何月化 = sqrt(1.2 × 0.9) − 1，不是年化 ÷ 12。
+    assert metrics["monthly_geometric_return"] == "0.0392304845"
+    # ddof=1 样本标准差：均值 0.05，偏差 ±0.15，方差 0.045。
+    assert metrics["monthly_return_std"] == "0.2121320344"
+    assert metrics["monthly_return_to_std"] == "0.1849342777"
+    assert content["unavailable"] == {}
+
+
+def test_cagr_uses_365_day_compound_over_exact_elapsed_days() -> None:
+    daily = _daily(
+        ["1000", "1100"],
+        as_ofs=[
+            "2024-01-01T00:00:00+00:00",
+            "2024-12-31T00:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    content = build_metrics_content(
+        trades=[],
+        daily=daily,
+        instrument_key="600000.XSHG",
+    )
+
+    assert content["metrics"]["elapsed_days"] == "365"
+    # (1100/1000)^(365/365) − 1 = 0.1，不用单利或净利润÷天数。
+    assert content["metrics"]["cagr"] == "0.1"
+    assert content["metrics"]["nav_total_pnl"] == "100"
+    assert content["metrics"]["nav_total_return"] == "0.1"
+    assert "cagr" not in content["unavailable"]
+    assert content[SHORT_SAMPLE_KEY]["is_short_sample"] is False
+    assert "365" in content[SHORT_SAMPLE_KEY]["reason"]
+
+
+def test_cagr_and_monthly_undefined_cases_keep_null_with_reasons() -> None:
+    # 单快照：首末时间间隔为 0，cagr 无定义；只有一个实际月份，月标准差无定义。
+    single = build_metrics_content(
+        trades=[],
+        daily=_daily(["1200"], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+    )
+    assert single["metrics"]["elapsed_days"] == "0"
+    _assert_null_with_reason(single, "cagr")
+    assert "间隔" in single["unavailable"]["cagr"]
+    assert single["metrics"]["nav_total_pnl"] == "200"
+    assert single["metrics"]["nav_total_return"] == "0.2"
+    assert single["metrics"]["monthly_geometric_return"] == "0.2"
+    _assert_null_with_reason(single, "monthly_return_std")
+    assert "不足 2" in single["unavailable"]["monthly_return_std"]
+    _assert_null_with_reason(single, "monthly_return_to_std")
+
+    # 首日净值为 0：cagr 无定义；单月收益仍按月末净值 100 / 初始 1000 计算。
+    zero_first = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["0", "100"],
+            as_ofs=[
+                "2024-01-01T07:00:00+00:00",
+                "2024-01-31T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+    _assert_null_with_reason(zero_first, "cagr")
+    assert "首日" in zero_first["unavailable"]["cagr"]
+    assert zero_first[MONTHLY_RETURNS_KEY][0]["month_return"] == "-0.9"
+    assert zero_first["metrics"]["monthly_geometric_return"] == "-0.9"
+
+    # 末月收益因子为 0（月末净值归零）：几何月化无定义。
+    zero_factor = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "0"],
+            as_ofs=[
+                "2024-01-01T07:00:00+00:00",
+                "2024-01-31T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+    _assert_null_with_reason(zero_factor, "cagr")
+    assert "末日" in zero_factor["unavailable"]["cagr"]
+    assert zero_factor[MONTHLY_RETURNS_KEY][0]["month_return"] == "-1"
+    _assert_null_with_reason(zero_factor, "monthly_geometric_return")
+    assert "1+r" in zero_factor["unavailable"]["monthly_geometric_return"]
+
+    # 末日净值为负：cagr 无定义；月收益因子非正，几何月化无定义。
+    negative_last = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "-10"],
+            as_ofs=[
+                "2024-01-01T07:00:00+00:00",
+                "2024-01-31T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+    _assert_null_with_reason(negative_last, "cagr")
+    assert "末日" in negative_last["unavailable"]["cagr"]
+    assert negative_last[MONTHLY_RETURNS_KEY][0]["month_return"] == "-1.01"
+    _assert_null_with_reason(negative_last, "monthly_geometric_return")
+    assert "1+r" in negative_last["unavailable"]["monthly_geometric_return"]
+
+
+def test_monthly_factor_missing_and_previous_nav_nonpositive_reasons() -> None:
+    # 两个月因子均正但第二个因子为负：几何月化指出具体月份。
+    negative_factor = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["500", "-100"],
+            as_ofs=[
+                "2024-01-31T07:00:00+00:00",
+                "2024-02-29T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+    months = negative_factor[MONTHLY_RETURNS_KEY]
+    assert months[0]["month_return"] == "-0.5"
+    assert months[1]["month_return"] == "-1.2"
+    _assert_null_with_reason(negative_factor, "monthly_geometric_return")
+    assert "2024-02" in negative_factor["unavailable"]["monthly_geometric_return"]
+    assert "1+r" in negative_factor["unavailable"]["monthly_geometric_return"]
+    # 两个月收益均有定义，标准差仍可计算；月化波动比因几何月化无定义而为 null。
+    assert negative_factor["metrics"]["monthly_return_std"] == "0.4949747468"
+    _assert_null_with_reason(negative_factor, "monthly_return_to_std")
+    assert "月几何收益" in negative_factor["unavailable"]["monthly_return_to_std"]
+
+    # 第三个月的前值为负：该月收益无定义并给出原因，前值仍保留在月序列中。
+    nonpositive_previous = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["500", "-100", "50"],
+            as_ofs=[
+                "2024-01-31T07:00:00+00:00",
+                "2024-02-29T07:00:00+00:00",
+                "2024-03-31T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+    march = nonpositive_previous[MONTHLY_RETURNS_KEY][2]
+    assert march["month"] == "2024-03"
+    assert march["previous_nav"] == "-100"
+    assert march["month_start_nav"] == "50"
+    assert march["month_end_nav"] == "50"
+    assert march["month_return"] is None
+    assert "前值" in march["unavailable"]["month_return"]
+    _assert_null_with_reason(
+        nonpositive_previous, "monthly_geometric_return"
+    )
+    assert "2024-03" in nonpositive_previous["unavailable"][
+        "monthly_geometric_return"
+    ]
+    _assert_null_with_reason(nonpositive_previous, "monthly_return_std")
+
+
+def test_monthly_return_to_std_null_when_std_is_zero() -> None:
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1100", "1210"],
+            as_ofs=[
+                "2024-01-31T07:00:00+00:00",
+                "2024-02-29T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    assert content["metrics"]["monthly_geometric_return"] == "0.1"
+    assert content["metrics"]["monthly_return_std"] == "0"
+    assert "monthly_return_std" not in content["unavailable"]
+    _assert_null_with_reason(content, "monthly_return_to_std")
+    assert "标准差为 0" in content["unavailable"]["monthly_return_to_std"]
+
+
+def test_actual_monthly_grouping_uses_exchange_local_calendar_month() -> None:
+    # 纽约本地：UTC 2024-02-01 01:00 仍是 2024-01-31（1 月）；
+    # UTC 2024-02-29 21:00 是纽约 2024-02-29（2 月）。
+    daily = _daily(
+        ["1050", "1100"],
+        as_ofs=[
+            "2024-02-01T01:00:00+00:00",
+            "2024-02-29T21:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    trades = _records(
+        ["30", "-10"],
+        exit_times=[
+            "2024-02-01T01:00:00+00:00",
+            "2024-02-02T15:00:00+00:00",
+        ],
+        instrument_keys=["SPY.ARCX", "SPY.ARCX"],
+    )
+
+    content = build_metrics_content(
+        trades=trades,
+        daily=daily,
+        instrument_key="SPY.ARCX",
+    )
+
+    months = content[MONTHLY_RETURNS_KEY]
+    assert [entry["month"] for entry in months] == ["2024-01", "2024-02"]
+    assert months[0] == {
+        "month": "2024-01",
+        "month_start_nav": "1050",
+        "month_end_nav": "1050",
+        "previous_nav": "1000",
+        "month_return": "0.05",
+        "trade_count": 1,
+        "closed_net_pnl": "30",
+        "unavailable": {},
+    }
+    assert months[1] == {
+        "month": "2024-02",
+        "month_start_nav": "1100",
+        "month_end_nav": "1100",
+        "previous_nav": "1050",
+        "month_return": "0.0476190476",
+        "trade_count": 1,
+        "closed_net_pnl": "-10",
+        "unavailable": {},
+    }
+
+
+def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> None:
+    valid = _daily(["1000"])[0]
+
+    with pytest.raises(ValueError, match="daily"):
+        build_metrics_content(
+            trades=[],
+            daily=[],
+            instrument_key="600000.XSHG",
+        )
+    with pytest.raises(ValueError, match="对象"):
+        build_metrics_content(
+            trades=[],
+            daily=["not-a-mapping"],  # type: ignore[list-item]
+            instrument_key="600000.XSHG",
+        )
+
+    for key in ("as_of", "nav", "initial_capital"):
+        record = {k: v for k, v in valid.items() if k != key}
+        with pytest.raises(ValueError, match=key):
+            build_metrics_content(
+                trades=[],
+                daily=[record],
+                instrument_key="600000.XSHG",
+            )
+
+    for key, bad_value in (
+        ("as_of", "not-a-time"),
+        ("as_of", "2024-01-31T07:00:00"),
+        ("as_of", 123),
+        ("nav", "abc"),
+        ("nav", "NaN"),
+        ("nav", 1000),
+        ("initial_capital", "abc"),
+        ("initial_capital", "Infinity"),
+        ("initial_capital", 1000),
+    ):
+        record = dict(valid)
+        record[key] = bad_value
+        with pytest.raises(ValueError, match=key):
+            build_metrics_content(
+                trades=[],
+                daily=[record],
+                instrument_key="600000.XSHG",
+            )
+
+    inconsistent = _daily(
+        ["1000", "1000"],
+        as_ofs=[
+            "2024-01-01T07:00:00+00:00",
+            "2024-01-02T07:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    inconsistent[1] = {**inconsistent[1], "initial_capital": "2000"}
+    with pytest.raises(ValueError, match="initial_capital"):
+        build_metrics_content(
+            trades=[],
+            daily=inconsistent,
+            instrument_key="600000.XSHG",
+        )
+
+    for bad_instrument in ("", "600000", "600000.NOPE", 123):
+        with pytest.raises(ValueError, match="instrument_key"):
+            build_metrics_content(
+                trades=[],
+                daily=[dict(valid)],
+                instrument_key=bad_instrument,  # type: ignore[arg-type]
+            )

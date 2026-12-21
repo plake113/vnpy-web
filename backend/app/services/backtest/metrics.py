@@ -1,10 +1,11 @@
-"""指标容器与已平仓交易统计（issue #52、#53、#54）。
+"""指标容器、已平仓交易统计与账户收益指标（issue #52、#53、#54、#55）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
-本模块接收与 ``trades.jsonl`` 文件行一致的 JSON 记录字典（十进制字段为规范字符串），
-不访问行情库、数据库、引擎内存中的对象，也不修改原始账本。每个指标要么给出值，
-要么保持 ``null`` 并在 ``unavailable`` 中记录原因；单位约定、每指标单位、取整规则、
-说明与不适用/未执行项集中在同一文件顶层，供后续 A–E 组指标按同一契约扩展。
+本模块接收与 ``trades.jsonl`` / ``daily.jsonl`` 文件行一致的 JSON 记录字典（十进制
+字段为规范字符串），不访问行情库、数据库、引擎内存中的对象，也不修改原始账本。
+每个指标要么给出值，要么保持 ``null`` 并在 ``unavailable`` 中记录原因；单位约定、
+每指标单位、取整规则、说明与不适用/未执行项集中在同一文件顶层，供后续 A–E 组指标
+按同一契约扩展。
 
 编码与取整口径：
 
@@ -37,6 +38,18 @@
   的交易剔除；组内不足 2 笔或标准差为 0 时不剔除。输出两组剔除笔数与剔除后的
   ``gross_profit_ex_outliers``、``gross_loss_ex_outliers``、
   ``profit_factor_ex_outliers``；原始总盈利/总亏损/盈利因子始终保留为主。
+- B 组账户收益、复利年化与实际月度（#55）：
+  ``nav_total_pnl = nav_last − initial_capital`` 与
+  ``nav_total_return = nav_total_pnl / initial_capital``；
+  ``cagr = (nav_last / nav_first) ^ (365 / elapsed_days) − 1``，其中
+  ``elapsed_days`` 为首末快照 UTC 时刻差 ÷ 86400（同时输出为指标），间隔 ≤ 0
+  或首末净值非正时 ``cagr`` 为 ``null`` 并给原因；首末间隔不足 365 天标记为
+  短样本（``short_sample``），仍输出已定义数值。
+  ``monthly_returns`` 按快照所属交易所本地日历月分组，逐月给出月份、月初/月末
+  净值、前值（首月为 ``initial_capital``）、月收益与该月平仓交易数/已平仓净盈亏；
+  ``monthly_geometric_return`` 是各月收益因子的几何平均，不是年化 ÷ 12；
+  ``monthly_return_std`` 用 ddof=1 且至少两个月；``monthly_return_to_std`` 为
+  几何月化 ÷ 月收益标准差，任一无定义或分母为 0 时为 ``null`` 并给原因。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -46,29 +59,39 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from types import MappingProxyType
 from typing import Any
 
 from app.domain.backtest import exchange_local_month
+from app.domain.enums import Exchange
 from app.domain.symbols import parse_instrument_key
 from app.services.backtest.encoding import canonical_decimal
 
 __all__ = [
     "AVG_TRADE_PNL_NOTE",
+    "CAGR_NOTE",
     "METRIC_DECIMAL_PLACES",
     "METRIC_INAPPLICABLE",
     "METRIC_NOTES",
     "METRIC_ROUNDING_MODE",
     "METRIC_UNITS",
     "METRIC_UNIT_CONVENTIONS",
+    "MONTHLY_RETURNS_KEY",
+    "MONTHLY_RETURNS_NOTE",
+    "MONTHLY_RETURN_UNITS",
+    "MONTHLY_RETURN_UNITS_KEY",
+    "NAV_TOTAL_PNL_NOTE",
     "OUTLIER_NOTE",
     "OUTLIER_SIGMA",
     "SEASONAL_CALENDAR_MONTH_BUCKETS_KEY",
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS",
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY",
     "SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE",
+    "SHORT_SAMPLE_KEY",
+    "SHORT_SAMPLE_THRESHOLD_DAYS",
     "build_metrics_content",
 ]
 
@@ -78,6 +101,7 @@ METRIC_ROUNDING_MODE = "ROUND_HALF_UP"
 
 _QUANTUM = Decimal(1).scaleb(-METRIC_DECIMAL_PLACES)
 _ZERO = Decimal("0")
+_HIGH_PRECISION = 50
 
 #: ``avg_trade_pnl`` 必须随附的口径说明（#35）。
 AVG_TRADE_PNL_NOTE = (
@@ -100,6 +124,45 @@ SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY = (
 SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE = (
     "按每笔平仓成交出场会话所在交易所本地日历月（1–12 月）跨年聚合，"
     "与实际逐月收益序列分开命名，不代表总交易月数"
+)
+
+#: 账户盯市口径与已平仓交易口径的区分说明（#55）。
+NAV_TOTAL_PNL_NOTE = (
+    "nav_total_pnl 为账户盯市净值口径（最后一日 nav − initial_capital），"
+    "与已平仓交易口径 closed_net_pnl 分开命名，不得互相替代"
+)
+
+#: 复利年化口径说明（#55）。
+CAGR_NOTE = (
+    "cagr = (nav_last / nav_first) ^ (365 / elapsed_days) − 1，"
+    "elapsed_days 为首末快照 UTC 时刻差 ÷ 86400；"
+    "间隔 ≤ 0 或首末快照净值非正时无定义并给原因；"
+    "不足 365 天标记为短样本但仍输出已定义数值"
+)
+
+MONTHLY_RETURNS_KEY = "monthly_returns"
+MONTHLY_RETURN_UNITS_KEY = "monthly_return_units"
+MONTHLY_RETURNS_NOTE = (
+    "实际逐月收益按快照所属交易所本地日历月分组，取每月最后一个快照 nav；"
+    "首月前值为 initial_capital，之后为上月月末 nav；"
+    "monthly_geometric_return 为各月收益因子的几何平均，不是年化 ÷ 12；"
+    "monthly_return_std 用 ddof=1 且至少两个月；"
+    "与月历季节桶 seasonal_calendar_month_buckets 分开命名"
+)
+
+SHORT_SAMPLE_KEY = "short_sample"
+SHORT_SAMPLE_THRESHOLD_DAYS = 365
+
+#: 实际逐月收益条目的字段单位键。
+MONTHLY_RETURN_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "month_start_nav": "amount",
+        "month_end_nav": "amount",
+        "previous_nav": "amount",
+        "month_return": "return",
+        "trade_count": "count",
+        "closed_net_pnl": "amount",
+    }
 )
 
 #: 文件顶部的单位约定（类型 -> 含义）。
@@ -152,6 +215,13 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "gross_profit_ex_outliers": "amount",
         "gross_loss_ex_outliers": "amount",
         "profit_factor_ex_outliers": "ratio",
+        "nav_total_pnl": "amount",
+        "nav_total_return": "return",
+        "elapsed_days": "calendar_days",
+        "cagr": "return",
+        "monthly_geometric_return": "return",
+        "monthly_return_std": "ratio",
+        "monthly_return_to_std": "ratio",
     }
 )
 
@@ -170,12 +240,15 @@ SEASONAL_CALENDAR_MONTH_BUCKET_UNITS: Mapping[str, str] = MappingProxyType(
     }
 )
 
-#: 指标随附说明（平均每笔盈亏、去离群与月历季节桶口径）。
+#: 指标随附说明（平均每笔盈亏、去离群、月历季节桶、账户口径与逐月序列）。
 METRIC_NOTES: Mapping[str, str] = MappingProxyType(
     {
         "avg_trade_pnl": AVG_TRADE_PNL_NOTE,
         "outlier_sigma": OUTLIER_NOTE,
         SEASONAL_CALENDAR_MONTH_BUCKETS_KEY: SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE,
+        "nav_total_pnl": NAV_TOTAL_PNL_NOTE,
+        "cagr": CAGR_NOTE,
+        MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
     }
 )
 
@@ -294,11 +367,11 @@ def _read_holding(record: object, *, index: int, key: str) -> int:
     return raw
 
 
-def _read_exit_month(record: object, *, index: int) -> int:
-    """读取并校验交易记录的出场会话所在交易所本地日历月（1–12）。
+def _read_exit_month(record: object, *, index: int) -> tuple[int, int]:
+    """读取并校验交易记录的出场会话所在交易所本地日历月 ``(year, month)``。
 
     ``exit_time`` 必须是带时区偏移的 ISO 8601 时间；``instrument_key`` 决定交易所
-    时区，月界按交易所本地日历月而非 UTC 判断（#35、#54）。
+    时区，月界按交易所本地日历月而非 UTC 判断（#35、#54、#55）。
     """
     if not isinstance(record, Mapping):
         raise ValueError(f"trades[{index}] 必须是对象：{record!r}")
@@ -328,8 +401,109 @@ def _read_exit_month(record: object, *, index: int) -> int:
         raise ValueError(
             f"trades[{index}].exit_time 必须带时区偏移：{raw!r}"
         )
-    _, month = exchange_local_month(exit_time, exchange)
-    return month
+    return exchange_local_month(exit_time, exchange)
+
+
+@dataclass(frozen=True, slots=True)
+class _DailyPoint:
+    as_of: datetime
+    nav: Decimal
+
+
+def _parse_exchange(instrument_key: object) -> Exchange:
+    if not isinstance(instrument_key, str) or not instrument_key.strip():
+        raise ValueError(
+            f"instrument_key 必须是非空字符串：{instrument_key!r}"
+        )
+    try:
+        _, exchange = parse_instrument_key(instrument_key.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"instrument_key 不合法：{instrument_key!r}"
+        ) from exc
+    return exchange
+
+
+def _read_daily_as_of(record: object, *, index: int) -> datetime:
+    if not isinstance(record, Mapping):
+        raise ValueError(f"daily[{index}] 必须是对象：{record!r}")
+    raw = record.get("as_of")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"daily[{index}].as_of 必须是非空 ISO 8601 时间字符串：{raw!r}"
+        )
+    try:
+        moment = datetime.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"daily[{index}].as_of 不是合法 ISO 8601 时间：{raw!r}"
+        ) from exc
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError(
+            f"daily[{index}].as_of 必须带时区偏移：{raw!r}"
+        )
+    return moment
+
+
+def _read_daily_decimal(record: object, *, key: str, index: int) -> Decimal:
+    if not isinstance(record, Mapping):
+        raise ValueError(f"daily[{index}] 必须是对象：{record!r}")
+    raw = record.get(key)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"daily[{index}].{key} 必须是非空规范十进制字符串：{raw!r}"
+        )
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise ValueError(
+            f"daily[{index}].{key} 不是合法十进制数：{raw!r}"
+        ) from exc
+    if not value.is_finite():
+        raise ValueError(
+            f"daily[{index}].{key} 必须是有限数值：{raw!r}"
+        )
+    return value
+
+
+def _read_daily_points(
+    daily: Sequence[Mapping[str, Any]],
+    *,
+    instrument_key: str,
+) -> tuple[Exchange, list[_DailyPoint], Decimal]:
+    exchange = _parse_exchange(instrument_key)
+    if len(daily) == 0:
+        raise ValueError("daily 不能为空：至少需要一个交易日快照")
+    points: list[_DailyPoint] = []
+    initial_capital: Decimal | None = None
+    for index, record in enumerate(daily, start=1):
+        as_of = _read_daily_as_of(record, index=index)
+        nav = _read_daily_decimal(record, key="nav", index=index)
+        row_initial = _read_daily_decimal(
+            record, key="initial_capital", index=index
+        )
+        if initial_capital is None:
+            initial_capital = row_initial
+        elif row_initial != initial_capital:
+            raise ValueError(
+                f"daily[{index}].initial_capital 与首行不一致："
+                f"{row_initial} != {initial_capital}"
+            )
+        points.append(_DailyPoint(as_of=as_of, nav=nav))
+    assert initial_capital is not None
+    return exchange, points, initial_capital
+
+
+def _elapsed_days_between(first: datetime, last: datetime) -> Decimal:
+    delta = last - first
+    total_microseconds = (
+        delta.days * 86_400_000_000
+        + delta.seconds * 1_000_000
+        + delta.microseconds
+    )
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        return Decimal(total_microseconds) / Decimal(86_400_000_000)
 
 
 def _max_consecutive(pnls: Sequence[Decimal], *, wins: bool) -> int:
@@ -464,25 +638,184 @@ def _ratio_text(numerator: Decimal, denominator: Decimal) -> str:
     )
 
 
+def _build_monthly_returns(
+    points: Sequence[_DailyPoint],
+    *,
+    exchange: Exchange,
+    initial_capital: Decimal,
+    trade_month_counts: Mapping[tuple[int, int], int],
+    trade_month_pnls: Mapping[tuple[int, int], Decimal],
+) -> tuple[list[dict[str, Any]], list[str], list[Decimal | None], list[Decimal | None]]:
+    """按交易所本地日历月聚合快照，返回月序列、月份标签、原始收益与收益因子。"""
+    grouped: dict[tuple[int, int], list[_DailyPoint]] = {}
+    for point in points:
+        month_key = exchange_local_month(point.as_of, exchange)
+        grouped.setdefault(month_key, []).append(point)
+
+    entries: list[dict[str, Any]] = []
+    labels: list[str] = []
+    raw_returns: list[Decimal | None] = []
+    raw_factors: list[Decimal | None] = []
+    previous_nav = initial_capital
+    for (year, month), month_points in grouped.items():
+        label = f"{year:04d}-{month:02d}"
+        labels.append(label)
+        month_start_nav = month_points[0].nav
+        month_end_nav = month_points[-1].nav
+        entry_unavailable: dict[str, str] = {}
+        factor: Decimal | None = None
+        raw_return: Decimal | None = None
+        if previous_nav <= 0:
+            month_return: str | None = None
+            entry_unavailable["month_return"] = (
+                f"前值净值 "
+                f"{canonical_decimal(previous_nav, name='metric')} 非正（<= 0），"
+                f"{label} 月收益无定义"
+            )
+        else:
+            with localcontext() as context:
+                context.prec = _HIGH_PRECISION
+                factor = month_end_nav / previous_nav
+                raw_return = factor - 1
+            month_return = canonical_decimal(
+                _quantize(raw_return), name="metric"
+            )
+        entries.append(
+            {
+                "month": label,
+                "month_start_nav": canonical_decimal(
+                    month_start_nav, name="metric"
+                ),
+                "month_end_nav": canonical_decimal(
+                    month_end_nav, name="metric"
+                ),
+                "previous_nav": canonical_decimal(
+                    previous_nav, name="metric"
+                ),
+                "month_return": month_return,
+                "trade_count": trade_month_counts.get((year, month), 0),
+                "closed_net_pnl": canonical_decimal(
+                    trade_month_pnls.get((year, month), _ZERO),
+                    name="metric",
+                ),
+                "unavailable": entry_unavailable,
+            }
+        )
+        raw_returns.append(raw_return)
+        raw_factors.append(factor)
+        previous_nav = month_end_nav
+    return entries, labels, raw_returns, raw_factors
+
+
+def _monthly_geometric_return(
+    labels: Sequence[str],
+    raw_factors: Sequence[Decimal | None],
+) -> tuple[Decimal | None, str | None, str | None]:
+    missing = [
+        label
+        for label, factor in zip(labels, raw_factors, strict=True)
+        if factor is None
+    ]
+    if missing:
+        return (
+            None,
+            None,
+            f"月份 {', '.join(missing)} 月收益无定义，月几何收益无定义",
+        )
+    nonpositive = [
+        label
+        for label, factor in zip(labels, raw_factors, strict=True)
+        if factor is not None and factor <= 0
+    ]
+    if nonpositive:
+        return (
+            None,
+            None,
+            f"月份 {', '.join(nonpositive)} 的收益因子 1+r 非正，"
+            "月几何收益无定义",
+        )
+    try:
+        with localcontext() as context:
+            context.prec = _HIGH_PRECISION
+            product = Decimal(1)
+            for factor in raw_factors:
+                if factor is None:  # pragma: no cover - 已在上方拒绝
+                    raise ValueError("月收益因子缺失")
+                product *= factor
+            exponent = Decimal(1) / Decimal(len(raw_factors))
+            raw = (product ** exponent) - 1
+    except ArithmeticError:
+        return None, None, "月几何收益数值超出可表示范围或无定义"
+    if not raw.is_finite():
+        return None, None, "月几何收益数值超出可表示范围或无定义"
+    return raw, canonical_decimal(_quantize(raw), name="metric"), None
+
+
+def _monthly_return_std(
+    labels: Sequence[str],
+    raw_returns: Sequence[Decimal | None],
+) -> tuple[Decimal | None, str | None, str | None]:
+    if len(raw_returns) < 2:
+        return (
+            None,
+            None,
+            f"实际月份数 {len(raw_returns)} 不足 2 个，月度收益标准差无定义",
+        )
+    missing = [
+        label
+        for label, value in zip(labels, raw_returns, strict=True)
+        if value is None
+    ]
+    if missing:
+        return (
+            None,
+            None,
+            f"月份 {', '.join(missing)} 月收益无定义，月度收益标准差无定义",
+        )
+    defined: list[Decimal] = []
+    for value in raw_returns:
+        if value is None:  # pragma: no cover - 已在上方拒绝
+            raise ValueError("月收益缺失")
+        defined.append(value)
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        count = Decimal(len(defined))
+        mean = sum(defined, _ZERO) / count
+        squared = sum(
+            ((value - mean) * (value - mean) for value in defined), _ZERO
+        )
+        variance = squared / Decimal(len(defined) - 1)
+        raw = variance.sqrt()
+    return raw, canonical_decimal(_quantize(raw), name="metric"), None
+
+
 def build_metrics_content(
     *,
     trades: Sequence[Mapping[str, Any]],
+    daily: Sequence[Mapping[str, Any]],
+    instrument_key: str,
 ) -> dict[str, Any]:
-    """从落盘交易记录内容派生 ``metrics.json`` 除 schema/公式版本外的全部字段。
+    """从落盘交易与逐日曲线内容派生 ``metrics.json`` 除 schema/公式版本外的全部字段。
 
     ``trades`` 必须是与 ``trades.jsonl`` 行结构一致的记录字典序列，顺序即落盘
-    平仓顺序；这里读取 ``realized_pnl``（并校验可选的 ``outcome`` 与符号一致）、
-    ``holding_sessions``、``holding_calendar_days``、``instrument_key`` 与
-    ``exit_time``（用于按出场会话交易所本地日历月分桶），不接收领域对象、不访问
-    行情库或数据库。
+    平仓顺序；``daily`` 必须是与 ``daily.jsonl`` 行结构一致的逐日快照记录序列
+    （至少一行），提供 ``as_of``、``nav`` 与 ``initial_capital``；``instrument_key``
+    决定交易所时区，用于把快照与平仓交易归属到交易所本地日历月。本函数不接收
+    领域对象、不访问行情库或数据库；``nav_total_pnl`` 等账户口径与
+    ``closed_net_pnl`` 等已平仓交易口径分开计算、分开命名。
 
-    :raises ValueError: 记录不是对象、``realized_pnl`` 不是合法有限十进制字符串、
-        ``outcome`` 与 ``realized_pnl`` 符号矛盾、持仓跨度不是非负整数，或
-        ``instrument_key`` / ``exit_time`` 缺失或非法
+    :raises ValueError: 记录不是对象、``realized_pnl`` / ``nav`` /
+        ``initial_capital`` 不是合法有限十进制字符串、``outcome`` 与
+        ``realized_pnl`` 符号矛盾、持仓跨度不是非负整数、``daily`` 为空、
+        ``as_of`` / ``exit_time`` 缺失、无时区或非法、各行
+        ``initial_capital`` 不一致，或 ``instrument_key`` 缺失/非法
     """
+    exchange, daily_points, initial_capital = _read_daily_points(
+        daily, instrument_key=instrument_key
+    )
     entries: list[_HoldingEntry] = []
     pnls: list[Decimal] = []
-    exit_months: list[int] = []
+    exit_month_keys: list[tuple[int, int]] = []
     for index, record in enumerate(trades, start=1):
         pnl = _read_realized_pnl(record, index=index)
         sessions = _read_holding(
@@ -491,7 +824,7 @@ def build_metrics_content(
         calendar_days = _read_holding(
             record, index=index, key="holding_calendar_days"
         )
-        exit_months.append(_read_exit_month(record, index=index))
+        exit_month_keys.append(_read_exit_month(record, index=index))
         pnls.append(pnl)
         entries.append((pnl, sessions, calendar_days))
 
@@ -682,11 +1015,158 @@ def build_metrics_content(
         metrics.update(values)
         unavailable.update(reasons)
 
+    # ------------------------------------------------ B 组账户收益、年化与实际月度（#55）
+    nav_first = daily_points[0].nav
+    nav_last = daily_points[-1].nav
+    raw_elapsed_days = _elapsed_days_between(
+        daily_points[0].as_of, daily_points[-1].as_of
+    )
+    elapsed_days_text = canonical_decimal(
+        _quantize(raw_elapsed_days), name="metric"
+    )
+    nav_total_pnl = nav_last - initial_capital
+    metrics["nav_total_pnl"] = canonical_decimal(nav_total_pnl, name="metric")
+    metrics["elapsed_days"] = elapsed_days_text
+
+    if initial_capital <= 0:
+        metrics["nav_total_return"] = None
+        unavailable["nav_total_return"] = (
+            f"初始资金 {canonical_decimal(initial_capital, name='metric')} "
+            "非正（<= 0），净值总收益率无定义"
+        )
+    else:
+        metrics["nav_total_return"] = _ratio_text(
+            nav_total_pnl, initial_capital
+        )
+
+    if raw_elapsed_days <= 0:
+        metrics["cagr"] = None
+        unavailable["cagr"] = (
+            f"首末快照自然日间隔 {elapsed_days_text} 天（<= 0），复利年化无定义"
+        )
+    elif nav_first <= 0:
+        metrics["cagr"] = None
+        unavailable["cagr"] = (
+            f"首日快照净值 {canonical_decimal(nav_first, name='metric')} "
+            "非正（<= 0），复利年化无定义"
+        )
+    elif nav_last <= 0:
+        metrics["cagr"] = None
+        unavailable["cagr"] = (
+            f"末日快照净值 {canonical_decimal(nav_last, name='metric')} "
+            "非正（<= 0），复利年化无定义"
+        )
+    else:
+        try:
+            with localcontext() as context:
+                context.prec = _HIGH_PRECISION
+                ratio = nav_last / nav_first
+                exponent = Decimal(365) / raw_elapsed_days
+                raw_cagr = (ratio**exponent) - 1
+        except ArithmeticError:
+            raw_cagr = None
+        if raw_cagr is None or not raw_cagr.is_finite():
+            metrics["cagr"] = None
+            unavailable["cagr"] = "复利年化数值超出可表示范围或无定义"
+        else:
+            metrics["cagr"] = canonical_decimal(
+                _quantize(raw_cagr), name="metric"
+            )
+
+    trade_month_counts: dict[tuple[int, int], int] = {}
+    trade_month_pnls: dict[tuple[int, int], Decimal] = {}
+    for pnl, month_key in zip(pnls, exit_month_keys, strict=True):
+        trade_month_counts[month_key] = (
+            trade_month_counts.get(month_key, 0) + 1
+        )
+        trade_month_pnls[month_key] = (
+            trade_month_pnls.get(month_key, _ZERO) + pnl
+        )
+    (
+        monthly_entries,
+        month_labels,
+        raw_monthly_returns,
+        raw_monthly_factors,
+    ) = _build_monthly_returns(
+        daily_points,
+        exchange=exchange,
+        initial_capital=initial_capital,
+        trade_month_counts=trade_month_counts,
+        trade_month_pnls=trade_month_pnls,
+    )
+
+    raw_geo, geo_text, geo_reason = _monthly_geometric_return(
+        month_labels, raw_monthly_factors
+    )
+    if geo_text is None:
+        metrics["monthly_geometric_return"] = None
+        unavailable["monthly_geometric_return"] = (
+            geo_reason or "月几何收益无定义"
+        )
+    else:
+        metrics["monthly_geometric_return"] = geo_text
+
+    raw_std, std_text, std_reason = _monthly_return_std(
+        month_labels, raw_monthly_returns
+    )
+    if std_text is None:
+        metrics["monthly_return_std"] = None
+        unavailable["monthly_return_std"] = (
+            std_reason or "月度收益标准差无定义"
+        )
+    else:
+        metrics["monthly_return_std"] = std_text
+
+    if raw_geo is None:
+        metrics["monthly_return_to_std"] = None
+        unavailable["monthly_return_to_std"] = (
+            f"月几何收益无定义（{geo_reason or '无定义'}），月化波动比无定义"
+        )
+    elif raw_std is None:
+        metrics["monthly_return_to_std"] = None
+        unavailable["monthly_return_to_std"] = (
+            f"月度收益标准差无定义（{std_reason or '无定义'}），"
+            "月化波动比无定义"
+        )
+    elif raw_std == 0:
+        metrics["monthly_return_to_std"] = None
+        unavailable["monthly_return_to_std"] = (
+            "月度收益标准差为 0，月化波动比无定义"
+        )
+    else:
+        with localcontext() as context:
+            context.prec = _HIGH_PRECISION
+            raw_to_std = raw_geo / raw_std
+        metrics["monthly_return_to_std"] = canonical_decimal(
+            _quantize(raw_to_std), name="metric"
+        )
+
+    is_short_sample = raw_elapsed_days < Decimal(
+        SHORT_SAMPLE_THRESHOLD_DAYS
+    )
+    if is_short_sample:
+        short_sample_reason = (
+            f"首末快照自然日间隔 {elapsed_days_text} 天，不足 "
+            f"{SHORT_SAMPLE_THRESHOLD_DAYS} 天，标记为短样本"
+        )
+    else:
+        short_sample_reason = (
+            f"首末快照自然日间隔 {elapsed_days_text} 天，不少于 "
+            f"{SHORT_SAMPLE_THRESHOLD_DAYS} 天"
+        )
+    short_sample = {
+        "is_short_sample": is_short_sample,
+        "elapsed_days": elapsed_days_text,
+        "threshold_days": SHORT_SAMPLE_THRESHOLD_DAYS,
+        "reason": short_sample_reason,
+    }
+
+    # ------------------------------------------------ 月历季节桶（#54）
     pnls_by_month: dict[int, list[Decimal]] = {
         month: [] for month in range(1, 13)
     }
-    for pnl, month in zip(pnls, exit_months, strict=True):
-        pnls_by_month[month].append(pnl)
+    for pnl, month_key in zip(pnls, exit_month_keys, strict=True):
+        pnls_by_month[month_key[1]].append(pnl)
     seasonal_buckets = [
         _seasonal_month_bucket(month, pnls_by_month[month])
         for month in range(1, 13)
@@ -711,4 +1191,7 @@ def build_metrics_content(
         SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY: dict(
             SEASONAL_CALENDAR_MONTH_BUCKET_UNITS
         ),
+        MONTHLY_RETURNS_KEY: monthly_entries,
+        MONTHLY_RETURN_UNITS_KEY: dict(MONTHLY_RETURN_UNITS),
+        SHORT_SAMPLE_KEY: short_sample,
     }

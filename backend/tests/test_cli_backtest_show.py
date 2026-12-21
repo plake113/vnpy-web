@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 from pathlib import Path
@@ -26,8 +27,10 @@ from app.services.backtest import (
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRICS_FILENAME,
+    MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
+    SHORT_SAMPLE_KEY,
     TRADE_FILENAME,
 )
 from tests.test_cli_backtest import (
@@ -172,6 +175,21 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
             assert f"{key}：{value}" in output
     assert "说明：" in output
     assert AVG_TRADE_PNL_NOTE in output
+    short_sample = metrics[SHORT_SAMPLE_KEY]
+    assert short_sample["is_short_sample"] is True
+    assert (
+        f"短样本标记：是（阈值 {short_sample['threshold_days']} 自然日，"
+        f"{short_sample['reason']}）"
+    ) in output
+    assert "实际逐月收益（交易所本地日历月，与月历季节桶分开命名）：" in output
+    for entry in metrics[MONTHLY_RETURNS_KEY]:
+        assert f"month={entry['month']}" in output
+        assert f"month_return={entry['month_return']}" in output
+        assert f"month_start_nav={entry['month_start_nav']}" in output
+        assert f"month_end_nav={entry['month_end_nav']}" in output
+        assert f"previous_nav={entry['previous_nav']}" in output
+        assert f"trade_count={entry['trade_count']}" in output
+        assert f"closed_net_pnl={entry['closed_net_pnl']}" in output
     assert "月历季节桶" in output
     for bucket in metrics[SEASONAL_CALENDAR_MONTH_BUCKETS_KEY]:
         assert f"month={bucket['month']}" in output
@@ -460,3 +478,52 @@ def test_show_rejects_metrics_contradictions(
     assert "seasonal_calendar_month_buckets" in error
     assert "win_rate" in error
     assert "原因" in error
+
+    monthly_without_reason = _copy_directory(
+        published_directory,
+        tmp_path / "monthly-without-reason",
+    )
+    payload = _read_json(monthly_without_reason / METRICS_FILENAME)
+    payload[MONTHLY_RETURNS_KEY][0]["month_return"] = None
+    payload[MONTHLY_RETURNS_KEY][0]["unavailable"] = {}
+    (monthly_without_reason / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(monthly_without_reason)]) == 1
+    error = capsys.readouterr().err
+    assert MONTHLY_RETURNS_KEY in error
+    assert "month_return" in error
+    assert "原因" in error
+
+    monthly_duplicate = _copy_directory(
+        published_directory,
+        tmp_path / "monthly-duplicate",
+    )
+    payload = _read_json(monthly_duplicate / METRICS_FILENAME)
+    payload[MONTHLY_RETURNS_KEY].append(
+        copy.deepcopy(payload[MONTHLY_RETURNS_KEY][-1])
+    )
+    (monthly_duplicate / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(monthly_duplicate)]) == 1
+    error = capsys.readouterr().err
+    assert MONTHLY_RETURNS_KEY in error
+    assert "重复" in error
+
+    bad_short_sample = _copy_directory(
+        published_directory,
+        tmp_path / "bad-short-sample",
+    )
+    payload = _read_json(bad_short_sample / METRICS_FILENAME)
+    payload[SHORT_SAMPLE_KEY]["threshold_days"] = 0
+    (bad_short_sample / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(bad_short_sample)]) == 1
+    error = capsys.readouterr().err
+    assert SHORT_SAMPLE_KEY in error
+    assert "threshold_days" in error
