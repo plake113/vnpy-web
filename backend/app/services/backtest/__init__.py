@@ -33,6 +33,10 @@ from app.services.backtest.package import (
     ResultPackage,
     build_result_package,
 )
+from app.services.backtest.publish import (
+    publish_result_package,
+    result_directory_name,
+)
 from app.services.backtest.report import (
     DailyPositionReport,
     DailyReport,
@@ -96,8 +100,10 @@ __all__ = [
     "load_instrument_spec",
     "load_reference_calendar",
     "load_validated_daily_input",
+    "publish_result_package",
     "reference_calendar_from_bars",
     "resolve_date_range",
+    "result_directory_name",
     "run_daily_backtest",
     "validate_candidate_bars",
 ]
