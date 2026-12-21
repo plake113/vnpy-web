@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计与账户收益指标测试（issue #52–#56）。
+"""指标容器、已平仓交易统计与账户收益指标测试（issue #52–#58）。
 
 验证 ``metrics.json`` 的统一口径契约、A 组 / 基础交易指标、C 组利润来源
 （集中度、连续盈亏、持仓周期、月历季节桶与去离群辅助）以及 B 组账户收益、
@@ -21,7 +21,9 @@
   大于阈值剔除，原始总盈利/总亏损/盈利因子保留为主；
 - 账户收益、复利年化（365 天复利、首末快照实际自然日间隔）、不足一年短样本
   标记、按交易所本地日历月聚合的实际逐月序列（首月前值 initial_capital）、
-  月收益几何平均（ddof=1 标准差、月化波动比）及其无定义原因。
+  月收益几何平均（ddof=1 标准差、月化波动比）及其无定义原因；
+- 日度分布按日终盯市 nav 变化统计上涨/下跌/保白日、获利日占比与最大单日
+  增值/减值的金额、日收益率和日期（并列取最早，日终口径而非盘中）。
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ import pytest
 from app.services.backtest.metrics import (
     AVG_TRADE_PNL_NOTE,
     CAGR_NOTE,
+    DAILY_DISTRIBUTION_NOTE,
     DRAWDOWN_DETAIL_UNITS,
     DRAWDOWN_DETAIL_UNITS_KEY,
     DRAWDOWN_DETAILS_KEY,
@@ -226,6 +229,17 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "sortino": None,
         "ulcer_index": "0",
         "ulcer_performance_index": None,
+        "total_sessions": 1,
+        "up_days": 0,
+        "down_days": 0,
+        "flat_days": 1,
+        "up_day_ratio": "0",
+        "max_single_day_gain": None,
+        "max_single_day_gain_return": None,
+        "max_single_day_gain_session": None,
+        "max_single_day_loss": None,
+        "max_single_day_loss_return": None,
+        "max_single_day_loss_session": None,
     }
     assert set(content["unavailable"]) == {
         "cagr",
@@ -237,6 +251,12 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "sharpe",
         "sortino",
         "ulcer_performance_index",
+        "max_single_day_gain",
+        "max_single_day_gain_return",
+        "max_single_day_gain_session",
+        "max_single_day_loss",
+        "max_single_day_loss_return",
+        "max_single_day_loss_session",
     }
 
     # 文件顶部契约：单位约定、每指标单位、取整规则与说明。
@@ -305,6 +325,7 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "sharpe": SHARPE_NOTE,
         "sortino": SORTINO_NOTE,
         "ulcer_index": ULCER_NOTE,
+        "max_single_day_gain": DAILY_DISTRIBUTION_NOTE,
     }
     assert content["metric_units"]["max_asset_drawdown_amount"] == "amount"
     assert content["metric_units"]["max_asset_drawdown_pct"] == "ratio"
@@ -471,6 +492,12 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "sharpe",
         "sortino",
         "ulcer_performance_index",
+        "max_single_day_gain",
+        "max_single_day_gain_return",
+        "max_single_day_gain_session",
+        "max_single_day_loss",
+        "max_single_day_loss_return",
+        "max_single_day_loss_session",
     }
     assert content["metrics"]["nav_total_pnl"] == "0"
     assert content["metrics"]["nav_total_return"] == "0"
@@ -539,6 +566,17 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
         "sortino": None,
         "ulcer_index": "0",
         "ulcer_performance_index": None,
+        "total_sessions": 1,
+        "up_days": 0,
+        "down_days": 0,
+        "flat_days": 1,
+        "up_day_ratio": "0",
+        "max_single_day_gain": None,
+        "max_single_day_gain_return": None,
+        "max_single_day_gain_session": None,
+        "max_single_day_loss": None,
+        "max_single_day_loss_return": None,
+        "max_single_day_loss_session": None,
     }
     assert content["unavailable"]["profit_factor"]
     assert content["unavailable"]["avg_win"]
@@ -1896,3 +1934,201 @@ def test_build_metrics_content_requires_explicit_risk_free_rate() -> None:
             daily=_daily(),
             instrument_key="600000.XSHG",
         )  # type: ignore[call-arg]
+
+
+# ---------------------------------------------- D 组日度分布（#58）
+
+
+def test_daily_distribution_mixed_days_hand_calculated() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 7)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1100", "990", "990", "1050", "900"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    # 日终变化：+100、−110、0、+60、−150。
+    assert metrics["total_sessions"] == 5
+    assert metrics["up_days"] == 2
+    assert metrics["down_days"] == 2
+    assert metrics["flat_days"] == 1
+    assert metrics["up_day_ratio"] == "0.4"
+    assert metrics["max_single_day_gain"] == "100"
+    assert metrics["max_single_day_gain_return"] == "0.1"
+    assert metrics["max_single_day_gain_session"] == labels[0]
+    assert metrics["max_single_day_loss"] == "-150"
+    assert metrics["max_single_day_loss_return"] == "-0.1428571429"
+    assert metrics["max_single_day_loss_session"] == labels[4]
+    for key in (
+        "total_sessions",
+        "up_days",
+        "down_days",
+        "flat_days",
+        "up_day_ratio",
+        "max_single_day_gain",
+        "max_single_day_gain_return",
+        "max_single_day_gain_session",
+        "max_single_day_loss",
+        "max_single_day_loss_return",
+        "max_single_day_loss_session",
+    ):
+        assert key not in content["unavailable"]
+
+
+def test_daily_distribution_ties_pick_earliest_session() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 9)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1100", "1000", "1100", "1000", "900", "1000", "900"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["up_days"] == 3
+    assert metrics["down_days"] == 4
+    assert metrics["flat_days"] == 0
+    assert metrics["up_day_ratio"] == "0.4285714286"
+    assert metrics["max_single_day_gain"] == "100"
+    assert metrics["max_single_day_gain_return"] == "0.1"
+    assert metrics["max_single_day_gain_session"] == labels[0]
+    assert metrics["max_single_day_loss"] == "-100"
+    assert metrics["max_single_day_loss_return"] == "-0.0909090909"
+    assert metrics["max_single_day_loss_session"] == labels[1]
+
+
+def test_daily_distribution_zero_volatility_all_flat_days() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 5)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1000", "1000"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["total_sessions"] == 3
+    assert metrics["up_days"] == 0
+    assert metrics["down_days"] == 0
+    assert metrics["flat_days"] == 3
+    assert metrics["up_day_ratio"] == "0"
+    for key in (
+        "max_single_day_gain",
+        "max_single_day_gain_return",
+        "max_single_day_gain_session",
+    ):
+        _assert_null_with_reason(content, key)
+        assert "没有上涨日" in content["unavailable"][key]
+    for key in (
+        "max_single_day_loss",
+        "max_single_day_loss_return",
+        "max_single_day_loss_session",
+    ):
+        _assert_null_with_reason(content, key)
+        assert "没有下跌日" in content["unavailable"][key]
+
+
+def test_daily_distribution_single_session_boundaries() -> None:
+    up_label = "2024-01-02T07:00:00+00:00"
+    up = build_metrics_content(
+        trades=[],
+        daily=_daily(["1100"], as_ofs=[up_label], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+    up_metrics = up["metrics"]
+    assert up_metrics["total_sessions"] == 1
+    assert up_metrics["up_days"] == 1
+    assert up_metrics["down_days"] == 0
+    assert up_metrics["flat_days"] == 0
+    assert up_metrics["up_day_ratio"] == "1"
+    assert up_metrics["max_single_day_gain"] == "100"
+    assert up_metrics["max_single_day_gain_return"] == "0.1"
+    assert up_metrics["max_single_day_gain_session"] == up_label
+    _assert_null_with_reason(up, "max_single_day_loss")
+    assert "没有下跌日" in up["unavailable"]["max_single_day_loss"]
+
+    down_label = "2024-01-02T07:00:00+00:00"
+    down = build_metrics_content(
+        trades=[],
+        daily=_daily(["900"], as_ofs=[down_label], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+    down_metrics = down["metrics"]
+    assert down_metrics["total_sessions"] == 1
+    assert down_metrics["up_days"] == 0
+    assert down_metrics["down_days"] == 1
+    assert down_metrics["flat_days"] == 0
+    assert down_metrics["up_day_ratio"] == "0"
+    assert down_metrics["max_single_day_loss"] == "-100"
+    assert down_metrics["max_single_day_loss_return"] == "-0.1"
+    assert down_metrics["max_single_day_loss_session"] == down_label
+    _assert_null_with_reason(down, "max_single_day_gain")
+    assert "没有上涨日" in down["unavailable"]["max_single_day_gain"]
+
+
+def test_daily_distribution_nonpositive_previous_nav_has_undefined_return() -> (
+    None
+):
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2025-01-01T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["10", "20"],
+            as_ofs=labels,
+            initial_capital="0",
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["total_sessions"] == 2
+    assert metrics["up_days"] == 2
+    # 两个上涨日变化均为 +10，并列取最早；首日前值 0 非正，收益率无定义。
+    assert metrics["max_single_day_gain"] == "10"
+    assert metrics["max_single_day_gain_session"] == labels[0]
+    _assert_null_with_reason(content, "max_single_day_gain_return")
+    assert "前值净值" in content["unavailable"]["max_single_day_gain_return"]
+    assert "非正" in content["unavailable"]["max_single_day_gain_return"]
+    _assert_null_with_reason(content, "max_single_day_loss")
+    assert "没有下跌日" in content["unavailable"]["max_single_day_loss"]
+
+    loss = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["-10"],
+            as_ofs=[labels[0]],
+            initial_capital="0",
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+    assert loss["metrics"]["max_single_day_loss"] == "-10"
+    assert loss["metrics"]["max_single_day_loss_session"] == labels[0]
+    _assert_null_with_reason(loss, "max_single_day_loss_return")
+    assert "前值净值" in loss["unavailable"]["max_single_day_loss_return"]

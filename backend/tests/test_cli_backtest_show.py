@@ -23,6 +23,7 @@ import pytest
 from app.cli import backtest as cli
 from app.services.backtest import (
     AVG_TRADE_PNL_NOTE,
+    DAILY_DISTRIBUTION_NOTE,
     DAILY_FILENAME,
     DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
@@ -191,6 +192,25 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
     assert SHARPE_NOTE in output
     assert SORTINO_NOTE in output
     assert ULCER_NOTE in output
+    assert DAILY_DISTRIBUTION_NOTE in output
+    for key in (
+        "total_sessions",
+        "up_days",
+        "down_days",
+        "flat_days",
+        "up_day_ratio",
+        "max_single_day_gain",
+        "max_single_day_gain_return",
+        "max_single_day_gain_session",
+        "max_single_day_loss",
+        "max_single_day_loss_return",
+        "max_single_day_loss_session",
+    ):
+        assert key in metrics["metrics"]
+        if metrics["metrics"][key] is None:
+            assert f"{key}：null" in output
+        else:
+            assert f"{key}：{metrics['metrics'][key]}" in output
     short_sample = metrics[SHORT_SAMPLE_KEY]
     assert short_sample["is_short_sample"] is True
     assert (

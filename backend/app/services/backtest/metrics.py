@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#57）。
+"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#58）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
 本模块接收与 ``trades.jsonl`` / ``daily.jsonl`` 文件行一致的 JSON 记录字典（十进制
@@ -83,6 +83,15 @@
   (cagr − risk_free_rate_annual) / ulcer_index`` 复用复利年化。有效样本不足、
   分母 ≤ 0 或任一分量无定义时为 ``null`` 并给原因；不输出未定义公式的
   “ULCER 比率”。
+- D 组日度分布（#58）：
+  逐日 ``nav_t − nav_{t−1}``（首日前值取 ``initial_capital``）>0 为上涨日、<0 为
+  下跌日、=0 为保白日，输出 ``total_sessions``、``up_days`` / ``down_days`` /
+  ``flat_days`` 与 ``up_day_ratio = up_days / total_sessions``；
+  ``max_single_day_gain`` / ``max_single_day_loss`` 及其 ``_return`` / ``_session``
+  分别记录日终净值变化的最大正值/最负值（带符号）、对应日收益率与前值计算口径下
+  的会话时间，并列时取最早会话；无上涨日/下跌日或无有效前值时置 ``null`` 并给
+  原因。这里的“最大单日”是日终净值变化，不是盘中最大浮盈，与最大回撤、交易盈亏
+  分属不同口径。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -106,6 +115,7 @@ from app.services.backtest.encoding import canonical_decimal, format_utc_datetim
 __all__ = [
     "AVG_TRADE_PNL_NOTE",
     "CAGR_NOTE",
+    "DAILY_DISTRIBUTION_NOTE",
     "DRAWDOWN_DETAILS_KEY",
     "DRAWDOWN_DETAILS_NOTE",
     "DRAWDOWN_DETAIL_UNITS",
@@ -242,6 +252,15 @@ ULCER_NOTE = (
     "不输出源材料未定义公式的 ULCER 比率"
 )
 
+#: 日度分布口径说明（#58）。
+DAILY_DISTRIBUTION_NOTE = (
+    "日度分布按日终盯市 nav 变化 nav_t − 前值（首日前值取 initial_capital）"
+    "分类：>0 为上涨日、<0 为下跌日、=0 为保白日；"
+    "最大单日增值/最大单日减值取日终净值变化的最大正值/最负值（带符号），"
+    "并列时取最早会话；日收益率 = 日终净值变化 ÷ 前值，前值非正时无定义；"
+    "这里是日终净值口径，不是盘中最大浮盈，与最大回撤、交易盈亏分属不同口径"
+)
+
 #: 回撤明细中会话时间、布尔与持续期字段的单位键。
 DRAWDOWN_DETAIL_UNITS: Mapping[str, str] = MappingProxyType(
     {
@@ -342,6 +361,17 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "sortino": "ratio",
         "ulcer_index": "ratio",
         "ulcer_performance_index": "ratio",
+        "total_sessions": "count",
+        "up_days": "count",
+        "down_days": "count",
+        "flat_days": "count",
+        "up_day_ratio": "ratio",
+        "max_single_day_gain": "amount",
+        "max_single_day_gain_return": "return",
+        "max_single_day_gain_session": "session",
+        "max_single_day_loss": "amount",
+        "max_single_day_loss_return": "return",
+        "max_single_day_loss_session": "session",
     }
 )
 
@@ -374,6 +404,7 @@ METRIC_NOTES: Mapping[str, str] = MappingProxyType(
         "sharpe": SHARPE_NOTE,
         "sortino": SORTINO_NOTE,
         "ulcer_index": ULCER_NOTE,
+        "max_single_day_gain": DAILY_DISTRIBUTION_NOTE,
     }
 )
 
@@ -659,6 +690,112 @@ def _valid_daily_returns(
                 returns.append(point.nav / previous - Decimal(1))
         previous = point.nav
     return returns
+
+
+@dataclass(frozen=True, slots=True)
+class _DailyChange:
+    session: str
+    previous_nav: Decimal
+    change: Decimal
+    raw_return: Decimal | None
+
+
+def _build_daily_distribution(
+    points: Sequence[_DailyPoint],
+    initial_capital: Decimal,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """按日终盯市净值变化统计涨跌保白日及最大单日增值/减值（#58）。"""
+    changes: list[_DailyChange] = []
+    previous = initial_capital
+    for point in points:
+        session = format_utc_datetime(point.as_of, name="daily.as_of")
+        change = point.nav - previous
+        raw_return: Decimal | None = None
+        if previous > 0:
+            with localcontext() as context:
+                context.prec = _HIGH_PRECISION
+                raw_return = point.nav / previous - Decimal(1)
+        changes.append(
+            _DailyChange(
+                session=session,
+                previous_nav=previous,
+                change=change,
+                raw_return=raw_return,
+            )
+        )
+        previous = point.nav
+
+    up_changes = [entry for entry in changes if entry.change > 0]
+    down_changes = [entry for entry in changes if entry.change < 0]
+    total_sessions = len(changes)
+    values: dict[str, Any] = {
+        "total_sessions": total_sessions,
+        "up_days": len(up_changes),
+        "down_days": len(down_changes),
+        "flat_days": sum(1 for entry in changes if entry.change == 0),
+        "up_day_ratio": _ratio_text(
+            Decimal(len(up_changes)), Decimal(total_sessions)
+        ),
+    }
+    unavailable: dict[str, str] = {}
+
+    def _extreme_entry(
+        candidates: Sequence[_DailyChange],
+        *,
+        largest: bool,
+    ) -> _DailyChange:
+        extreme = candidates[0]
+        for candidate in candidates[1:]:
+            if largest:
+                if candidate.change > extreme.change:
+                    extreme = candidate
+            elif candidate.change < extreme.change:
+                extreme = candidate
+        return extreme
+
+    for prefix, candidates, direction, largest, empty_reason in (
+        (
+            "max_single_day_gain",
+            up_changes,
+            "增值",
+            True,
+            "没有上涨日（日终净值变化 > 0）",
+        ),
+        (
+            "max_single_day_loss",
+            down_changes,
+            "减值",
+            False,
+            "没有下跌日（日终净值变化 < 0）",
+        ),
+    ):
+        if not candidates:
+            values[prefix] = None
+            unavailable[prefix] = f"{empty_reason}，最大单日{direction}金额无定义"
+            values[f"{prefix}_return"] = None
+            unavailable[f"{prefix}_return"] = (
+                f"{empty_reason}，最大单日{direction}日收益率无定义"
+            )
+            values[f"{prefix}_session"] = None
+            unavailable[f"{prefix}_session"] = (
+                f"{empty_reason}，最大单日{direction}日期无定义"
+            )
+            continue
+        extreme = _extreme_entry(candidates, largest=largest)
+        values[prefix] = canonical_decimal(extreme.change, name="metric")
+        values[f"{prefix}_session"] = extreme.session
+        if extreme.raw_return is None:
+            values[f"{prefix}_return"] = None
+            unavailable[f"{prefix}_return"] = (
+                f"最大单日{direction}交易日 {extreme.session} 的前值净值 "
+                f"{canonical_decimal(extreme.previous_nav, name='metric')} "
+                "非正（<= 0），日收益率无定义"
+            )
+        else:
+            values[f"{prefix}_return"] = canonical_decimal(
+                _quantize(extreme.raw_return), name="metric"
+            )
+    return values, unavailable
 
 
 def _elapsed_days_between(first: datetime, last: datetime) -> Decimal:
@@ -1811,6 +1948,13 @@ def build_metrics_content(
         metrics["ulcer_performance_index"] = canonical_decimal(
             _quantize(raw_upi), name="metric"
         )
+
+    # ------------------------------------------------ D 组日度分布（#58）
+    daily_distribution_values, daily_distribution_unavailable = (
+        _build_daily_distribution(daily_points, initial_capital)
+    )
+    metrics.update(daily_distribution_values)
+    unavailable.update(daily_distribution_unavailable)
 
     drawdown_details = {
         "asset": _curve_drawdown_details(asset_drawdown),

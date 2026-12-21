@@ -21,6 +21,7 @@ from app.services.backtest.daily_range import (
 from app.services.backtest.metrics import (
     AVG_TRADE_PNL_NOTE,
     CAGR_NOTE,
+    DAILY_DISTRIBUTION_NOTE,
     DRAWDOWN_DETAIL_UNITS,
     DRAWDOWN_DETAIL_UNITS_KEY,
     DRAWDOWN_DETAILS_KEY,
@@ -101,6 +102,7 @@ __all__ = [
     "ARTIFACT_FILENAMES",
     "AVG_TRADE_PNL_NOTE",
     "CAGR_NOTE",
+    "DAILY_DISTRIBUTION_NOTE",
     "DAILY_FILENAME",
     "DRAWDOWN_DETAILS_KEY",
     "DRAWDOWN_DETAILS_NOTE",
