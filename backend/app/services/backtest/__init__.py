@@ -18,6 +18,14 @@ from app.services.backtest.daily_range import (
     resolve_date_range,
     validate_candidate_bars,
 )
+from app.services.backtest.run import (
+    ALWAYS_TRADABLE_NAME,
+    ALWAYS_TRADABLE_VERSION,
+    RunContext,
+    RunInput,
+    RunResult,
+    run_daily_backtest,
+)
 from app.services.backtest.spec import (
     InstrumentMetadata,
     InstrumentSpecPreset,
@@ -29,6 +37,8 @@ from app.services.backtest.spec import (
 )
 
 __all__ = [
+    "ALWAYS_TRADABLE_NAME",
+    "ALWAYS_TRADABLE_VERSION",
     "REFERENCE_CALENDAR_INSTRUMENT_KEY",
     "RUN_TIMEZONE_NAME",
     "DailyDateRange",
@@ -36,6 +46,9 @@ __all__ = [
     "InstrumentSpecPreset",
     "InstrumentSpecSources",
     "ResolvedInstrumentSpec",
+    "RunContext",
+    "RunInput",
+    "RunResult",
     "SpecFieldSource",
     "ValidatedDailyInput",
     "adapt_daily_bar",
@@ -47,5 +60,6 @@ __all__ = [
     "load_validated_daily_input",
     "reference_calendar_from_bars",
     "resolve_date_range",
+    "run_daily_backtest",
     "validate_candidate_bars",
 ]

@@ -1,0 +1,292 @@
+"""V2 日线内存运行服务与运行输入（issue #44）。
+
+把一次日线回测所需的显式输入编排成可复现的 V2 引擎调用：
+
+1. 在推进任何数据读取前校验全部运行输入（缺失无风险利率、非法资金/回看/利率、
+   非法日期与策略标识等都拒绝，不设隐式默认）；
+2. 载入参考日历 → 校验本地起止交易日区间 → 读取并适配候选日线 → 校验逐会话对齐；
+3. 用 ``instruments`` 元数据子集与运行时规格预设组装 :class:`InstrumentSpec`，
+   记录四项字段的实际来源；
+4. 显式选择 :class:`AlwaysTradable` 作为首版全可交易 overlay 并记入运行上下文，
+   不把这一假设藏成引擎默认；
+5. 调用纯内存 V2 引擎，返回带运行上下文、最终 ``Observation``、逐日快照、执行事件
+   账本与平仓交易明细的内存结果。
+
+服务本身同步、只读：既不写结果文件也不访问数据库，策略通过 ``Policy`` 协议传入。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+
+from app.domain.backtest import (
+    BacktestResult,
+    ClosedTrade,
+    DailySnapshot,
+    ExecutionEvent,
+    Observation,
+    run_backtest,
+)
+from app.domain.environment import AlwaysTradable, BacktestEnvironment, InstrumentSpec
+from app.domain.strategy import ExecutionRecord, Policy
+from app.domain.symbols import parse_instrument_key
+from app.services.backtest.daily_range import load_validated_daily_input
+from app.services.backtest.spec import (
+    InstrumentMetadata,
+    InstrumentSpecPreset,
+    InstrumentSpecSources,
+    assemble_instrument_spec,
+)
+from app.services.market_store import MarketStore
+
+__all__ = [
+    "ALWAYS_TRADABLE_NAME",
+    "ALWAYS_TRADABLE_VERSION",
+    "RunContext",
+    "RunInput",
+    "RunResult",
+    "run_daily_backtest",
+]
+
+#: 首版显式全可交易 overlay 的名称与版本（写入运行上下文与后续 manifest）。
+ALWAYS_TRADABLE_NAME = "AlwaysTradable"
+ALWAYS_TRADABLE_VERSION = "1"
+
+
+def _require_date(value: object, name: str) -> date:
+    if isinstance(value, datetime) or not isinstance(value, date):
+        raise ValueError(f"{name} 必须是 date 日期：{value!r}")
+    return value
+
+
+def _require_decimal(
+    value: object,
+    name: str,
+    *,
+    strictly_positive: bool = False,
+    non_negative: bool = False,
+) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise ValueError(f"{name} 必须是 Decimal：{value!r}")
+    if not value.is_finite():
+        raise ValueError(f"{name} 必须是有限数值：{value!r}")
+    if strictly_positive and value <= 0:
+        raise ValueError(f"{name} 必须为正数：{value!r}")
+    if non_negative and value < 0:
+        raise ValueError(f"{name} 不能为负数：{value!r}")
+    return value
+
+
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须是整数：{value!r}")
+    if value <= 0:
+        raise ValueError(f"{name} 必须为正整数：{value!r}")
+    return value
+
+
+def _require_non_empty_str(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} 必须是字符串：{value!r}")
+    if not value.strip():
+        raise ValueError(f"{name} 不能为空：{value!r}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class RunInput:
+    """一次日线回测运行的全部显式输入；构造时即完成校验，不设隐式默认。
+
+    :param instrument_key: 跨交易所合约键，如 ``600000.XSHG``
+    :param start_date: 起始交易日（Asia/Shanghai 本地日期，含端点）
+    :param end_date: 结束交易日（Asia/Shanghai 本地日期，含端点）
+    :param initial_capital: 正的初始资金（``Decimal``）
+    :param lookback_bars: 正整数回看窗口长度
+    :param risk_free_rate_annual: 必须显式给出的年化无风险利率（十进制小数，
+        0 可以但必须明确传入）
+    :param spec_preset: 运行时显式交易规格预设
+    :param policy: 任意实现 ``Policy`` 协议的可调用策略
+    :param strategy_id: 策略标识（写入运行上下文）
+    :param strategy_version: 策略版本（写入运行上下文）
+    :param metadata: 可选的 ``instruments`` 元数据子集；缺失项仍由预设补齐
+    """
+
+    instrument_key: str
+    start_date: date
+    end_date: date
+    initial_capital: Decimal
+    lookback_bars: int
+    risk_free_rate_annual: Decimal
+    spec_preset: InstrumentSpecPreset
+    policy: Policy
+    strategy_id: str
+    strategy_version: str
+    metadata: InstrumentMetadata | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.instrument_key, str):
+            raise ValueError(f"instrument_key 必须是字符串：{self.instrument_key!r}")
+        parse_instrument_key(self.instrument_key)
+        _require_date(self.start_date, "start_date")
+        _require_date(self.end_date, "end_date")
+        if self.start_date > self.end_date:
+            raise ValueError(
+                f"起始交易日 {self.start_date.isoformat()} 不能晚于结束交易日 "
+                f"{self.end_date.isoformat()}"
+            )
+        _require_decimal(
+            self.initial_capital, "initial_capital", strictly_positive=True
+        )
+        _require_positive_int(self.lookback_bars, "lookback_bars")
+        _require_decimal(
+            self.risk_free_rate_annual, "risk_free_rate_annual", non_negative=True
+        )
+        if not isinstance(self.spec_preset, InstrumentSpecPreset):
+            raise ValueError(
+                f"spec_preset 必须是 InstrumentSpecPreset：{self.spec_preset!r}"
+            )
+        if not callable(self.policy):
+            raise ValueError(f"policy 必须可调用：{self.policy!r}")
+        _require_non_empty_str(self.strategy_id, "strategy_id")
+        _require_non_empty_str(self.strategy_version, "strategy_version")
+        if self.metadata is not None and not isinstance(
+            self.metadata, InstrumentMetadata
+        ):
+            raise ValueError(
+                f"metadata 必须是 InstrumentMetadata 或 None：{self.metadata!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class RunContext:
+    """已校验的运行输入、实际会话区间、规格来源与显式环境假设。"""
+
+    instrument_key: str
+    start_date: date
+    end_date: date
+    initial_capital: Decimal
+    lookback_bars: int
+    risk_free_rate_annual: Decimal
+    spec_preset: InstrumentSpecPreset
+    policy: Policy
+    strategy_id: str
+    strategy_version: str
+    metadata: InstrumentMetadata | None
+    sessions: tuple[datetime, ...]
+    instrument_spec: InstrumentSpec
+    spec_sources: InstrumentSpecSources
+    tradability_name: str
+    tradability_version: str
+
+    def __post_init__(self) -> None:
+        sessions = tuple(self.sessions)
+        if not sessions:
+            raise ValueError("sessions 不能为空")
+        object.__setattr__(self, "sessions", sessions)
+
+    @property
+    def first_session(self) -> datetime:
+        """实际运行区间的首个交易日会话（UTC 收盘时刻）。"""
+        return self.sessions[0]
+
+    @property
+    def last_session(self) -> datetime:
+        """实际运行区间的最后一个交易日会话（UTC 收盘时刻）。"""
+        return self.sessions[-1]
+
+    @property
+    def session_count(self) -> int:
+        """实际运行的交易日数量。"""
+        return len(self.sessions)
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult:
+    """内存运行结果：运行上下文与完整 V2 引擎结果。"""
+
+    context: RunContext
+    backtest_result: BacktestResult
+
+    @property
+    def final_observation(self) -> Observation:
+        """最终 Observation（保留既有只读最终状态用法）。"""
+        return self.backtest_result.final_observation
+
+    @property
+    def snapshots(self) -> tuple[DailySnapshot, ...]:
+        """逐日收盘快照。"""
+        return self.backtest_result.snapshots
+
+    @property
+    def execution_ledger(self) -> tuple[ExecutionEvent, ...]:
+        """全运行有序执行事件账本。"""
+        return self.backtest_result.execution_ledger
+
+    @property
+    def executions(self) -> tuple[ExecutionRecord, ...]:
+        """账本记录投影。"""
+        return self.backtest_result.executions
+
+    @property
+    def trades(self) -> tuple[ClosedTrade, ...]:
+        """逐笔平仓交易明细。"""
+        return self.backtest_result.trades
+
+
+def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
+    """运行一次单标的日线 V2 内存回测并返回运行上下文与结果。
+
+    调用链固定为：参考日历 → 区间与逐会话完整性校验 → 日线适配 → 规格组装 →
+    显式 ``AlwaysTradable`` → V2 引擎。策略实例在调用前已由 :class:`RunInput`
+    校验为可调用，本服务不写结果文件、不访问数据库。
+
+    :raises ValueError: 运行输入非法、区间/数据/规格校验失败
+    """
+    if not isinstance(run_input, RunInput):
+        raise ValueError(f"run_input 必须是 RunInput：{run_input!r}")
+
+    validated = load_validated_daily_input(
+        store,
+        run_input.instrument_key,
+        run_input.start_date,
+        run_input.end_date,
+    )
+    resolved_spec = assemble_instrument_spec(
+        run_input.instrument_key,
+        run_input.spec_preset,
+        metadata=run_input.metadata,
+    )
+    overlay = AlwaysTradable()
+    environment = BacktestEnvironment(
+        calendar=validated.calendar,
+        instrument_specs={run_input.instrument_key: resolved_spec.spec},
+        tradability=overlay,
+    )
+    backtest_result = run_backtest(
+        initial_capital=run_input.initial_capital,
+        bars=validated.bars,
+        environment=environment,
+        lookback_bars=run_input.lookback_bars,
+        policy=run_input.policy,
+    )
+    context = RunContext(
+        instrument_key=run_input.instrument_key,
+        start_date=run_input.start_date,
+        end_date=run_input.end_date,
+        initial_capital=run_input.initial_capital,
+        lookback_bars=run_input.lookback_bars,
+        risk_free_rate_annual=run_input.risk_free_rate_annual,
+        spec_preset=run_input.spec_preset,
+        policy=run_input.policy,
+        strategy_id=run_input.strategy_id,
+        strategy_version=run_input.strategy_version,
+        metadata=run_input.metadata,
+        sessions=validated.sessions,
+        instrument_spec=resolved_spec.spec,
+        spec_sources=resolved_spec.sources,
+        tradability_name=ALWAYS_TRADABLE_NAME,
+        tradability_version=ALWAYS_TRADABLE_VERSION,
+    )
+    return RunResult(context=context, backtest_result=backtest_result)
