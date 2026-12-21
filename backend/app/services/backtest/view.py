@@ -20,6 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.services.backtest.metrics import (
+    SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
+    SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
+    SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
+)
 from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
     DAILY_FILENAME,
@@ -336,7 +341,12 @@ def _validate_metrics(
     if note is not None and not isinstance(note, str):
         raise ValueError(f"{name} 的 'note' 必须是字符串或 null")
 
-    for field in ("units", "metric_units", "notes"):
+    for field in (
+        "units",
+        "metric_units",
+        "notes",
+        SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
+    ):
         if field not in payload:
             continue
         mapping = payload[field]
@@ -388,6 +398,62 @@ def _validate_metrics(
             raise ValueError(
                 f"指标 {key!r} 值为 null 但未在 unavailable 中给出原因"
             )
+    buckets = payload.get(SEASONAL_CALENDAR_MONTH_BUCKETS_KEY)
+    if buckets is not None:
+        if not isinstance(buckets, list):
+            raise ValueError(
+                f"{name} 的 {SEASONAL_CALENDAR_MONTH_BUCKETS_KEY!r} 必须是列表"
+            )
+        seen_months: set[int] = set()
+        for index, bucket in enumerate(buckets):
+            label = f"{name}.{SEASONAL_CALENDAR_MONTH_BUCKETS_KEY}[{index}]"
+            if not isinstance(bucket, dict):
+                raise ValueError(f"{label} 必须是对象")
+            month = bucket.get("month")
+            if (
+                isinstance(month, bool)
+                or not isinstance(month, int)
+                or not 1 <= month <= 12
+            ):
+                raise ValueError(
+                    f"{label}.month 必须是 1–12 的整数：{month!r}"
+                )
+            if month in seen_months:
+                raise ValueError(f"{label}.month 重复：{month}")
+            seen_months.add(month)
+            bucket_unavailable = bucket.get("unavailable")
+            if not isinstance(bucket_unavailable, dict):
+                raise ValueError(f"{label} 缺少对象字段 'unavailable'")
+            for key in SEASONAL_CALENDAR_MONTH_BUCKET_UNITS:
+                if key not in bucket:
+                    raise ValueError(f"{label} 缺少指标字段 {key!r}")
+            for key in bucket:
+                if key in ("month", "unavailable"):
+                    continue
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(
+                        f"{label} 的指标键必须是非空字符串：{key!r}"
+                    )
+            for key, reason in bucket_unavailable.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(
+                        f"{label}.unavailable 的键必须是非空字符串：{key!r}"
+                    )
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError(
+                        f"{label}.unavailable.{key} 必须是非空原因字符串"
+                    )
+            for key in SEASONAL_CALENDAR_MONTH_BUCKET_UNITS:
+                bucket_value = bucket[key]
+                if key in bucket_unavailable and bucket_value is not None:
+                    raise ValueError(
+                        f"{label} 指标 {key!r} 同时出现在 metrics 数值与 "
+                        "unavailable 原因中"
+                    )
+                if bucket_value is None and key not in bucket_unavailable:
+                    raise ValueError(
+                        f"{label} 指标 {key!r} 值为 null 但未在 unavailable 中给出原因"
+                    )
     for index, item in enumerate(inapplicable):
         if isinstance(item, str):
             if not item.strip():

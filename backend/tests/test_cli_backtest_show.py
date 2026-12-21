@@ -27,6 +27,7 @@ from app.services.backtest import (
     MANIFEST_FILENAME,
     METRICS_FILENAME,
     POSITION_FILENAME,
+    SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     TRADE_FILENAME,
 )
 from tests.test_cli_backtest import (
@@ -171,6 +172,9 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
             assert f"{key}：{value}" in output
     assert "说明：" in output
     assert AVG_TRADE_PNL_NOTE in output
+    assert "月历季节桶" in output
+    for bucket in metrics[SEASONAL_CALENDAR_MONTH_BUCKETS_KEY]:
+        assert f"month={bucket['month']}" in output
     assert "不适用：" in output
     assert (
         f"逐日结果：{published_directory / DAILY_FILENAME}"
@@ -438,4 +442,21 @@ def test_show_rejects_metrics_contradictions(
     assert cli.main(["show", str(null_without_reason)]) == 1
     error = capsys.readouterr().err
     assert "profit_factor" in error
+    assert "原因" in error
+
+    seasonal_without_reason = _copy_directory(
+        published_directory,
+        tmp_path / "seasonal-without-reason",
+    )
+    payload = _read_json(seasonal_without_reason / METRICS_FILENAME)
+    payload[SEASONAL_CALENDAR_MONTH_BUCKETS_KEY][0]["win_rate"] = None
+    payload[SEASONAL_CALENDAR_MONTH_BUCKETS_KEY][0]["unavailable"] = {}
+    (seasonal_without_reason / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(seasonal_without_reason)]) == 1
+    error = capsys.readouterr().err
+    assert "seasonal_calendar_month_buckets" in error
+    assert "win_rate" in error
     assert "原因" in error

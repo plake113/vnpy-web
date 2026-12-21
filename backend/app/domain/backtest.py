@@ -121,6 +121,7 @@ __all__ = [
     "BacktestResult",
     "ClosedTrade",
     "DailySnapshot",
+    "exchange_local_month",
     "TradingCalendar",
     "TradeOutcome",
     "Bar",
@@ -455,7 +456,7 @@ def _zoneinfo(name: str) -> ZoneInfo:
     return tz
 
 
-def _exchange_local_month(moment: datetime, exchange: Exchange) -> tuple[int, int]:
+def exchange_local_month(moment: datetime, exchange: Exchange) -> tuple[int, int]:
     """返回某个交易所在该时刻的本地日历月 ``(year, month)``。"""
     tz_name = _EXCHANGE_TIMEZONE_NAMES.get(exchange)
     local = moment if tz_name is None else moment.astimezone(_zoneinfo(tz_name))
@@ -470,11 +471,11 @@ def _decision_month(
     """取当前在场标的中最靠前的交易所本地月份，兼容跨时区多标的时钟。"""
     if not current_bars:
         return max(
-            _exchange_local_month(as_of, exchange)
+            exchange_local_month(as_of, exchange)
             for exchange in exchanges_by_key.values()
         )
     return max(
-        _exchange_local_month(as_of, exchanges_by_key[key]) for key in current_bars
+        exchange_local_month(as_of, exchanges_by_key[key]) for key in current_bars
     )
 
 
