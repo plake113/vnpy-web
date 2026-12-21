@@ -1,0 +1,260 @@
+"""运行区间与日线完整性（issue #42）。
+
+把运行期传入的 ``instrument_key`` 与 Asia/Shanghai 本地起止交易日变成经过校验的真实
+输入：
+
+- 起止交易日按交易所本地日期（``Asia/Shanghai``）解释、两端包含，且必须是参考交易日
+  历（``000300.XSHG`` 日线）中的会话；反向区间、非交易日端点、未知代码、区间内无数据
+  都在推进任何状态前明确失败；
+- 候选品种日线自其首个有效会话起直至运行结束，必须与所选参考日历逐会话一一对齐：
+  缺行、重复、逆序、非会话日 bar 或多余时刻一律拒绝；首个有效会话之前允许没有 bar；
+- 不补行、不缩区间、不换标的，也不施加上市年限、流动性、ETF、ST 等任何筛选标准。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from app.domain.environment import TradingCalendar
+from app.domain.strategy import Bar
+from app.domain.symbols import parse_instrument_key
+from app.services.backtest.daily import load_daily_bars, load_reference_calendar
+from app.services.market_store import MarketStore
+
+__all__ = [
+    "RUN_TIMEZONE_NAME",
+    "DailyDateRange",
+    "ValidatedDailyInput",
+    "load_validated_daily_input",
+    "resolve_date_range",
+    "validate_candidate_bars",
+]
+
+#: 起止交易日的本地解释时区：交易所所在地的日历日。
+RUN_TIMEZONE_NAME = "Asia/Shanghai"
+_RUN_TIMEZONE = ZoneInfo(RUN_TIMEZONE_NAME)
+
+
+def _is_aware(value: object) -> bool:
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.utcoffset() is not None
+    )
+
+
+def _require_date(value: object, name: str) -> date:
+    if isinstance(value, datetime) or not isinstance(value, date):
+        raise ValueError(f"{name} 必须是 date 日期：{value!r}")
+    return value
+
+
+def _local_date(moment: datetime) -> date:
+    """把带时区的收盘时刻换算成交易所本地日历日。"""
+    return moment.astimezone(_RUN_TIMEZONE).date()
+
+
+def _local_date_query_bounds(
+    start_date: date, end_date: date
+) -> tuple[datetime, datetime]:
+    """把本地起止日期（两端包含）换成行情库半开查询区间 ``[start, end)``（UTC）。"""
+    start_local = datetime.combine(start_date, time.min, tzinfo=_RUN_TIMEZONE)
+    end_local = datetime.combine(
+        end_date + timedelta(days=1), time.min, tzinfo=_RUN_TIMEZONE
+    )
+    return start_local.astimezone(UTC), end_local.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class DailyDateRange:
+    """已校验的本地起止交易日与对应参考日历会话（两端包含）。"""
+
+    start_date: date
+    end_date: date
+    calendar: TradingCalendar
+
+    @property
+    def sessions(self) -> tuple[datetime, ...]:
+        return self.calendar.sessions
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedDailyInput:
+    """一次日线运行所需的已校验真实输入：区间、参考日历与对齐后的候选日线。"""
+
+    instrument_key: str
+    start_date: date
+    end_date: date
+    calendar: TradingCalendar
+    bars: tuple[Bar, ...]
+
+    @property
+    def sessions(self) -> tuple[datetime, ...]:
+        return self.calendar.sessions
+
+
+def resolve_date_range(
+    calendar: TradingCalendar,
+    start_date: date,
+    end_date: date,
+) -> DailyDateRange:
+    """从参考交易日历中选出本地起止交易日（两端包含）。
+
+    交易日按 ``Asia/Shanghai`` 本地日期识别；区间内部允许非交易日（由日历跳过），
+    但两端都必须属于参考日历。
+
+    :raises ValueError: 非交易日历、非法日期、反向区间或端点不是交易日
+    """
+    if not isinstance(calendar, TradingCalendar):
+        raise ValueError(f"calendar 必须是 TradingCalendar：{calendar!r}")
+    checked_start = _require_date(start_date, "start_date")
+    checked_end = _require_date(end_date, "end_date")
+    if checked_start > checked_end:
+        raise ValueError(
+            f"起始交易日 {checked_start.isoformat()} 不能晚于结束交易日 "
+            f"{checked_end.isoformat()}"
+        )
+
+    local_dates = tuple(_local_date(moment) for moment in calendar.sessions)
+    if checked_start not in local_dates:
+        raise ValueError(
+            f"起始交易日 {checked_start.isoformat()} 不是参考交易日历的交易日"
+        )
+    if checked_end not in local_dates:
+        raise ValueError(
+            f"结束交易日 {checked_end.isoformat()} 不是参考交易日历的交易日"
+        )
+
+    selected = tuple(
+        moment
+        for moment, local in zip(calendar.sessions, local_dates, strict=True)
+        if checked_start <= local <= checked_end
+    )
+    if not selected:
+        raise ValueError(
+            f"区间 [{checked_start.isoformat()}, {checked_end.isoformat()}] 内没有参考交易日"
+        )
+    return DailyDateRange(
+        start_date=checked_start,
+        end_date=checked_end,
+        calendar=TradingCalendar(selected),
+    )
+
+
+def validate_candidate_bars(
+    instrument_key: str,
+    bars: Iterable[Bar],
+    calendar: TradingCalendar,
+) -> tuple[Bar, ...]:
+    """校验候选品种日线与所选参考交易日历的完整性对齐。
+
+    候选品种可自其首个有效会话起有数据（之前允许没有 bar），但从该会话到日历结束，
+    每个会话必须有且仅有一根 bar；重复、逆序、非会话日 bar 或多余时刻全部拒绝。
+
+    :raises ValueError: 合约键非法、序列为空或非法、时间不在日历或缺少会话
+    """
+    if not isinstance(instrument_key, str):
+        raise ValueError(f"instrument_key 必须是字符串：{instrument_key!r}")
+    parse_instrument_key(instrument_key)
+    if not isinstance(calendar, TradingCalendar):
+        raise ValueError(f"calendar 必须是 TradingCalendar：{calendar!r}")
+    if isinstance(bars, (str, bytes, bytearray, Mapping)) or not isinstance(bars, Iterable):
+        raise ValueError(f"bars 必须是可迭代的 Bar 序列：{bars!r}")
+
+    bar_list = list(bars)
+    if not bar_list:
+        raise ValueError(f"标的 {instrument_key!r} 在所选区间没有真实日线")
+
+    previous: datetime | None = None
+    for index, bar in enumerate(bar_list):
+        label = f"bars[{index}]"
+        if not isinstance(bar, Bar):
+            raise ValueError(f"{label} 必须是 Bar：{bar!r}")
+        if not _is_aware(bar.ts):
+            raise ValueError(f"{label}.ts 必须是带时区的 datetime：{bar.ts!r}")
+        if previous is not None:
+            if bar.ts == previous:
+                raise ValueError(
+                    f"标的 {instrument_key!r} 的 bar 时间重复：{bar.ts.isoformat()}"
+                )
+            if bar.ts < previous:
+                raise ValueError(
+                    f"标的 {instrument_key!r} 的 bars 必须严格递增："
+                    f"{bar.ts.isoformat()} < {previous.isoformat()}"
+                )
+        previous = bar.ts
+
+    sessions = calendar.sessions
+    index_by_ts = {moment: index for index, moment in enumerate(sessions)}
+    for bar in bar_list:
+        if bar.ts not in index_by_ts:
+            raise ValueError(
+                f"标的 {instrument_key!r} 的 bar 时间 {bar.ts.isoformat()} "
+                "不在所选参考交易日历中（非会话日或多余时刻）"
+            )
+
+    first_index = index_by_ts[bar_list[0].ts]
+    expected = sessions[first_index:]
+    actual = tuple(bar.ts for bar in bar_list)
+    if len(actual) < len(expected):
+        actual_set = set(actual)
+        missing = [moment for moment in expected if moment not in actual_set]
+        missing_dates = ", ".join(_local_date(moment).isoformat() for moment in missing)
+        raise ValueError(
+            f"标的 {instrument_key!r} 自首个有效会话起缺少交易日 bar：{missing_dates}"
+        )
+    if len(actual) > len(expected):
+        raise ValueError(
+            f"标的 {instrument_key!r} 自首个有效会话起的 bar 数量与交易日历不一致："
+            f"期望 {len(expected)} 根，实际 {len(actual)} 根"
+        )
+    for expected_ts, actual_ts in zip(expected, actual, strict=True):
+        if expected_ts != actual_ts:
+            raise ValueError(
+                f"标的 {instrument_key!r} 的 bar 未与交易日历对齐："
+                f"期望 {expected_ts.isoformat()}，实际 {actual_ts.isoformat()}"
+            )
+    return tuple(bar_list)
+
+
+def load_validated_daily_input(
+    store: MarketStore,
+    instrument_key: str,
+    start_date: date,
+    end_date: date,
+) -> ValidatedDailyInput:
+    """加载并校验单标的日线运行输入：参考日历 → 区间 → 候选日线 → 对齐。
+
+    查询按本地日期覆盖的 UTC 区间进行，因此区间内任何非会话日 bar 也会被读出并由
+    对齐校验拒绝；不会自动补行、缩区间或替换标的。
+
+    :raises ValueError: 合约键/日期/区间非法、无参考日历或候选日线、对齐失败
+    """
+    if not isinstance(instrument_key, str):
+        raise ValueError(f"instrument_key 必须是字符串：{instrument_key!r}")
+    parse_instrument_key(instrument_key)
+    checked_start = _require_date(start_date, "start_date")
+    checked_end = _require_date(end_date, "end_date")
+    if checked_start > checked_end:
+        raise ValueError(
+            f"起始交易日 {checked_start.isoformat()} 不能晚于结束交易日 "
+            f"{checked_end.isoformat()}"
+        )
+
+    query_start, query_end = _local_date_query_bounds(checked_start, checked_end)
+    reference_calendar = load_reference_calendar(store, query_start, query_end)
+    date_range = resolve_date_range(reference_calendar, checked_start, checked_end)
+    bars = load_daily_bars(store, instrument_key, query_start, query_end)
+    validated_bars = validate_candidate_bars(
+        instrument_key, bars, date_range.calendar
+    )
+    return ValidatedDailyInput(
+        instrument_key=instrument_key,
+        start_date=checked_start,
+        end_date=checked_end,
+        calendar=date_range.calendar,
+        bars=validated_bars,
+    )
