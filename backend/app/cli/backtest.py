@@ -58,6 +58,7 @@ from app.domain.smoke_strategy import (
 )
 from app.services.backtest import (
     DAILY_FILENAME,
+    DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRICS_FILENAME,
@@ -472,6 +473,79 @@ def _print_monthly_returns(payload: Mapping[str, Any]) -> None:
         print(f"  {'，'.join(parts)}")
 
 
+def _format_optional_session(value: Any, *, empty_label: str) -> str:
+    if value is None:
+        return f"null（{empty_label}）"
+    return _format_metric_value(value)
+
+
+def _print_drawdown_details(payload: Mapping[str, Any]) -> None:
+    """打印双曲线回撤明细；无回撤/无定义/null 峰值与未恢复均显式标注。"""
+    details = payload.get(DRAWDOWN_DETAILS_KEY)
+    if not isinstance(details, Mapping) or not details:
+        return
+    print(
+        "双曲线回撤明细（asset=逐日盯市 nav；"
+        "realized_equity=逐日已实现权益）："
+    )
+    for curve, curve_label in (
+        ("asset", "资产"),
+        ("realized_equity", "已实现"),
+    ):
+        block = details.get(curve)
+        if not isinstance(block, Mapping):
+            continue
+        unavailable = block.get("unavailable")
+        if not isinstance(unavailable, Mapping):
+            continue
+        for key in (
+            "max_amount_episode",
+            "max_pct_episode",
+            "longest_duration_episode",
+        ):
+            episode = block.get(key)
+            if episode is None:
+                reason = unavailable.get(key, "未提供原因")
+                print(f"  {curve_label}.{key}：null（原因：{reason}）")
+                continue
+            if not isinstance(episode, Mapping):
+                continue
+            peak_text = _format_optional_session(
+                episode.get("peak_session"),
+                empty_label="峰值仅来自 initial_capital，此前无会话达到",
+            )
+            recovered_at_text = _format_optional_session(
+                episode.get("recovered_at"),
+                empty_label="截至最后会话未恢复",
+            )
+            recovered_text = _format_metric_value(
+                episode.get("recovered")
+            )
+            if key == "longest_duration_episode":
+                parts = [
+                    "duration_sessions="
+                    + _format_metric_value(
+                        episode.get("duration_sessions")
+                    ),
+                    "start_session="
+                    + _format_metric_value(episode.get("start_session")),
+                    "end_session="
+                    + _format_metric_value(episode.get("end_session")),
+                    f"peak_session={peak_text}",
+                    f"recovered={recovered_text}",
+                    f"recovered_at={recovered_at_text}",
+                ]
+            else:
+                parts = [
+                    f"peak_session={peak_text}",
+                    "trough_session="
+                    + _format_metric_value(episode.get("trough_session")),
+                    f"recovered={recovered_text}",
+                    f"recovered_at={recovered_at_text}",
+                ]
+            print(f"  {curve_label}.{key}：{'，'.join(parts)}")
+
+
 def _print_short_sample(payload: Mapping[str, Any]) -> None:
     info = payload.get(SHORT_SAMPLE_KEY)
     if not isinstance(info, Mapping):
@@ -533,6 +607,7 @@ def _print_result_view(view: ResultView) -> None:
     print(f"  成交笔数：{fill_count}")
     _print_metrics(view.metrics)
     _print_short_sample(view.metrics)
+    _print_drawdown_details(view.metrics)
     _print_monthly_returns(view.metrics)
     _print_seasonal_calendar_month_buckets(view.metrics)
     print("明细入口：")

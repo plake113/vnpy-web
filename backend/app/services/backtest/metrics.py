@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计与账户收益指标（issue #52、#53、#54、#55）。
+"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#56）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
 本模块接收与 ``trades.jsonl`` / ``daily.jsonl`` 文件行一致的 JSON 记录字典（十进制
@@ -50,6 +50,25 @@
   ``monthly_geometric_return`` 是各月收益因子的几何平均，不是年化 ÷ 12；
   ``monthly_return_std`` 用 ddof=1 且至少两个月；``monthly_return_to_std`` 为
   几何月化 ÷ 月收益标准差，任一无定义或分母为 0 时为 ``null`` 并给原因。
+- B 组双曲线回撤与补偿比率（#56）：
+  资产回撤用逐日盯市 ``nav`` 曲线、已实现回撤用逐日 ``realized_equity`` 曲线，
+  两条曲线各自以 ``initial_capital`` 为序列起点与初始历史峰值独立计算：
+  ``max_asset_drawdown_amount`` / ``max_asset_drawdown_pct`` /
+  ``max_realized_drawdown_amount`` / ``max_realized_drawdown_pct`` 分别为各自
+  ``peak_t − value_t`` 与 ``1 − value_t / peak_t``（peak_t > 0）的独立最大值，
+  并列时取最早会话；``max_asset_drawdown_duration_sessions`` /
+  ``max_realized_drawdown_duration_sessions`` 为连续 ``value_t < 当时历史峰值``
+  的最长交易日段（无回撤为 0，并列取最早，未修复截至最后会话）。
+  ``drawdown_details`` 记录每个最大值对应的峰值会话、谷底会话、首个恢复到
+  ≥ 该峰值的会话与未修复状态，以及最长水下段的起止、峰值日期与是否修复；
+  ``peak_session`` 为 ``null`` 表示峰值来自 ``initial_capital`` 且此前没有任何
+  会话达到该峰值，``recovered_at`` 为 ``null`` 表示截至最后会话未修复。
+  补偿比率严格按 ``recovery_factor = nav_total_pnl /
+  max_asset_drawdown_amount``、``nav_pnl_to_max_realized_drawdown =
+  nav_total_pnl / max_realized_drawdown_amount``、
+  ``cagr_to_max_asset_drawdown = cagr / max_asset_drawdown_pct`` 计算，分母为 0
+  或任一分量无定义时为 ``null`` 并给原因；不输出无杠杆有效年化/回撤或
+  “年化 ÷ 前 25% 回撤均值”。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -68,11 +87,16 @@ from typing import Any
 from app.domain.backtest import exchange_local_month
 from app.domain.enums import Exchange
 from app.domain.symbols import parse_instrument_key
-from app.services.backtest.encoding import canonical_decimal
+from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 
 __all__ = [
     "AVG_TRADE_PNL_NOTE",
     "CAGR_NOTE",
+    "DRAWDOWN_DETAILS_KEY",
+    "DRAWDOWN_DETAILS_NOTE",
+    "DRAWDOWN_DETAIL_UNITS",
+    "DRAWDOWN_DETAIL_UNITS_KEY",
+    "DRAWDOWN_RATIOS_NOTE",
     "METRIC_DECIMAL_PLACES",
     "METRIC_INAPPLICABLE",
     "METRIC_NOTES",
@@ -153,6 +177,43 @@ MONTHLY_RETURNS_NOTE = (
 SHORT_SAMPLE_KEY = "short_sample"
 SHORT_SAMPLE_THRESHOLD_DAYS = 365
 
+#: 双曲线回撤明细与补偿比率说明（#56）。
+DRAWDOWN_DETAILS_KEY = "drawdown_details"
+DRAWDOWN_DETAIL_UNITS_KEY = "drawdown_detail_units"
+DRAWDOWN_DETAILS_NOTE = (
+    "两条曲线各自以 initial_capital 为起点与初始历史峰值独立计算："
+    "资产回撤用逐日盯市 nav，已实现回撤用逐日 realized_equity；"
+    "最大回撤金额 = max(peak_t − value_t)，最大回撤幅度 = max(1 − value_t / peak_t)"
+    "（仅 peak_t > 0），二者独立取最大值，并列时取最早会话；"
+    "峰值会话取谷底之前最后一次达到该峰值的会话，若峰值来自 initial_capital 且"
+    "此前没有任何会话达到该峰值则为 null；"
+    "recovered_at 为谷底后首个 value >= 该峰值的会话，截至最后会话未恢复则为 null"
+    "（recovered=false）；"
+    "最长回撤持续期为连续 value_t < 当时历史峰值 的最长交易日段（并列取最早），"
+    "无回撤为 0 个交易日且无对应段，未修复段截至最后会话"
+)
+
+DRAWDOWN_RATIOS_NOTE = (
+    "recovery_factor = nav_total_pnl / max_asset_drawdown_amount；"
+    "nav_pnl_to_max_realized_drawdown = nav_total_pnl / "
+    "max_realized_drawdown_amount；"
+    "cagr_to_max_asset_drawdown = cagr / max_asset_drawdown_pct；"
+    "分母为 0 或任一分量无定义时为 null 并给原因"
+)
+
+#: 回撤明细中会话时间、布尔与持续期字段的单位键。
+DRAWDOWN_DETAIL_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "peak_session": "session",
+        "trough_session": "session",
+        "recovered_at": "session",
+        "recovered": "boolean",
+        "duration_sessions": "sessions_count",
+        "start_session": "session",
+        "end_session": "session",
+    }
+)
+
 #: 实际逐月收益条目的字段单位键。
 MONTHLY_RETURN_UNITS: Mapping[str, str] = MappingProxyType(
     {
@@ -175,8 +236,11 @@ METRIC_UNIT_CONVENTIONS: Mapping[str, str] = MappingProxyType(
         "ratio": "比率：规范十进制字符串的小数形式（0.05 表示 5%）",
         "return": "收益率：规范十进制字符串的小数形式（0.05 表示 5%）",
         "sessions": "交易日数：规范十进制字符串（均值可为小数）",
+        "sessions_count": "交易日计数（如回撤持续期）：JSON 整数",
         "calendar_days": "自然日数：规范十进制字符串（均值可为小数）",
         "sigma": "标准差倍数：JSON 整数",
+        "session": "会话时刻：带时区偏移的 UTC ISO 8601 字符串",
+        "boolean": "布尔值：JSON true / false",
     }
 )
 
@@ -222,6 +286,15 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "monthly_geometric_return": "return",
         "monthly_return_std": "ratio",
         "monthly_return_to_std": "ratio",
+        "max_asset_drawdown_amount": "amount",
+        "max_asset_drawdown_pct": "ratio",
+        "max_asset_drawdown_duration_sessions": "sessions_count",
+        "max_realized_drawdown_amount": "amount",
+        "max_realized_drawdown_pct": "ratio",
+        "max_realized_drawdown_duration_sessions": "sessions_count",
+        "recovery_factor": "ratio",
+        "nav_pnl_to_max_realized_drawdown": "ratio",
+        "cagr_to_max_asset_drawdown": "ratio",
     }
 )
 
@@ -249,6 +322,8 @@ METRIC_NOTES: Mapping[str, str] = MappingProxyType(
         "nav_total_pnl": NAV_TOTAL_PNL_NOTE,
         "cagr": CAGR_NOTE,
         MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
+        DRAWDOWN_DETAILS_KEY: DRAWDOWN_DETAILS_NOTE,
+        "recovery_factor": DRAWDOWN_RATIOS_NOTE,
     }
 )
 
@@ -408,6 +483,7 @@ def _read_exit_month(record: object, *, index: int) -> tuple[int, int]:
 class _DailyPoint:
     as_of: datetime
     nav: Decimal
+    realized_equity: Decimal
 
 
 def _parse_exchange(instrument_key: object) -> Exchange:
@@ -479,6 +555,9 @@ def _read_daily_points(
     for index, record in enumerate(daily, start=1):
         as_of = _read_daily_as_of(record, index=index)
         nav = _read_daily_decimal(record, key="nav", index=index)
+        realized_equity = _read_daily_decimal(
+            record, key="realized_equity", index=index
+        )
         row_initial = _read_daily_decimal(
             record, key="initial_capital", index=index
         )
@@ -489,7 +568,13 @@ def _read_daily_points(
                 f"daily[{index}].initial_capital 与首行不一致："
                 f"{row_initial} != {initial_capital}"
             )
-        points.append(_DailyPoint(as_of=as_of, nav=nav))
+        points.append(
+            _DailyPoint(
+                as_of=as_of,
+                nav=nav,
+                realized_equity=realized_equity,
+            )
+        )
     assert initial_capital is not None
     return exchange, points, initial_capital
 
@@ -789,6 +874,279 @@ def _monthly_return_std(
     return raw, canonical_decimal(_quantize(raw), name="metric"), None
 
 
+@dataclass(frozen=True, slots=True)
+class _DrawdownEpisode:
+    peak_session: str | None
+    trough_session: str
+    recovered_at: str | None
+    recovered: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _DrawdownDurationEpisode:
+    duration_sessions: int
+    start_session: str
+    end_session: str
+    peak_session: str | None
+    recovered: bool
+    recovered_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CurveDrawdown:
+    max_amount: Decimal
+    max_pct: Decimal | None
+    max_pct_reason: str | None
+    max_amount_episode: _DrawdownEpisode | None
+    max_amount_episode_reason: str | None
+    max_pct_episode: _DrawdownEpisode | None
+    max_pct_episode_reason: str | None
+    longest_duration_sessions: int
+    longest_duration_episode: _DrawdownDurationEpisode | None
+    longest_duration_episode_reason: str | None
+
+
+def _latest_peak_session(
+    labels: Sequence[str],
+    values: Sequence[Decimal],
+    trough_index: int,
+    peak_value: Decimal,
+) -> str | None:
+    """谷底之前最后一次达到该峰值的会话；峰值仅来自初始资金时为 ``None``。"""
+    for index in range(trough_index, -1, -1):
+        if values[index] == peak_value:
+            return labels[index]
+    return None
+
+
+def _first_recovery_index(
+    values: Sequence[Decimal],
+    start_index: int,
+    peak_value: Decimal,
+) -> int | None:
+    for index in range(start_index + 1, len(values)):
+        if values[index] >= peak_value:
+            return index
+    return None
+
+
+def _analyze_curve_drawdown(
+    points: Sequence[_DailyPoint],
+    values: Sequence[Decimal],
+    initial_capital: Decimal,
+) -> _CurveDrawdown:
+    labels = [
+        format_utc_datetime(point.as_of, name="daily.as_of")
+        for point in points
+    ]
+    peaks: list[Decimal] = []
+    amounts: list[Decimal] = []
+    pcts: list[Decimal | None] = []
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        peak = initial_capital
+        for value in values:
+            if value > peak:
+                peak = value
+            peaks.append(peak)
+            amounts.append(peak - value)
+            if peak > 0:
+                pcts.append(Decimal(1) - value / peak)
+            else:
+                pcts.append(None)
+
+    max_amount = max(amounts)
+    if max_amount > 0:
+        trough_index = next(
+            index
+            for index, amount in enumerate(amounts)
+            if amount == max_amount
+        )
+        peak_value = peaks[trough_index]
+        recovery_index = _first_recovery_index(
+            values, trough_index, peak_value
+        )
+        recovered_at = (
+            labels[recovery_index]
+            if recovery_index is not None
+            else None
+        )
+        max_amount_episode: _DrawdownEpisode | None = _DrawdownEpisode(
+            peak_session=_latest_peak_session(
+                labels, values, trough_index, peak_value
+            ),
+            trough_session=labels[trough_index],
+            recovered_at=recovered_at,
+            recovered=recovered_at is not None,
+        )
+        max_amount_episode_reason: str | None = None
+    else:
+        max_amount_episode = None
+        max_amount_episode_reason = (
+            "无回撤（最大回撤金额为 0），无对应峰值/谷底会话"
+        )
+
+    defined_pcts = [
+        (index, pct) for index, pct in enumerate(pcts) if pct is not None
+    ]
+    if not defined_pcts:
+        max_pct: Decimal | None = None
+        max_pct_reason: str | None = (
+            "所有会话的历史峰值均非正（<= 0），最大回撤幅度无定义"
+        )
+        max_pct_episode: _DrawdownEpisode | None = None
+        max_pct_episode_reason: str | None = max_pct_reason
+    else:
+        max_pct = max(pct for _, pct in defined_pcts)
+        max_pct_reason = None
+        if max_pct > 0:
+            trough_index = next(
+                index
+                for index, pct in defined_pcts
+                if pct == max_pct
+            )
+            peak_value = peaks[trough_index]
+            recovery_index = _first_recovery_index(
+                values, trough_index, peak_value
+            )
+            recovered_at = (
+                labels[recovery_index]
+                if recovery_index is not None
+                else None
+            )
+            max_pct_episode = _DrawdownEpisode(
+                peak_session=_latest_peak_session(
+                    labels, values, trough_index, peak_value
+                ),
+                trough_session=labels[trough_index],
+                recovered_at=recovered_at,
+                recovered=recovered_at is not None,
+            )
+            max_pct_episode_reason = None
+        else:
+            max_pct_episode = None
+            max_pct_episode_reason = (
+                "无回撤（最大回撤幅度为 0），无对应峰值/谷底会话"
+            )
+
+    longest_duration = 0
+    best_start: int | None = None
+    best_end: int | None = None
+    index = 0
+    while index < len(amounts):
+        if amounts[index] > 0:
+            start = index
+            while index + 1 < len(amounts) and amounts[index + 1] > 0:
+                index += 1
+            end = index
+            duration = end - start + 1
+            if duration > longest_duration:
+                longest_duration = duration
+                best_start = start
+                best_end = end
+        index += 1
+
+    if best_start is None or best_end is None:
+        longest_duration_episode: _DrawdownDurationEpisode | None = None
+        longest_duration_episode_reason: str | None = (
+            "无回撤（最长回撤持续期为 0 个交易日），无对应回撤段"
+        )
+    else:
+        peak_value = peaks[best_start]
+        recovery_index = _first_recovery_index(
+            values, best_end, peak_value
+        )
+        recovered_at = (
+            labels[recovery_index]
+            if recovery_index is not None
+            else None
+        )
+        longest_duration_episode = _DrawdownDurationEpisode(
+            duration_sessions=longest_duration,
+            start_session=labels[best_start],
+            end_session=labels[best_end],
+            peak_session=_latest_peak_session(
+                labels, values, best_start, peak_value
+            ),
+            recovered=recovered_at is not None,
+            recovered_at=recovered_at,
+        )
+        longest_duration_episode_reason = None
+
+    return _CurveDrawdown(
+        max_amount=max_amount,
+        max_pct=max_pct,
+        max_pct_reason=max_pct_reason,
+        max_amount_episode=max_amount_episode,
+        max_amount_episode_reason=max_amount_episode_reason,
+        max_pct_episode=max_pct_episode,
+        max_pct_episode_reason=max_pct_episode_reason,
+        longest_duration_sessions=longest_duration,
+        longest_duration_episode=longest_duration_episode,
+        longest_duration_episode_reason=longest_duration_episode_reason,
+    )
+
+
+def _episode_record(episode: _DrawdownEpisode) -> dict[str, Any]:
+    return {
+        "peak_session": episode.peak_session,
+        "trough_session": episode.trough_session,
+        "recovered_at": episode.recovered_at,
+        "recovered": episode.recovered,
+    }
+
+
+def _duration_episode_record(
+    episode: _DrawdownDurationEpisode,
+) -> dict[str, Any]:
+    return {
+        "duration_sessions": episode.duration_sessions,
+        "start_session": episode.start_session,
+        "end_session": episode.end_session,
+        "peak_session": episode.peak_session,
+        "recovered": episode.recovered,
+        "recovered_at": episode.recovered_at,
+    }
+
+
+def _curve_drawdown_details(analysis: _CurveDrawdown) -> dict[str, Any]:
+    unavailable: dict[str, str] = {}
+    if analysis.max_amount_episode is None:
+        max_amount_episode = None
+        unavailable["max_amount_episode"] = (
+            analysis.max_amount_episode_reason
+            or "无回撤，无最大回撤金额区间"
+        )
+    else:
+        max_amount_episode = _episode_record(
+            analysis.max_amount_episode
+        )
+    if analysis.max_pct_episode is None:
+        max_pct_episode = None
+        unavailable["max_pct_episode"] = (
+            analysis.max_pct_episode_reason
+            or "最大回撤幅度无定义或无回撤，无对应区间"
+        )
+    else:
+        max_pct_episode = _episode_record(analysis.max_pct_episode)
+    if analysis.longest_duration_episode is None:
+        longest_duration_episode = None
+        unavailable["longest_duration_episode"] = (
+            analysis.longest_duration_episode_reason
+            or "无回撤，无最长回撤段"
+        )
+    else:
+        longest_duration_episode = _duration_episode_record(
+            analysis.longest_duration_episode
+        )
+    return {
+        "max_amount_episode": max_amount_episode,
+        "max_pct_episode": max_pct_episode,
+        "longest_duration_episode": longest_duration_episode,
+        "unavailable": unavailable,
+    }
+
+
 def build_metrics_content(
     *,
     trades: Sequence[Mapping[str, Any]],
@@ -1039,6 +1397,7 @@ def build_metrics_content(
             nav_total_pnl, initial_capital
         )
 
+    raw_cagr: Decimal | None = None
     if raw_elapsed_days <= 0:
         metrics["cagr"] = None
         unavailable["cagr"] = (
@@ -1141,6 +1500,92 @@ def build_metrics_content(
             _quantize(raw_to_std), name="metric"
         )
 
+    # ------------------------------------------------ 双曲线回撤与补偿比率（#56）
+    nav_values = [point.nav for point in daily_points]
+    realized_values = [point.realized_equity for point in daily_points]
+    asset_drawdown = _analyze_curve_drawdown(
+        daily_points, nav_values, initial_capital
+    )
+    realized_drawdown = _analyze_curve_drawdown(
+        daily_points, realized_values, initial_capital
+    )
+
+    metrics["max_asset_drawdown_amount"] = canonical_decimal(
+        asset_drawdown.max_amount, name="metric"
+    )
+    metrics["max_realized_drawdown_amount"] = canonical_decimal(
+        realized_drawdown.max_amount, name="metric"
+    )
+    if asset_drawdown.max_pct is None:
+        metrics["max_asset_drawdown_pct"] = None
+        unavailable["max_asset_drawdown_pct"] = (
+            asset_drawdown.max_pct_reason or "最大资产回撤幅度无定义"
+        )
+    else:
+        metrics["max_asset_drawdown_pct"] = canonical_decimal(
+            _quantize(asset_drawdown.max_pct), name="metric"
+        )
+    if realized_drawdown.max_pct is None:
+        metrics["max_realized_drawdown_pct"] = None
+        unavailable["max_realized_drawdown_pct"] = (
+            realized_drawdown.max_pct_reason or "最大已实现回撤幅度无定义"
+        )
+    else:
+        metrics["max_realized_drawdown_pct"] = canonical_decimal(
+            _quantize(realized_drawdown.max_pct), name="metric"
+        )
+    metrics["max_asset_drawdown_duration_sessions"] = (
+        asset_drawdown.longest_duration_sessions
+    )
+    metrics["max_realized_drawdown_duration_sessions"] = (
+        realized_drawdown.longest_duration_sessions
+    )
+
+    if asset_drawdown.max_amount == 0:
+        metrics["recovery_factor"] = None
+        unavailable["recovery_factor"] = (
+            "最大资产回撤金额为 0，恢复因子无定义"
+        )
+    else:
+        metrics["recovery_factor"] = _ratio_text(
+            nav_total_pnl, asset_drawdown.max_amount
+        )
+    if realized_drawdown.max_amount == 0:
+        metrics["nav_pnl_to_max_realized_drawdown"] = None
+        unavailable["nav_pnl_to_max_realized_drawdown"] = (
+            "最大已实现回撤金额为 0，净值总盈亏对最大已实现回撤比无定义"
+        )
+    else:
+        metrics["nav_pnl_to_max_realized_drawdown"] = _ratio_text(
+            nav_total_pnl, realized_drawdown.max_amount
+        )
+    if raw_cagr is None or not raw_cagr.is_finite():
+        metrics["cagr_to_max_asset_drawdown"] = None
+        unavailable["cagr_to_max_asset_drawdown"] = (
+            f"复利年化无定义（{unavailable.get('cagr', '无定义')}），"
+            "复利年化对最大资产回撤比无定义"
+        )
+    elif asset_drawdown.max_pct is None:
+        metrics["cagr_to_max_asset_drawdown"] = None
+        unavailable["cagr_to_max_asset_drawdown"] = (
+            f"最大资产回撤幅度无定义（{asset_drawdown.max_pct_reason or '无定义'}），"
+            "复利年化对最大资产回撤比无定义"
+        )
+    elif asset_drawdown.max_pct == 0:
+        metrics["cagr_to_max_asset_drawdown"] = None
+        unavailable["cagr_to_max_asset_drawdown"] = (
+            "最大资产回撤幅度为 0，复利年化对最大资产回撤比无定义"
+        )
+    else:
+        metrics["cagr_to_max_asset_drawdown"] = _ratio_text(
+            raw_cagr, asset_drawdown.max_pct
+        )
+
+    drawdown_details = {
+        "asset": _curve_drawdown_details(asset_drawdown),
+        "realized_equity": _curve_drawdown_details(realized_drawdown),
+    }
+
     is_short_sample = raw_elapsed_days < Decimal(
         SHORT_SAMPLE_THRESHOLD_DAYS
     )
@@ -1193,5 +1638,7 @@ def build_metrics_content(
         ),
         MONTHLY_RETURNS_KEY: monthly_entries,
         MONTHLY_RETURN_UNITS_KEY: dict(MONTHLY_RETURN_UNITS),
+        DRAWDOWN_DETAILS_KEY: drawdown_details,
+        DRAWDOWN_DETAIL_UNITS_KEY: dict(DRAWDOWN_DETAIL_UNITS),
         SHORT_SAMPLE_KEY: short_sample,
     }

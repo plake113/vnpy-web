@@ -24,6 +24,7 @@ from app.cli import backtest as cli
 from app.services.backtest import (
     AVG_TRADE_PNL_NOTE,
     DAILY_FILENAME,
+    DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRICS_FILENAME,
@@ -181,6 +182,24 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
         f"短样本标记：是（阈值 {short_sample['threshold_days']} 自然日，"
         f"{short_sample['reason']}）"
     ) in output
+    assert (
+        "双曲线回撤明细（asset=逐日盯市 nav；"
+        "realized_equity=逐日已实现权益）："
+    ) in output
+    details = metrics[DRAWDOWN_DETAILS_KEY]
+    for curve, curve_label in (("asset", "资产"), ("realized_equity", "已实现")):
+        block = details[curve]
+        for key in (
+            "max_amount_episode",
+            "max_pct_episode",
+            "longest_duration_episode",
+        ):
+            prefix = f"  {curve_label}.{key}："
+            assert prefix in output
+            if block[key] is None:
+                assert block["unavailable"][key] in output
+            else:
+                assert "recovered=" in output
     assert "实际逐月收益（交易所本地日历月，与月历季节桶分开命名）：" in output
     for entry in metrics[MONTHLY_RETURNS_KEY]:
         assert f"month={entry['month']}" in output
@@ -527,3 +546,72 @@ def test_show_rejects_metrics_contradictions(
     error = capsys.readouterr().err
     assert SHORT_SAMPLE_KEY in error
     assert "threshold_days" in error
+
+    drawdown_without_reason = _copy_directory(
+        published_directory,
+        tmp_path / "drawdown-without-reason",
+    )
+    payload = _read_json(drawdown_without_reason / METRICS_FILENAME)
+    payload[DRAWDOWN_DETAILS_KEY]["asset"]["max_amount_episode"] = None
+    payload[DRAWDOWN_DETAILS_KEY]["asset"]["unavailable"].pop(
+        "max_amount_episode", None
+    )
+    (drawdown_without_reason / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(drawdown_without_reason)]) == 1
+    error = capsys.readouterr().err
+    assert DRAWDOWN_DETAILS_KEY in error
+    assert "max_amount_episode" in error
+    assert "原因" in error
+
+    drawdown_duplicate_reason = _copy_directory(
+        published_directory,
+        tmp_path / "drawdown-duplicate-reason",
+    )
+    payload = _read_json(drawdown_duplicate_reason / METRICS_FILENAME)
+    payload[DRAWDOWN_DETAILS_KEY]["asset"]["max_amount_episode"] = {
+        "peak_session": None,
+        "trough_session": "2024-01-02T07:00:00+00:00",
+        "recovered_at": None,
+        "recovered": False,
+    }
+    payload[DRAWDOWN_DETAILS_KEY]["asset"]["unavailable"][
+        "max_amount_episode"
+    ] = "不应同时存在"
+    (drawdown_duplicate_reason / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(drawdown_duplicate_reason)]) == 1
+    error = capsys.readouterr().err
+    assert "max_amount_episode" in error
+    assert "同时" in error
+
+    drawdown_bad_recovery = _copy_directory(
+        published_directory,
+        tmp_path / "drawdown-bad-recovery",
+    )
+    payload = _read_json(drawdown_bad_recovery / METRICS_FILENAME)
+    payload[DRAWDOWN_DETAILS_KEY]["realized_equity"][
+        "longest_duration_episode"
+    ] = {
+        "duration_sessions": 1,
+        "start_session": "2024-01-02T07:00:00+00:00",
+        "end_session": "2024-01-02T07:00:00+00:00",
+        "peak_session": None,
+        "recovered": True,
+        "recovered_at": None,
+    }
+    payload[DRAWDOWN_DETAILS_KEY]["realized_equity"]["unavailable"].pop(
+        "longest_duration_episode", None
+    )
+    (drawdown_bad_recovery / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(drawdown_bad_recovery)]) == 1
+    error = capsys.readouterr().err
+    assert "longest_duration_episode" in error
+    assert "recovered" in error

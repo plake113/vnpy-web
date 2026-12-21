@@ -1,8 +1,8 @@
-"""指标容器、已平仓交易统计与账户收益指标测试（issue #52、#53、#54、#55）。
+"""指标容器、已平仓交易统计与账户收益指标测试（issue #52–#56）。
 
 验证 ``metrics.json`` 的统一口径契约、A 组 / 基础交易指标、C 组利润来源
 （集中度、连续盈亏、持仓周期、月历季节桶与去离群辅助）以及 B 组账户收益、
-复利年化与实际月度序列：
+复利年化、实际月度序列与双曲线回撤/补偿比率：
 
 - 指标只读取已落盘的 ``trades.jsonl`` 与 ``daily.jsonl`` 记录形态（记录字典，
   十进制为规范字符串），仅统计平仓交易；盈利/亏损/保本按净盈亏与 0 比较分类，
@@ -35,6 +35,11 @@ import pytest
 from app.services.backtest.metrics import (
     AVG_TRADE_PNL_NOTE,
     CAGR_NOTE,
+    DRAWDOWN_DETAIL_UNITS,
+    DRAWDOWN_DETAIL_UNITS_KEY,
+    DRAWDOWN_DETAILS_KEY,
+    DRAWDOWN_DETAILS_NOTE,
+    DRAWDOWN_RATIOS_NOTE,
     METRIC_DECIMAL_PLACES,
     METRIC_ROUNDING_MODE,
     METRIC_UNIT_CONVENTIONS,
@@ -112,15 +117,19 @@ def _assert_null_with_reason(content: dict[str, Any], key: str) -> None:
 def _daily(
     navs: list[str] | None = None,
     *,
+    realized_equities: list[str] | None = None,
     as_ofs: list[str] | None = None,
     initial_capital: str = "1000",
 ) -> list[dict[str, Any]]:
     """构造与 ``daily.jsonl`` 行一致的逐日快照记录（只保留指标所需字段）。"""
     if navs is None:
         navs = [initial_capital]
+    if realized_equities is None:
+        realized_equities = list(navs)
     if as_ofs is None:
         as_ofs = ["2024-01-31T07:00:00+00:00" for _ in navs]
     assert len(as_ofs) == len(navs)
+    assert len(realized_equities) == len(navs)
     return [
         {
             "schema": "backtest.daily",
@@ -128,6 +137,7 @@ def _daily(
             "as_of": as_ofs[index],
             "initial_capital": initial_capital,
             "nav": nav,
+            "realized_equity": realized_equities[index],
         }
         for index, nav in enumerate(navs)
     ]
@@ -196,11 +206,23 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "monthly_geometric_return": "0",
         "monthly_return_std": None,
         "monthly_return_to_std": None,
+        "max_asset_drawdown_amount": "0",
+        "max_asset_drawdown_pct": "0",
+        "max_asset_drawdown_duration_sessions": 0,
+        "max_realized_drawdown_amount": "0",
+        "max_realized_drawdown_pct": "0",
+        "max_realized_drawdown_duration_sessions": 0,
+        "recovery_factor": None,
+        "nav_pnl_to_max_realized_drawdown": None,
+        "cagr_to_max_asset_drawdown": None,
     }
     assert set(content["unavailable"]) == {
         "cagr",
         "monthly_return_std",
         "monthly_return_to_std",
+        "recovery_factor",
+        "nav_pnl_to_max_realized_drawdown",
+        "cagr_to_max_asset_drawdown",
     }
 
     # 文件顶部契约：单位约定、每指标单位、取整规则与说明。
@@ -264,7 +286,38 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "nav_total_pnl": NAV_TOTAL_PNL_NOTE,
         "cagr": CAGR_NOTE,
         MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
+        DRAWDOWN_DETAILS_KEY: DRAWDOWN_DETAILS_NOTE,
+        "recovery_factor": DRAWDOWN_RATIOS_NOTE,
     }
+    assert content["metric_units"]["max_asset_drawdown_amount"] == "amount"
+    assert content["metric_units"]["max_asset_drawdown_pct"] == "ratio"
+    assert (
+        content["metric_units"]["max_asset_drawdown_duration_sessions"]
+        == "sessions_count"
+    )
+    assert content["metric_units"]["max_realized_drawdown_amount"] == "amount"
+    assert content["metric_units"]["max_realized_drawdown_pct"] == "ratio"
+    assert (
+        content["metric_units"]["max_realized_drawdown_duration_sessions"]
+        == "sessions_count"
+    )
+    assert content["metric_units"]["recovery_factor"] == "ratio"
+    assert (
+        content["metric_units"]["nav_pnl_to_max_realized_drawdown"] == "ratio"
+    )
+    assert content["metric_units"]["cagr_to_max_asset_drawdown"] == "ratio"
+    assert content[DRAWDOWN_DETAIL_UNITS_KEY] == dict(DRAWDOWN_DETAIL_UNITS)
+    for curve in ("asset", "realized_equity"):
+        block = content[DRAWDOWN_DETAILS_KEY][curve]
+        assert block["max_amount_episode"] is None
+        assert block["max_pct_episode"] is None
+        assert block["longest_duration_episode"] is None
+        assert set(block["unavailable"]) == {
+            "max_amount_episode",
+            "max_pct_episode",
+            "longest_duration_episode",
+        }
+        assert all(reason.strip() for reason in block["unavailable"].values())
     assert content["metric_units"]["nav_total_pnl"] == "amount"
     assert content["metric_units"]["nav_total_return"] == "return"
     assert content["metric_units"]["cagr"] == "return"
@@ -359,6 +412,9 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "cagr",
         "monthly_return_std",
         "monthly_return_to_std",
+        "recovery_factor",
+        "nav_pnl_to_max_realized_drawdown",
+        "cagr_to_max_asset_drawdown",
     ):
         _assert_null_with_reason(content, key)
     assert set(content["unavailable"]) == {
@@ -383,6 +439,9 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "cagr",
         "monthly_return_std",
         "monthly_return_to_std",
+        "recovery_factor",
+        "nav_pnl_to_max_realized_drawdown",
+        "cagr_to_max_asset_drawdown",
     }
     assert content["metrics"]["nav_total_pnl"] == "0"
     assert content["metrics"]["nav_total_return"] == "0"
@@ -436,6 +495,15 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
         "monthly_geometric_return": "0",
         "monthly_return_std": None,
         "monthly_return_to_std": None,
+        "max_asset_drawdown_amount": "0",
+        "max_asset_drawdown_pct": "0",
+        "max_asset_drawdown_duration_sessions": 0,
+        "max_realized_drawdown_amount": "0",
+        "max_realized_drawdown_pct": "0",
+        "max_realized_drawdown_duration_sessions": 0,
+        "recovery_factor": None,
+        "nav_pnl_to_max_realized_drawdown": None,
+        "cagr_to_max_asset_drawdown": None,
     }
     assert content["unavailable"]["profit_factor"]
     assert content["unavailable"]["avg_win"]
@@ -1137,6 +1205,356 @@ def test_actual_monthly_grouping_uses_exchange_local_calendar_month() -> None:
     }
 
 
+def test_drawdown_no_drawdown_zero_episodes_and_ratio_reasons() -> None:
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1100"],
+            as_ofs=[
+                "2024-01-01T07:00:00+00:00",
+                "2024-12-31T07:00:00+00:00",
+            ],
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["cagr"] == "0.1"
+    assert metrics["max_asset_drawdown_amount"] == "0"
+    assert metrics["max_asset_drawdown_pct"] == "0"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 0
+    assert metrics["max_realized_drawdown_amount"] == "0"
+    assert metrics["max_realized_drawdown_pct"] == "0"
+    assert metrics["max_realized_drawdown_duration_sessions"] == 0
+    assert metrics["recovery_factor"] is None
+    assert "回撤金额为 0" in content["unavailable"]["recovery_factor"]
+    assert metrics["nav_pnl_to_max_realized_drawdown"] is None
+    assert "回撤金额为 0" in content["unavailable"][
+        "nav_pnl_to_max_realized_drawdown"
+    ]
+    assert metrics["cagr_to_max_asset_drawdown"] is None
+    assert "回撤幅度为 0" in content["unavailable"][
+        "cagr_to_max_asset_drawdown"
+    ]
+    details = content[DRAWDOWN_DETAILS_KEY]
+    for curve in ("asset", "realized_equity"):
+        block = details[curve]
+        assert block["max_amount_episode"] is None
+        assert block["max_pct_episode"] is None
+        assert block["longest_duration_episode"] is None
+        assert set(block["unavailable"]) == {
+            "max_amount_episode",
+            "max_pct_episode",
+            "longest_duration_episode",
+        }
+
+
+def test_drawdown_unrecovered_segment_extends_to_last_session() -> None:
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+        "2024-01-04T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1050", "900", "950"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "150"
+    assert metrics["max_asset_drawdown_pct"] == "0.1428571429"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 2
+    expected_episode = {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": None,
+        "recovered": False,
+    }
+    for curve in ("asset", "realized_equity"):
+        block = content[DRAWDOWN_DETAILS_KEY][curve]
+        assert block["max_amount_episode"] == expected_episode
+        assert block["max_pct_episode"] == expected_episode
+        assert block["longest_duration_episode"] == {
+            "duration_sessions": 2,
+            "start_session": labels[1],
+            "end_session": labels[2],
+            "peak_session": labels[0],
+            "recovered": False,
+            "recovered_at": None,
+        }
+        assert block["unavailable"] == {}
+    assert metrics["recovery_factor"] == "-0.3333333333"
+    assert metrics["nav_pnl_to_max_realized_drawdown"] == "-0.3333333333"
+    assert "recovery_factor" not in content["unavailable"]
+
+
+def test_drawdown_max_amount_and_max_pct_pick_different_peaks_independently() -> (
+    None
+):
+    labels = [
+        "2024-01-01T07:00:00+00:00",
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+        "2024-12-31T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "800", "2000", "1700"],
+            realized_equities=["1000", "950", "1050", "1020"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "300"
+    assert metrics["max_asset_drawdown_pct"] == "0.2"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 1
+    assert metrics["max_realized_drawdown_amount"] == "50"
+    assert metrics["max_realized_drawdown_pct"] == "0.05"
+    assert metrics["max_realized_drawdown_duration_sessions"] == 1
+    assert metrics["nav_total_pnl"] == "700"
+    assert metrics["cagr"] == "0.7"
+    assert metrics["recovery_factor"] == "2.3333333333"
+    assert metrics["nav_pnl_to_max_realized_drawdown"] == "14"
+    assert metrics["cagr_to_max_asset_drawdown"] == "3.5"
+    for key in (
+        "max_asset_drawdown_amount",
+        "max_asset_drawdown_pct",
+        "max_asset_drawdown_duration_sessions",
+        "max_realized_drawdown_amount",
+        "max_realized_drawdown_pct",
+        "max_realized_drawdown_duration_sessions",
+        "recovery_factor",
+        "nav_pnl_to_max_realized_drawdown",
+        "cagr_to_max_asset_drawdown",
+    ):
+        assert key not in content["unavailable"]
+
+    asset = content[DRAWDOWN_DETAILS_KEY]["asset"]
+    # 最大金额来自 2000 → 1700：绝对金额 300，幅度 0.15。
+    assert asset["max_amount_episode"] == {
+        "peak_session": labels[2],
+        "trough_session": labels[3],
+        "recovered_at": None,
+        "recovered": False,
+    }
+    # 最大幅度来自 1000 → 800：幅度 0.2，被 2000 修复。
+    assert asset["max_pct_episode"] == {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": labels[2],
+        "recovered": True,
+    }
+    # 两个长度 1 的回撤段并列，取最早一段。
+    assert asset["longest_duration_episode"] == {
+        "duration_sessions": 1,
+        "start_session": labels[1],
+        "end_session": labels[1],
+        "peak_session": labels[0],
+        "recovered": True,
+        "recovered_at": labels[2],
+    }
+    assert asset["unavailable"] == {}
+
+    realized = content[DRAWDOWN_DETAILS_KEY]["realized_equity"]
+    assert realized["max_amount_episode"] == {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": labels[2],
+        "recovered": True,
+    }
+    assert realized["max_pct_episode"] == {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": labels[2],
+        "recovered": True,
+    }
+    assert realized["longest_duration_episode"] == {
+        "duration_sessions": 1,
+        "start_session": labels[1],
+        "end_session": labels[1],
+        "peak_session": labels[0],
+        "recovered": True,
+        "recovered_at": labels[2],
+    }
+    assert realized["unavailable"] == {}
+
+
+def test_drawdown_longest_duration_differs_from_max_drawdown_trough() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 9)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "990", "980", "970", "1000", "100", "1050"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "900"
+    assert metrics["max_asset_drawdown_pct"] == "0.9"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 3
+    asset = content[DRAWDOWN_DETAILS_KEY]["asset"]
+    assert asset["max_amount_episode"] == {
+        "peak_session": labels[4],
+        "trough_session": labels[5],
+        "recovered_at": labels[6],
+        "recovered": True,
+    }
+    assert asset["longest_duration_episode"] == {
+        "duration_sessions": 3,
+        "start_session": labels[1],
+        "end_session": labels[3],
+        "peak_session": labels[0],
+        "recovered": True,
+        "recovered_at": labels[4],
+    }
+
+
+def test_drawdown_peak_only_from_initial_capital_leaves_null_peak_session() -> (
+    None
+):
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["900", "1100"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "100"
+    assert metrics["max_asset_drawdown_pct"] == "0.1"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 1
+    asset = content[DRAWDOWN_DETAILS_KEY]["asset"]
+    expected = {
+        "peak_session": None,
+        "trough_session": labels[0],
+        "recovered_at": labels[1],
+        "recovered": True,
+    }
+    assert asset["max_amount_episode"] == expected
+    assert asset["max_pct_episode"] == expected
+    assert asset["longest_duration_episode"] == {
+        "duration_sessions": 1,
+        "start_session": labels[0],
+        "end_session": labels[0],
+        "peak_session": None,
+        "recovered": True,
+        "recovered_at": labels[1],
+    }
+
+
+def test_drawdown_nonpositive_peak_has_amount_but_null_pct_with_reason() -> (
+    None
+):
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["-5", "-10"],
+            as_ofs=labels,
+            initial_capital="0",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "10"
+    assert metrics["max_asset_drawdown_pct"] is None
+    assert "峰值" in content["unavailable"]["max_asset_drawdown_pct"]
+    assert metrics["max_realized_drawdown_pct"] is None
+    assert "峰值" in content["unavailable"]["max_realized_drawdown_pct"]
+    assert metrics["max_asset_drawdown_duration_sessions"] == 2
+    assert metrics["recovery_factor"] == "-1"
+    assert metrics["nav_pnl_to_max_realized_drawdown"] == "-1"
+    assert metrics["cagr"] is None
+    assert metrics["cagr_to_max_asset_drawdown"] is None
+    assert "复利年化" in content["unavailable"][
+        "cagr_to_max_asset_drawdown"
+    ]
+    asset = content[DRAWDOWN_DETAILS_KEY]["asset"]
+    assert asset["max_amount_episode"] == {
+        "peak_session": None,
+        "trough_session": labels[1],
+        "recovered_at": None,
+        "recovered": False,
+    }
+    assert asset["max_pct_episode"] is None
+    assert "峰值" in asset["unavailable"]["max_pct_episode"]
+    assert asset["longest_duration_episode"] == {
+        "duration_sessions": 2,
+        "start_session": labels[0],
+        "end_session": labels[1],
+        "peak_session": None,
+        "recovered": False,
+        "recovered_at": None,
+    }
+
+
+def test_drawdown_ties_pick_earliest_episode() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 6)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "900", "1000", "900"],
+            as_ofs=labels,
+            initial_capital="1000",
+        ),
+        instrument_key="600000.XSHG",
+    )
+
+    metrics = content["metrics"]
+    assert metrics["max_asset_drawdown_amount"] == "100"
+    assert metrics["max_asset_drawdown_pct"] == "0.1"
+    assert metrics["max_asset_drawdown_duration_sessions"] == 1
+    asset = content[DRAWDOWN_DETAILS_KEY]["asset"]
+    assert asset["max_amount_episode"] == {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": labels[2],
+        "recovered": True,
+    }
+    assert asset["max_pct_episode"] == {
+        "peak_session": labels[0],
+        "trough_session": labels[1],
+        "recovered_at": labels[2],
+        "recovered": True,
+    }
+    assert asset["longest_duration_episode"] == {
+        "duration_sessions": 1,
+        "start_session": labels[1],
+        "end_session": labels[1],
+        "peak_session": labels[0],
+        "recovered": True,
+        "recovered_at": labels[2],
+    }
+
+
 def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> None:
     valid = _daily(["1000"])[0]
 
@@ -1153,7 +1571,7 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
             instrument_key="600000.XSHG",
         )
 
-    for key in ("as_of", "nav", "initial_capital"):
+    for key in ("as_of", "nav", "realized_equity", "initial_capital"):
         record = {k: v for k, v in valid.items() if k != key}
         with pytest.raises(ValueError, match=key):
             build_metrics_content(
@@ -1169,6 +1587,9 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
         ("nav", "abc"),
         ("nav", "NaN"),
         ("nav", 1000),
+        ("realized_equity", "abc"),
+        ("realized_equity", "NaN"),
+        ("realized_equity", 1000),
         ("initial_capital", "abc"),
         ("initial_capital", "Infinity"),
         ("initial_capital", 1000),
