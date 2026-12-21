@@ -86,7 +86,14 @@ from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 from app.domain.enums import Direction, Exchange
-from app.domain.environment import InstrumentSpec, Tradability
+from app.domain.environment import (
+    BacktestEnvironment,
+    InstrumentSpec,
+    Tradability,
+    TradingCalendar,
+    _validate_tradability,
+    validate_instrument_spec,
+)
 from app.domain.indicators import wilder_atr
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
@@ -108,7 +115,9 @@ from app.domain.symbols import parse_instrument_key
 __all__ = [
     "AccountSnapshot",
     "Action",
+    "BacktestEnvironment",
     "BacktestResult",
+    "TradingCalendar",
     "Bar",
     "Close",
     "ExecutionRecord",
@@ -164,15 +173,6 @@ def _require_positive_int(value: object, name: str) -> int:
     return value
 
 
-def _validate_tradability(tradability: object) -> Tradability:
-    if not isinstance(tradability, Tradability):
-        raise ValueError(
-            "tradability 必须显式提供并实现 Tradability.can_buy / can_sell："
-            f"{tradability!r}"
-        )
-    return tradability
-
-
 def _can_buy(tradability: Tradability, instrument_key: str, as_of: datetime) -> bool:
     value = tradability.can_buy(instrument_key, as_of)
     if not isinstance(value, bool):
@@ -185,19 +185,6 @@ def _can_sell(tradability: Tradability, instrument_key: str, as_of: datetime) ->
     if not isinstance(value, bool):
         raise ValueError(f"tradability.can_sell 必须返回 bool：{value!r}")
     return value
-
-
-def _validate_instrument_spec(spec: object) -> InstrumentSpec:
-    if not isinstance(spec, InstrumentSpec):
-        raise ValueError(f"instrument_spec 必须是 InstrumentSpec：{spec!r}")
-    if not isinstance(spec.instrument_key, str):
-        raise ValueError(f"instrument_key 必须是字符串：{spec.instrument_key!r}")
-    parse_instrument_key(spec.instrument_key)
-    _require_decimal(spec.price_tick, "instrument_spec.price_tick", strictly_positive=True)
-    _require_positive_int(spec.min_trade_unit, "instrument_spec.min_trade_unit")
-    _require_decimal(spec.slippage, "instrument_spec.slippage", non_negative=True)
-    _require_decimal(spec.fee_per_unit, "instrument_spec.fee_per_unit", non_negative=True)
-    return spec
 
 
 def _is_aware_datetime(value: object) -> bool:
@@ -238,58 +225,6 @@ def _validate_bars(bars: object, *, label: str = "bars") -> list[Bar]:
     return bar_list
 
 
-def _resolve_instrument_specs(
-    instrument_spec: object, *, multi: bool
-) -> dict[str, InstrumentSpec]:
-    """把单个规格或按 instrument_key 索引的规格集合归一为映射。"""
-    if isinstance(instrument_spec, InstrumentSpec):
-        if multi:
-            raise ValueError(
-                "多标的 bars 必须按 instrument_key 提供 instrument_spec 映射或规格列表"
-            )
-        spec = _validate_instrument_spec(instrument_spec)
-        return {spec.instrument_key: spec}
-
-    if isinstance(instrument_spec, Mapping):
-        if not multi:
-            raise ValueError("单标的 bars 只接受单个 InstrumentSpec")
-        if not instrument_spec:
-            raise ValueError("instrument_spec 不能为空")
-        specs: dict[str, InstrumentSpec] = {}
-        for key, raw_spec in instrument_spec.items():
-            if not isinstance(key, str):
-                raise ValueError(f"instrument_spec 键必须是 instrument_key 字符串：{key!r}")
-            spec = _validate_instrument_spec(raw_spec)
-            if spec.instrument_key != key:
-                raise ValueError(
-                    f"instrument_spec 键 {key!r} 与规格的 instrument_key "
-                    f"{spec.instrument_key!r} 不一致"
-                )
-            specs[key] = spec
-        return specs
-
-    if (
-        multi
-        and not isinstance(instrument_spec, (str, bytes, bytearray))
-        and isinstance(instrument_spec, Iterable)
-    ):
-        specs = {}
-        for index, raw_spec in enumerate(instrument_spec):
-            spec = _validate_instrument_spec(raw_spec)
-            if spec.instrument_key in specs:
-                raise ValueError(
-                    f"instrument_spec[{index}] 重复的 instrument_key：{spec.instrument_key!r}"
-                )
-            specs[spec.instrument_key] = spec
-        if not specs:
-            raise ValueError("instrument_spec 不能为空")
-        return specs
-
-    raise ValueError(
-        f"instrument_spec 必须是 InstrumentSpec 或按 instrument_key 索引的映射：{instrument_spec!r}"
-    )
-
-
 def _resolve_bar_series(
     bars: object,
     specs: Mapping[str, InstrumentSpec],
@@ -313,6 +248,11 @@ def _resolve_bar_series(
 
     if multi:
         raise ValueError("多标的 instrument_spec 需要配合按 instrument_key 索引的 bars 映射")
+    if len(specs) != 1:
+        raise ValueError(
+            "单标的 bars 需要环境中恰好一个品种规格："
+            f"{sorted(specs)}"
+        )
     spec_key = next(iter(specs))
     return {spec_key: _validate_bars(bars)}
 
@@ -387,6 +327,11 @@ def _decision_month(
     exchanges_by_key: Mapping[str, Exchange],
 ) -> tuple[int, int]:
     """取当前在场标的中最靠前的交易所本地月份，兼容跨时区多标的时钟。"""
+    if not current_bars:
+        return max(
+            _exchange_local_month(as_of, exchange)
+            for exchange in exchanges_by_key.values()
+        )
     return max(
         _exchange_local_month(as_of, exchanges_by_key[key]) for key in current_bars
     )
@@ -402,22 +347,43 @@ def _decimal_atr14(
     return Decimal(str(raw))
 
 
-def _decision_clock(bar_series: Mapping[str, list[Bar]]) -> list[datetime]:
-    """合并全部标的的收盘时刻并校验每个标的与其首次出现后的时钟完全对齐。"""
-    decision_times = sorted(
-        {bar.ts for series in bar_series.values() for bar in series}
-    )
-    index_by_ts = {ts: index for index, ts in enumerate(decision_times)}
+def _align_bar_series_to_calendar(
+    bar_series: Mapping[str, list[Bar]],
+    calendar: TradingCalendar,
+) -> dict[str, int]:
+    """校验每个启用品种从首个有效会话到运行结束与交易日历逐会话对齐。"""
+    sessions = calendar.sessions
+    index_by_ts = {ts: index for index, ts in enumerate(sessions)}
+    first_index_by_key: dict[str, int] = {}
     for key, series in bar_series.items():
+        for bar in series:
+            if bar.ts not in index_by_ts:
+                raise ValueError(
+                    f"标的 {key!r} 的 bar 时间 {bar.ts!r} 不在交易日历中："
+                    "不允许多余时刻或非会话日 bar"
+                )
         first_index = index_by_ts[series[0].ts]
-        expected = decision_times[first_index:]
+        expected = sessions[first_index:]
         actual = [bar.ts for bar in series]
-        if actual != expected:
+        if len(actual) != len(expected):
+            if len(actual) < len(expected):
+                actual_set = set(actual)
+                missing = [ts for ts in expected if ts not in actual_set]
+                raise ValueError(
+                    f"标的 {key!r} 自首个有效会话起缺少交易日 bar：{missing!r}"
+                )
             raise ValueError(
-                f"标的 {key!r} 的 bar 时间未能与统一决策时钟对齐："
-                "从首次出现到运行结束每个决策时刻都必须有该标的的 bar"
+                f"标的 {key!r} 自首个有效会话起的 bar 数量与交易日历不一致："
+                f"期望 {len(expected)} 根，实际 {len(actual)} 根"
             )
-    return decision_times
+        for expected_ts, actual_ts in zip(expected, actual, strict=True):
+            if expected_ts != actual_ts:
+                raise ValueError(
+                    f"标的 {key!r} 的 bar 未与交易日历对齐："
+                    f"期望 {expected_ts!r}，实际 {actual_ts!r}"
+                )
+        first_index_by_key[key] = first_index
+    return first_index_by_key
 
 
 @dataclass(slots=True)
@@ -1159,42 +1125,60 @@ def _trigger_intraday_protective_stops(
     return records
 
 
+def _validate_environment(environment: object) -> BacktestEnvironment:
+    if not isinstance(environment, BacktestEnvironment):
+        raise ValueError(
+            "environment 必须显式提供 BacktestEnvironment（含交易日历、规格与可交易性）："
+            f"{environment!r}"
+        )
+    if not isinstance(environment.calendar, TradingCalendar):
+        raise ValueError(f"environment.calendar 必须是 TradingCalendar：{environment.calendar!r}")
+    if not environment.instrument_specs:
+        raise ValueError("environment.instrument_specs 不能为空")
+    for key, spec in environment.instrument_specs.items():
+        checked = validate_instrument_spec(spec)
+        if checked.instrument_key != key:
+            raise ValueError(
+                f"environment.instrument_specs 键 {key!r} 与规格的 instrument_key "
+                f"{checked.instrument_key!r} 不一致"
+            )
+    _validate_tradability(environment.tradability)
+    return environment
+
+
 def run_backtest(
     *,
     initial_capital: Decimal,
     bars: Sequence[Bar] | Mapping[str, Sequence[Bar]],
-    instrument_spec: InstrumentSpec | Mapping[str, InstrumentSpec] | Iterable[InstrumentSpec],
+    environment: BacktestEnvironment,
     lookback_bars: int,
     policy: Policy,
-    tradability: Tradability,
 ) -> BacktestResult:
-    """同步、纯内存地按统一决策时钟逐根推进回测并返回最终 Observation 与运行记录。
+    """同步、纯内存地按环境交易日历逐会话推进回测并返回最终 Observation 与运行记录。
 
     :param initial_capital: 初始本金，非负 ``Decimal``
     :param bars: 单个标的的 bar 序列，或按 ``instrument_key`` 索引的多标的 bar 映射；
-        每个序列时间严格递增，同一决策时刻各启用标的都须有 bar
-    :param instrument_spec: 品种交易规格；单标的传 ``InstrumentSpec``，多标的传按
-        ``instrument_key`` 索引的映射或规格序列
+        每个序列时间严格递增，且自首个有效会话直至日历结束每个会话恰好一根 bar
+    :param environment: 显式提供的完整环境：交易日历、按品种交易规格与 ``Tradability``；
+        引擎不使用 bar 并集推导决策时钟，也不把 ``AlwaysTradable`` 当作缺省回退
     :param lookback_bars: 每个标的各自的滚动观察窗口长度，正整数
     :param policy: 无状态 ``Policy``；只在仍有下一个决策时刻时接收 Observation
-    :param tradability: 显式提供的环境可交易性判定；引擎不把 ``AlwaysTradable``
-        当作缺省回退
     :raises ValueError: 任何输入契约错误都在推进状态前被拒绝
     """
     capital = _require_decimal(initial_capital, "initial_capital", non_negative=True)
     _require_positive_int(lookback_bars, "lookback_bars")
     if not callable(policy):
         raise ValueError(f"policy 必须可调用：{policy!r}")
-    checked_tradability = _validate_tradability(tradability)
+    checked_environment = _validate_environment(environment)
+    checked_tradability = checked_environment.tradability
 
     multi = isinstance(bars, Mapping)
-    specs = _resolve_instrument_specs(instrument_spec, multi=multi)
+    specs = dict(checked_environment.instrument_specs)
     bar_series = _resolve_bar_series(bars, specs, multi=multi)
-    decision_times = _decision_clock(bar_series)
-    decision_index_by_ts = {ts: index for index, ts in enumerate(decision_times)}
-    first_index_by_key = {
-        key: decision_index_by_ts[series[0].ts] for key, series in bar_series.items()
-    }
+    first_index_by_key = _align_bar_series_to_calendar(
+        bar_series, checked_environment.calendar
+    )
+    decision_times = list(checked_environment.calendar.sessions)
     ordered_keys = sorted(bar_series)
     exchanges_by_key = {
         key: parse_instrument_key(key)[1] for key in specs
@@ -1289,10 +1273,10 @@ def run_backtest(
         )
         _update_favorable_extremes(state, current_bars)
 
-        known_at = max(
-            bar.ts
-            for window in features.values()
-            for bar in window.bars
+        known_at = (
+            max(bar.ts for window in features.values() for bar in window.bars)
+            if features
+            else as_of
         )
         observation = Observation(
             as_of=as_of,

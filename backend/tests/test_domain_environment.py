@@ -26,6 +26,7 @@ from app.domain.strategy import (
     Observation,
     Open,
 )
+from tests.backtest_env import environment_for_bars
 from tests.tradability import ScriptedTradability
 
 TZ = timezone(timedelta(hours=8))
@@ -96,13 +97,17 @@ def run(
     *,
     spec: InstrumentSpec | None = None,
 ) -> BacktestResult:
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=make_spec() if spec is None else spec,
+        tradability=tradability,
+    )
     return run_backtest(
-        initial_capital=Decimal("100000"),
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=make_spec() if spec is None else spec,
+        initial_capital=Decimal("100000"),
         lookback_bars=5,
         policy=policy,
-        tradability=tradability,
     )
 
 
@@ -183,18 +188,16 @@ def test_always_tradable_is_an_explicit_overlay_not_an_engine_default() -> None:
     assert not isinstance(object(), Tradability)
     assert always.can_buy(KEY, BASE_TS) is True
     assert always.can_sell(KEY, BASE_TS) is True
-    assert (
-        inspect.signature(run_backtest).parameters["tradability"].default
-        is inspect.Parameter.empty
-    )
+    parameters = inspect.signature(run_backtest).parameters
+    assert parameters["environment"].default is inspect.Parameter.empty
+    assert "tradability" not in parameters
 
 
-def test_engine_requires_explicit_tradability_before_calling_policy() -> None:
+def test_engine_requires_explicit_environment_before_calling_policy() -> None:
     policy = ScriptedPolicy()
     kwargs: dict[str, Any] = {
         "initial_capital": Decimal("100000"),
         "bars": [make_bar(0)],
-        "instrument_spec": make_spec(),
         "lookback_bars": 5,
         "policy": policy,
     }
@@ -205,7 +208,16 @@ def test_engine_requires_explicit_tradability_before_calling_policy() -> None:
 
     for invalid in (None, object()):
         with pytest.raises(ValueError):
-            run_backtest(**kwargs, tradability=invalid)
+            run_backtest(**kwargs, environment=invalid)
+        assert policy.observations == []
+
+    for invalid_tradability in (None, object()):
+        with pytest.raises(ValueError):
+            environment_for_bars(
+                [make_bar(0)],
+                instrument_specs=make_spec(),
+                tradability=invalid_tradability,  # type: ignore[arg-type]
+            )
         assert policy.observations == []
 
 

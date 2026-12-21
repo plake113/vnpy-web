@@ -16,6 +16,7 @@ import pytest
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import Action, Bar, Observation
+from tests.backtest_env import environment_for_bars
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -83,13 +84,17 @@ def run_multi(
     policy: Any = None,
     tradability: Tradability | None = None,
 ) -> BacktestResult:
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=specs,
+        tradability=AlwaysTradable() if tradability is None else tradability,
+    )
     return run_backtest(
-        initial_capital=capital,
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=specs,
+        initial_capital=capital,
         lookback_bars=lookback_bars,
         policy=RecordingPolicy() if policy is None else policy,
-        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -209,13 +214,17 @@ def test_specs_can_be_passed_as_iterable_for_multi_instrument() -> None:
 def test_multi_single_instrument_mapping_matches_legacy_single_input() -> None:
     bars = bar_series(KEY_A, [0, 1, 2])
     legacy_policy = RecordingPolicy()
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=make_spec(KEY_A),
+        tradability=AlwaysTradable(),
+    )
     legacy = run_backtest(
-        initial_capital=Decimal("100000"),
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=make_spec(KEY_A),
+        initial_capital=Decimal("100000"),
         lookback_bars=2,
         policy=legacy_policy,
-        tradability=AlwaysTradable(),
     )
     mapped_policy = RecordingPolicy()
     mapped = run_multi(
@@ -382,10 +391,6 @@ def test_duplicate_or_decreasing_timestamps_within_instrument_are_rejected() -> 
         (
             {"not-a-key": [make_bar(0)]},
             {KEY_A: make_spec(KEY_A)},
-        ),
-        (
-            {KEY_A: [make_bar(0)]},
-            make_spec(KEY_A),
         ),
     ],
 )

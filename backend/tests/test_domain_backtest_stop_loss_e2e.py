@@ -28,6 +28,7 @@ from app.domain.strategy import (
     Open,
     StopUpdate,
 )
+from tests.backtest_env import environment_for_bars
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -184,13 +185,17 @@ def test_helper_policy_end_to_end_stop_lifecycle(
     spec = make_spec()
     policy = HelperDrivenPolicy(direction=direction, spec=spec)
 
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=spec,
+        tradability=AlwaysTradable(),
+    )
     result = run_backtest(
-        initial_capital=Decimal("100000"),
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=spec,
+        initial_capital=Decimal("100000"),
         lookback_bars=5,
         policy=policy,
-        tradability=AlwaysTradable(),
     )
 
     is_long = direction is Direction.LONG
@@ -340,13 +345,17 @@ def test_policy_with_direct_absolute_stop_works_without_helpers() -> None:
             return Action()
 
     policy = DirectPolicy()
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=spec,
+        tradability=AlwaysTradable(),
+    )
     result = run_backtest(
-        initial_capital=Decimal("100000"),
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=spec,
+        initial_capital=Decimal("100000"),
         lookback_bars=5,
         policy=policy,
-        tradability=AlwaysTradable(),
     )
 
     # bar0 只有一根 bar，ATR14 为空且 helper 无法给出初始止损；环境仍接受并保存

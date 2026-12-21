@@ -17,6 +17,7 @@ import talib
 from app.domain.backtest import BacktestResult, run_backtest
 from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
 from app.domain.strategy import Action, Bar, Observation
+from tests.backtest_env import environment_for_bars
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -81,13 +82,17 @@ def run(
     tradability: Tradability | None = None,
 ) -> BacktestResult:
     recorder = RecordingPolicy() if policy is None else policy
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=make_spec(KEY_A) if specs is None else specs,
+        tradability=AlwaysTradable() if tradability is None else tradability,
+    )
     return run_backtest(
-        initial_capital=Decimal("100000"),
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=make_spec(KEY_A) if specs is None else specs,
+        initial_capital=Decimal("100000"),
         lookback_bars=lookback_bars,
         policy=recorder,
-        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 

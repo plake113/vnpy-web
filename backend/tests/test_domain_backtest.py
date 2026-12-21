@@ -21,6 +21,7 @@ from app.domain.strategy import (
     FeatureWindow,
     Observation,
 )
+from tests.backtest_env import environment_for_bars
 
 TZ = timezone(timedelta(hours=8))
 BASE_TS = datetime(2026, 1, 5, 9, 0, tzinfo=TZ)
@@ -83,13 +84,17 @@ def run(
     policy: Any = _UNSET,
     tradability: Tradability | None = None,
 ) -> BacktestResult:
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=make_spec() if spec is _UNSET else spec,
+        tradability=AlwaysTradable() if tradability is None else tradability,
+    )
     return run_backtest(
-        initial_capital=capital,
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=make_spec() if spec is _UNSET else spec,
+        initial_capital=capital,
         lookback_bars=lookback_bars,
         policy=RecordingPolicy() if policy is _UNSET else policy,
-        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
@@ -268,7 +273,6 @@ def test_policy_cannot_mutate_received_observation_or_window() -> None:
     [
         {"bars": []},
         {"bars": "not-bars"},
-        {"bars": {"rb2410.XSGE": [make_bar(0)]}},
         {"capital": Decimal("-1")},
         {"capital": Decimal("NaN")},
         {"capital": 100000},

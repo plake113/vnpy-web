@@ -25,6 +25,7 @@ from app.domain.strategy import (
     Open,
     StopUpdate,
 )
+from tests.backtest_env import environment_for_bars
 
 KEY = "rb2410.XSGE"
 
@@ -77,13 +78,17 @@ def run(
     policy: Any = None,
     tradability: Tradability | None = None,
 ) -> BacktestResult:
+    backtest_environment = environment_for_bars(
+        bars,
+        instrument_specs=make_spec() if spec is None else spec,
+        tradability=AlwaysTradable() if tradability is None else tradability,
+    )
     return run_backtest(
-        initial_capital=capital,
+        environment=backtest_environment,
         bars=bars,
-        instrument_spec=make_spec() if spec is None else spec,
+        initial_capital=capital,
         lookback_bars=lookback_bars,
         policy=ScriptedPolicy() if policy is None else policy,
-        tradability=AlwaysTradable() if tradability is None else tradability,
     )
 
 
