@@ -540,14 +540,62 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert len(metrics["monthly_returns"]) == 1
     assert metrics["monthly_returns"][0]["month"] == "2024-01"
     assert metrics["monthly_returns"][0]["trade_count"] == len(trades)
-    # 指标只依赖落盘 trades.jsonl / daily.jsonl 记录，可由已发布内容原样复算。
+    # 指标只依赖落盘 trades.jsonl / daily.jsonl 记录与显式无风险利率，可原样复算。
     recomputed = build_metrics_content(
         trades=trades,
         daily=daily,
         instrument_key=manifest["instrument_key"],
+        risk_free_rate_annual=Decimal(manifest["risk_free_rate_annual"]),
     )
     for key, value in recomputed.items():
         assert metrics[key] == value
+
+
+def test_package_metrics_use_explicit_context_risk_free_rate(
+    store: MarketStore,
+) -> None:
+    zero_rate = run_daily_backtest(
+        store,
+        make_run_input(
+            PartialClosePolicy(CANDIDATE_KEY),
+            risk_free_rate_annual=Decimal("0"),
+        ),
+    )
+    positive_rate = run_daily_backtest(
+        store,
+        make_run_input(
+            PartialClosePolicy(CANDIDATE_KEY),
+            risk_free_rate_annual=Decimal("0.252"),
+        ),
+    )
+    zero_package = build_result_package(
+        zero_rate, run_id=FIXED_RUN_ID, created_at=FIXED_CREATED_AT
+    )
+    positive_package = build_result_package(
+        positive_rate, run_id=FIXED_RUN_ID, created_at=FIXED_CREATED_AT
+    )
+    zero_metrics = parse_json_file(zero_package.files[METRICS_FILENAME])
+    positive_metrics = parse_json_file(
+        positive_package.files[METRICS_FILENAME]
+    )
+    daily = parse_jsonl_file(zero_package.files[DAILY_FILENAME])
+
+    assert zero_metrics["metrics"]["risk_free_rate_daily"] == "0"
+    assert positive_metrics["metrics"]["risk_free_rate_daily"] == "0.001"
+    assert zero_metrics["metrics"]["daily_return_sample_count"] == len(daily)
+    assert positive_metrics["metrics"]["daily_return_sample_count"] == len(daily)
+    for key in (
+        "sharpe",
+        "sortino",
+        "ulcer_index",
+        "ulcer_performance_index",
+    ):
+        assert key in zero_metrics["metrics"]
+        assert key in positive_metrics["metrics"]
+        if zero_metrics["metrics"][key] is None:
+            assert key in zero_metrics["unavailable"]
+        if positive_metrics["metrics"][key] is None:
+            assert key in positive_metrics["unavailable"]
 
 
 # ------------------------------------------------------------------ 确定性与空结果

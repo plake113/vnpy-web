@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#56）。
+"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#57）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
 本模块接收与 ``trades.jsonl`` / ``daily.jsonl`` 文件行一致的 JSON 记录字典（十进制
@@ -69,6 +69,20 @@
   ``cagr_to_max_asset_drawdown = cagr / max_asset_drawdown_pct`` 计算，分母为 0
   或任一分量无定义时为 ``null`` 并给原因；不输出无杠杆有效年化/回撤或
   “年化 ÷ 前 25% 回撤均值”。
+- D 组日频风险调整指标（#57）：
+  以逐日落盘 ``nav`` 序列计算日收益 ``r_t = nav_t / 前值 − 1``（首日前值取
+  ``initial_capital``，前值非正的交易日收益无定义、不计入有效样本）；
+  ``risk_free_rate_daily = risk_free_rate_annual / 252``（年化无风险利率必须由
+  调用方显式传入），``daily_return_sample_count`` 报出有效日收益样本数；
+  ``sharpe = mean(r_t − rf_daily) × 252 / (sample_std(r_t − rf_daily) × √252)``
+  （``sample_std`` 用 ddof=1）；``sortino = mean(r_t − rf_daily) × 252 /
+  (downside_deviation × √252)``，``downside_deviation =
+  √(mean(min(r_t − rf_daily, 0)^2))`` 且均值覆盖全部 N 个有效日收益；
+  ``ulcer_index = √(mean(dd_pct_t^2))``，``dd_pct_t`` 为每日盯市净值相对当时
+  历史峰值（含 ``initial_capital``）的百分比回撤；``ulcer_performance_index =
+  (cagr − risk_free_rate_annual) / ulcer_index`` 复用复利年化。有效样本不足、
+  分母 ≤ 0 或任一分量无定义时为 ``null`` 并给原因；不输出未定义公式的
+  “ULCER 比率”。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -114,8 +128,11 @@ __all__ = [
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS",
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY",
     "SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE",
+    "SHARPE_NOTE",
     "SHORT_SAMPLE_KEY",
     "SHORT_SAMPLE_THRESHOLD_DAYS",
+    "SORTINO_NOTE",
+    "ULCER_NOTE",
     "build_metrics_content",
 ]
 
@@ -199,6 +216,30 @@ DRAWDOWN_RATIOS_NOTE = (
     "max_realized_drawdown_amount；"
     "cagr_to_max_asset_drawdown = cagr / max_asset_drawdown_pct；"
     "分母为 0 或任一分量无定义时为 null 并给原因"
+)
+
+#: D 组日频风险调整指标说明（#57）。
+SHARPE_NOTE = (
+    "日频风险调整指标统一使用逐日盯市 nav 口径：首日日收益前值取 "
+    "initial_capital，r_t = nav_t / 前值 − 1，前值非正的交易日收益无定义且"
+    "不计入有效样本；rf_daily = risk_free_rate_annual / 252；"
+    "sharpe = mean(r_t − rf_daily) × 252 ÷ (sample_std(r_t − rf_daily) × √252)，"
+    "sample_std 用 ddof=1；有效样本不足 2 个或分母为 0 时为 null 并给原因"
+)
+
+SORTINO_NOTE = (
+    "sortino = mean(r_t − rf_daily) × 252 ÷ (downside_deviation × √252)，"
+    "downside_deviation = √(mean(min(r_t − rf_daily, 0)^2))，"
+    "均值覆盖全部 N 个有效日收益（不是只取负收益日样本）；"
+    "有效样本不足 2 个或下行偏差为 0 时为 null 并给原因"
+)
+
+ULCER_NOTE = (
+    "ulcer_index = √(mean(dd_pct_t^2))，dd_pct_t 为每日盯市 nav 相对当时"
+    "历史峰值（含 initial_capital）的百分比回撤；ulcer_performance_index = "
+    "(cagr − risk_free_rate_annual) ÷ ulcer_index，复用复利年化；"
+    "任一分量无定义或 ULCER 指数为 0 时为 null 并给原因；"
+    "不输出源材料未定义公式的 ULCER 比率"
 )
 
 #: 回撤明细中会话时间、布尔与持续期字段的单位键。
@@ -295,6 +336,12 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "recovery_factor": "ratio",
         "nav_pnl_to_max_realized_drawdown": "ratio",
         "cagr_to_max_asset_drawdown": "ratio",
+        "risk_free_rate_daily": "return",
+        "daily_return_sample_count": "count",
+        "sharpe": "ratio",
+        "sortino": "ratio",
+        "ulcer_index": "ratio",
+        "ulcer_performance_index": "ratio",
     }
 )
 
@@ -324,6 +371,9 @@ METRIC_NOTES: Mapping[str, str] = MappingProxyType(
         MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
         DRAWDOWN_DETAILS_KEY: DRAWDOWN_DETAILS_NOTE,
         "recovery_factor": DRAWDOWN_RATIOS_NOTE,
+        "sharpe": SHARPE_NOTE,
+        "sortino": SORTINO_NOTE,
+        "ulcer_index": ULCER_NOTE,
     }
 )
 
@@ -577,6 +627,38 @@ def _read_daily_points(
         )
     assert initial_capital is not None
     return exchange, points, initial_capital
+
+
+def _require_risk_free_rate(value: object) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise ValueError(
+            f"risk_free_rate_annual 必须是 Decimal：{value!r}"
+        )
+    if not value.is_finite():
+        raise ValueError(
+            f"risk_free_rate_annual 必须是有限数值：{value!r}"
+        )
+    if value < 0:
+        raise ValueError(
+            f"risk_free_rate_annual 不能为负数：{value!r}"
+        )
+    return value
+
+
+def _valid_daily_returns(
+    points: Sequence[_DailyPoint],
+    initial_capital: Decimal,
+) -> list[Decimal]:
+    """按首日前值 ``initial_capital`` 计算日收益；前值非正的交易日不计入有效样本。"""
+    returns: list[Decimal] = []
+    previous = initial_capital
+    for point in points:
+        if previous > 0:
+            with localcontext() as context:
+                context.prec = _HIGH_PRECISION
+                returns.append(point.nav / previous - Decimal(1))
+        previous = point.nav
+    return returns
 
 
 def _elapsed_days_between(first: datetime, last: datetime) -> Decimal:
@@ -1152,22 +1234,27 @@ def build_metrics_content(
     trades: Sequence[Mapping[str, Any]],
     daily: Sequence[Mapping[str, Any]],
     instrument_key: str,
+    risk_free_rate_annual: Decimal,
 ) -> dict[str, Any]:
     """从落盘交易与逐日曲线内容派生 ``metrics.json`` 除 schema/公式版本外的全部字段。
 
     ``trades`` 必须是与 ``trades.jsonl`` 行结构一致的记录字典序列，顺序即落盘
     平仓顺序；``daily`` 必须是与 ``daily.jsonl`` 行结构一致的逐日快照记录序列
     （至少一行），提供 ``as_of``、``nav`` 与 ``initial_capital``；``instrument_key``
-    决定交易所时区，用于把快照与平仓交易归属到交易所本地日历月。本函数不接收
-    领域对象、不访问行情库或数据库；``nav_total_pnl`` 等账户口径与
-    ``closed_net_pnl`` 等已平仓交易口径分开计算、分开命名。
+    决定交易所时区，用于把快照与平仓交易归属到交易所本地日历月；
+    ``risk_free_rate_annual`` 必须显式传入（十进制小数，0 也必须明确给出），
+    用于派生日频风险调整指标，不设隐式默认。本函数不接收领域对象、不访问行情库
+    或数据库；``nav_total_pnl`` 等账户口径与 ``closed_net_pnl`` 等已平仓交易
+    口径分开计算、分开命名。
 
     :raises ValueError: 记录不是对象、``realized_pnl`` / ``nav`` /
         ``initial_capital`` 不是合法有限十进制字符串、``outcome`` 与
         ``realized_pnl`` 符号矛盾、持仓跨度不是非负整数、``daily`` 为空、
         ``as_of`` / ``exit_time`` 缺失、无时区或非法、各行
-        ``initial_capital`` 不一致，或 ``instrument_key`` 缺失/非法
+        ``initial_capital`` 不一致、``instrument_key`` 缺失/非法，或
+        ``risk_free_rate_annual`` 不是有限非负 ``Decimal``
     """
+    risk_free_annual = _require_risk_free_rate(risk_free_rate_annual)
     exchange, daily_points, initial_capital = _read_daily_points(
         daily, instrument_key=instrument_key
     )
@@ -1579,6 +1666,150 @@ def build_metrics_content(
     else:
         metrics["cagr_to_max_asset_drawdown"] = _ratio_text(
             raw_cagr, asset_drawdown.max_pct
+        )
+
+    # ------------------------------------------------ D 组日频风险调整指标（#57）
+    raw_daily_returns = _valid_daily_returns(daily_points, initial_capital)
+    daily_return_sample_count = len(raw_daily_returns)
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        raw_rf_daily = risk_free_annual / Decimal(252)
+    metrics["risk_free_rate_daily"] = canonical_decimal(
+        _quantize(raw_rf_daily), name="metric"
+    )
+    metrics["daily_return_sample_count"] = daily_return_sample_count
+
+    raw_sharpe: Decimal | None = None
+    sharpe_reason: str | None = None
+    raw_sortino: Decimal | None = None
+    sortino_reason: str | None = None
+    if daily_return_sample_count == 0:
+        sharpe_reason = "没有有效日收益，夏普比率无定义"
+        sortino_reason = "没有有效日收益，索提诺比率无定义"
+    elif daily_return_sample_count < 2:
+        sharpe_reason = (
+            f"有效日收益样本数 {daily_return_sample_count} 不足 2 个，"
+            "夏普比率无定义"
+        )
+        sortino_reason = (
+            f"有效日收益样本数 {daily_return_sample_count} 不足 2 个，"
+            "索提诺比率无定义"
+        )
+    else:
+        with localcontext() as context:
+            context.prec = _HIGH_PRECISION
+            raw_excess = [
+                raw_return - raw_rf_daily
+                for raw_return in raw_daily_returns
+            ]
+            sample_count = Decimal(daily_return_sample_count)
+            mean_excess = sum(raw_excess, _ZERO) / sample_count
+            standard_root = Decimal(252).sqrt()
+            # 夏普：ddof=1 样本标准差。
+            squared = sum(
+                (
+                    (value - mean_excess) * (value - mean_excess)
+                    for value in raw_excess
+                ),
+                _ZERO,
+            )
+            sample_std = (squared / Decimal(daily_return_sample_count - 1)).sqrt()
+            sharpe_denominator = sample_std * standard_root
+            # 索提诺：下行偏差对全部 N 个有效日收益取均值。
+            downside_squared = sum(
+                (
+                    min(value, _ZERO) * min(value, _ZERO)
+                    for value in raw_excess
+                ),
+                _ZERO,
+            )
+            downside_deviation = (downside_squared / sample_count).sqrt()
+            sortino_denominator = downside_deviation * standard_root
+            annualized_mean = mean_excess * Decimal(252)
+            if sharpe_denominator <= 0:
+                sharpe_reason = (
+                    "日收益超额样本标准差为 0，夏普比率分母为 0"
+                )
+            else:
+                raw_sharpe = annualized_mean / sharpe_denominator
+            if sortino_denominator <= 0:
+                sortino_reason = (
+                    "日收益超额的 downside_deviation 为 0，"
+                    "索提诺比率分母为 0"
+                )
+            else:
+                raw_sortino = annualized_mean / sortino_denominator
+
+    if raw_sharpe is None:
+        metrics["sharpe"] = None
+        unavailable["sharpe"] = sharpe_reason or "夏普比率无定义"
+    else:
+        metrics["sharpe"] = canonical_decimal(
+            _quantize(raw_sharpe), name="metric"
+        )
+    if raw_sortino is None:
+        metrics["sortino"] = None
+        unavailable["sortino"] = sortino_reason or "索提诺比率无定义"
+    else:
+        metrics["sortino"] = canonical_decimal(
+            _quantize(raw_sortino), name="metric"
+        )
+
+    raw_ulcer: Decimal | None = None
+    ulcer_reason: str | None = None
+    nonpositive_peak_day: int | None = None
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        peak = initial_capital
+        dd_pcts: list[Decimal] = []
+        for index, point in enumerate(daily_points, start=1):
+            if point.nav > peak:
+                peak = point.nav
+            if peak <= 0:
+                nonpositive_peak_day = index
+                break
+            dd_pcts.append(Decimal(1) - point.nav / peak)
+        if nonpositive_peak_day is None:
+            mean_square = sum(
+                (value * value for value in dd_pcts), _ZERO
+            ) / Decimal(len(dd_pcts))
+            raw_ulcer = mean_square.sqrt()
+    if nonpositive_peak_day is not None:
+        ulcer_reason = (
+            f"daily 第 {nonpositive_peak_day} 个交易日的盯市净值历史峰值"
+            "非正（<= 0），逐日回撤百分比无定义，ULCER 指数无定义"
+        )
+        metrics["ulcer_index"] = None
+        unavailable["ulcer_index"] = ulcer_reason
+    else:
+        assert raw_ulcer is not None
+        metrics["ulcer_index"] = canonical_decimal(
+            _quantize(raw_ulcer), name="metric"
+        )
+
+    if raw_cagr is None or not raw_cagr.is_finite():
+        metrics["ulcer_performance_index"] = None
+        unavailable["ulcer_performance_index"] = (
+            f"复利年化无定义（{unavailable.get('cagr', '无定义')}），"
+            "ULCER 绩效指数无定义"
+        )
+    elif raw_ulcer is None:
+        metrics["ulcer_performance_index"] = None
+        unavailable["ulcer_performance_index"] = (
+            f"ULCER 指数无定义（{ulcer_reason or '无定义'}），"
+            "ULCER 绩效指数无定义"
+        )
+    elif raw_ulcer == 0:
+        metrics["ulcer_performance_index"] = None
+        unavailable["ulcer_performance_index"] = (
+            "ULCER 指数为 0，ULCER 绩效指数分母为 0"
+        )
+    else:
+        with localcontext() as context:
+            context.prec = _HIGH_PRECISION
+            raw_upi = (raw_cagr - risk_free_annual) / raw_ulcer
+        metrics["ulcer_performance_index"] = canonical_decimal(
+            _quantize(raw_upi), name="metric"
         )
 
     drawdown_details = {

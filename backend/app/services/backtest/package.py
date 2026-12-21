@@ -24,6 +24,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any
 
@@ -516,11 +517,13 @@ def _metrics_payload(
     daily_records: Sequence[Mapping[str, Any]],
     *,
     instrument_key: str,
+    risk_free_rate_annual: Decimal,
 ) -> dict[str, Any]:
     content = build_metrics_content(
         trades=trade_records,
         daily=daily_records,
         instrument_key=instrument_key,
+        risk_free_rate_annual=risk_free_rate_annual,
     )
     return {
         "schema": METRICS_SCHEMA,
@@ -644,6 +647,7 @@ def build_result_package(
         trade_records,
         daily_records,
         instrument_key=context.instrument_key,
+        risk_free_rate_annual=context.risk_free_rate_annual,
     )
     files = {
         MANIFEST_FILENAME: _dump_json(manifest),

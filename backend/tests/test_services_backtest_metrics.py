@@ -55,8 +55,11 @@ from app.services.backtest.metrics import (
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_NOTE,
+    SHARPE_NOTE,
     SHORT_SAMPLE_KEY,
     SHORT_SAMPLE_THRESHOLD_DAYS,
+    SORTINO_NOTE,
+    ULCER_NOTE,
     build_metrics_content,
 )
 
@@ -148,12 +151,14 @@ def _build(
     trades: list[dict[str, Any]],
     daily: list[dict[str, Any]] | None = None,
     instrument_key: str = "600000.XSHG",
+    risk_free_rate_annual: Decimal = Decimal("0"),
 ) -> dict[str, Any]:
     """以默认单快照逐日曲线调用真实指标构建入口（交易指标测试专用）。"""
     return build_metrics_content(
         trades=trades,
         daily=_daily() if daily is None else daily,
         instrument_key=instrument_key,
+        risk_free_rate_annual=risk_free_rate_annual,
     )
 
 
@@ -215,6 +220,12 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "recovery_factor": None,
         "nav_pnl_to_max_realized_drawdown": None,
         "cagr_to_max_asset_drawdown": None,
+        "risk_free_rate_daily": "0",
+        "daily_return_sample_count": 1,
+        "sharpe": None,
+        "sortino": None,
+        "ulcer_index": "0",
+        "ulcer_performance_index": None,
     }
     assert set(content["unavailable"]) == {
         "cagr",
@@ -223,6 +234,9 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "recovery_factor",
         "nav_pnl_to_max_realized_drawdown",
         "cagr_to_max_asset_drawdown",
+        "sharpe",
+        "sortino",
+        "ulcer_performance_index",
     }
 
     # 文件顶部契约：单位约定、每指标单位、取整规则与说明。
@@ -288,6 +302,9 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         MONTHLY_RETURNS_KEY: MONTHLY_RETURNS_NOTE,
         DRAWDOWN_DETAILS_KEY: DRAWDOWN_DETAILS_NOTE,
         "recovery_factor": DRAWDOWN_RATIOS_NOTE,
+        "sharpe": SHARPE_NOTE,
+        "sortino": SORTINO_NOTE,
+        "ulcer_index": ULCER_NOTE,
     }
     assert content["metric_units"]["max_asset_drawdown_amount"] == "amount"
     assert content["metric_units"]["max_asset_drawdown_pct"] == "ratio"
@@ -306,6 +323,12 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         content["metric_units"]["nav_pnl_to_max_realized_drawdown"] == "ratio"
     )
     assert content["metric_units"]["cagr_to_max_asset_drawdown"] == "ratio"
+    assert content["metric_units"]["risk_free_rate_daily"] == "return"
+    assert content["metric_units"]["daily_return_sample_count"] == "count"
+    assert content["metric_units"]["sharpe"] == "ratio"
+    assert content["metric_units"]["sortino"] == "ratio"
+    assert content["metric_units"]["ulcer_index"] == "ratio"
+    assert content["metric_units"]["ulcer_performance_index"] == "ratio"
     assert content[DRAWDOWN_DETAIL_UNITS_KEY] == dict(DRAWDOWN_DETAIL_UNITS)
     for curve in ("asset", "realized_equity"):
         block = content[DRAWDOWN_DETAILS_KEY][curve]
@@ -415,6 +438,9 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "recovery_factor",
         "nav_pnl_to_max_realized_drawdown",
         "cagr_to_max_asset_drawdown",
+        "sharpe",
+        "sortino",
+        "ulcer_performance_index",
     ):
         _assert_null_with_reason(content, key)
     assert set(content["unavailable"]) == {
@@ -442,6 +468,9 @@ def test_no_trades_keeps_counts_and_nulls_ratios_with_reasons() -> None:
         "recovery_factor",
         "nav_pnl_to_max_realized_drawdown",
         "cagr_to_max_asset_drawdown",
+        "sharpe",
+        "sortino",
+        "ulcer_performance_index",
     }
     assert content["metrics"]["nav_total_pnl"] == "0"
     assert content["metrics"]["nav_total_return"] == "0"
@@ -504,6 +533,12 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
         "recovery_factor": None,
         "nav_pnl_to_max_realized_drawdown": None,
         "cagr_to_max_asset_drawdown": None,
+        "risk_free_rate_daily": "0",
+        "daily_return_sample_count": 1,
+        "sharpe": None,
+        "sortino": None,
+        "ulcer_index": "0",
+        "ulcer_performance_index": None,
     }
     assert content["unavailable"]["profit_factor"]
     assert content["unavailable"]["avg_win"]
@@ -935,6 +970,7 @@ def test_account_returns_cagr_and_monthly_sequence_hand_calculated() -> None:
         trades=trades,
         daily=daily,
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -993,6 +1029,7 @@ def test_cagr_uses_365_day_compound_over_exact_elapsed_days() -> None:
         trades=[],
         daily=daily,
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     assert content["metrics"]["elapsed_days"] == "365"
@@ -1011,6 +1048,7 @@ def test_cagr_and_monthly_undefined_cases_keep_null_with_reasons() -> None:
         trades=[],
         daily=_daily(["1200"], initial_capital="1000"),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     assert single["metrics"]["elapsed_days"] == "0"
     _assert_null_with_reason(single, "cagr")
@@ -1034,6 +1072,7 @@ def test_cagr_and_monthly_undefined_cases_keep_null_with_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     _assert_null_with_reason(zero_first, "cagr")
     assert "首日" in zero_first["unavailable"]["cagr"]
@@ -1052,6 +1091,7 @@ def test_cagr_and_monthly_undefined_cases_keep_null_with_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     _assert_null_with_reason(zero_factor, "cagr")
     assert "末日" in zero_factor["unavailable"]["cagr"]
@@ -1071,6 +1111,7 @@ def test_cagr_and_monthly_undefined_cases_keep_null_with_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     _assert_null_with_reason(negative_last, "cagr")
     assert "末日" in negative_last["unavailable"]["cagr"]
@@ -1092,6 +1133,7 @@ def test_monthly_factor_missing_and_previous_nav_nonpositive_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     months = negative_factor[MONTHLY_RETURNS_KEY]
     assert months[0]["month_return"] == "-0.5"
@@ -1117,6 +1159,7 @@ def test_monthly_factor_missing_and_previous_nav_nonpositive_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
     march = nonpositive_previous[MONTHLY_RETURNS_KEY][2]
     assert march["month"] == "2024-03"
@@ -1146,6 +1189,7 @@ def test_monthly_return_to_std_null_when_std_is_zero() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     assert content["metrics"]["monthly_geometric_return"] == "0.1"
@@ -1179,6 +1223,7 @@ def test_actual_monthly_grouping_uses_exchange_local_calendar_month() -> None:
         trades=trades,
         daily=daily,
         instrument_key="SPY.ARCX",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     months = content[MONTHLY_RETURNS_KEY]
@@ -1217,6 +1262,7 @@ def test_drawdown_no_drawdown_zero_episodes_and_ratio_reasons() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1264,6 +1310,7 @@ def test_drawdown_unrecovered_segment_extends_to_last_session() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1312,6 +1359,7 @@ def test_drawdown_max_amount_and_max_pct_pick_different_peaks_independently() ->
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1401,6 +1449,7 @@ def test_drawdown_longest_duration_differs_from_max_drawdown_trough() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1439,6 +1488,7 @@ def test_drawdown_peak_only_from_initial_capital_leaves_null_peak_session() -> (
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1479,6 +1529,7 @@ def test_drawdown_nonpositive_peak_has_amount_but_null_pct_with_reason() -> (
             initial_capital="0",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1526,6 +1577,7 @@ def test_drawdown_ties_pick_earliest_episode() -> None:
             initial_capital="1000",
         ),
         instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
     )
 
     metrics = content["metrics"]
@@ -1563,12 +1615,14 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
             trades=[],
             daily=[],
             instrument_key="600000.XSHG",
+            risk_free_rate_annual=Decimal("0"),
         )
     with pytest.raises(ValueError, match="对象"):
         build_metrics_content(
             trades=[],
             daily=["not-a-mapping"],  # type: ignore[list-item]
             instrument_key="600000.XSHG",
+            risk_free_rate_annual=Decimal("0"),
         )
 
     for key in ("as_of", "nav", "realized_equity", "initial_capital"):
@@ -1578,6 +1632,7 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
                 trades=[],
                 daily=[record],
                 instrument_key="600000.XSHG",
+                risk_free_rate_annual=Decimal("0"),
             )
 
     for key, bad_value in (
@@ -1601,6 +1656,7 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
                 trades=[],
                 daily=[record],
                 instrument_key="600000.XSHG",
+                risk_free_rate_annual=Decimal("0"),
             )
 
     inconsistent = _daily(
@@ -1617,6 +1673,7 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
             trades=[],
             daily=inconsistent,
             instrument_key="600000.XSHG",
+            risk_free_rate_annual=Decimal("0"),
         )
 
     for bad_instrument in ("", "600000", "600000.NOPE", 123):
@@ -1625,4 +1682,217 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
                 trades=[],
                 daily=[dict(valid)],
                 instrument_key=bad_instrument,  # type: ignore[arg-type]
+                risk_free_rate_annual=Decimal("0"),
             )
+
+
+# ---------------------------------------------- D 组日频风险调整指标（#57）
+
+
+def test_daily_risk_adjusted_metrics_hand_calculated_with_explicit_zero_rate() -> (
+    None
+):
+    # 日收益：首日前值 1000 → 0.1；随后 −0.1、0.1，共 3 个有效样本。
+    daily = _daily(
+        ["1100", "990", "1089"],
+        as_ofs=[
+            "2024-01-01T00:00:00+00:00",
+            "2024-06-01T00:00:00+00:00",
+            "2024-12-31T00:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    content = build_metrics_content(
+        trades=[],
+        daily=daily,
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["daily_return_sample_count"] == 3
+    assert metrics["risk_free_rate_daily"] == "0"
+    # 超额收益 [0.1, −0.1, 0.1]：ddof=1 标准差 0.2/√3，
+    # sharpe = mean/std × √252 = √21。
+    assert metrics["sharpe"] == "4.582575695"
+    # 下行偏差仅取负收益 −0.1，但均值覆盖全部 N=3：0.1/√3，
+    # sortino = 2×√21。
+    assert metrics["sortino"] == "9.1651513899"
+    # 峰值含 initial_capital：dd_pct = [0, 0.1, 0.01]。
+    assert metrics["ulcer_index"] == "0.058022984"
+    # 首末净值 1100 → 1089、间隔 365 天：cagr = 1089/1100 − 1 = −0.01。
+    assert metrics["cagr"] == "-0.01"
+    assert metrics["ulcer_performance_index"] == "-0.1723454969"
+    for key in (
+        "risk_free_rate_daily",
+        "daily_return_sample_count",
+        "sharpe",
+        "sortino",
+        "ulcer_index",
+        "ulcer_performance_index",
+    ):
+        assert key not in content["unavailable"]
+    assert "ulcer_ratio" not in metrics
+    assert any(
+        item["name"] == "ulcer_ratio" for item in content["inapplicable"]
+    )
+
+
+def test_risk_free_rate_annual_shifts_daily_excess_metrics() -> None:
+    daily = _daily(
+        ["1100", "990", "1089"],
+        as_ofs=[
+            "2024-01-01T00:00:00+00:00",
+            "2024-06-01T00:00:00+00:00",
+            "2024-12-31T00:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    content = build_metrics_content(
+        trades=[],
+        daily=daily,
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0.252"),
+    )
+
+    metrics = content["metrics"]
+    # rf_daily = 0.252 / 252 = 0.001；超额收益 [0.099, −0.101, 0.099]。
+    assert metrics["risk_free_rate_daily"] == "0.001"
+    assert metrics["daily_return_sample_count"] == 3
+    assert metrics["sharpe"] == "4.4450984241"
+    assert metrics["sortino"] == "8.8021750972"
+    # ULCER 指数只依赖 nav 曲线，不受无风险利率影响。
+    assert metrics["ulcer_index"] == "0.058022984"
+    # UPI = (cagr − 0.252) / ulcer_index，复用同一 risk-free annual 与 cagr。
+    assert metrics["ulcer_performance_index"] == "-4.5154520184"
+    for key in (
+        "risk_free_rate_daily",
+        "daily_return_sample_count",
+        "sharpe",
+        "sortino",
+        "ulcer_index",
+        "ulcer_performance_index",
+    ):
+        assert key not in content["unavailable"]
+
+
+def test_zero_volatility_zero_downside_and_zero_ulcer_null_with_reasons() -> None:
+    daily = _daily(
+        ["1000", "1000"],
+        as_ofs=[
+            "2024-01-01T00:00:00+00:00",
+            "2024-12-31T00:00:00+00:00",
+        ],
+        initial_capital="1000",
+    )
+    content = build_metrics_content(
+        trades=[],
+        daily=daily,
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["daily_return_sample_count"] == 2
+    assert metrics["sharpe"] is None
+    assert "标准差为 0" in content["unavailable"]["sharpe"]
+    assert metrics["sortino"] is None
+    assert "downside_deviation 为 0" in content["unavailable"]["sortino"]
+    assert metrics["ulcer_index"] == "0"
+    assert metrics["cagr"] == "0"
+    assert metrics["ulcer_performance_index"] is None
+    assert "ULCER 指数为 0" in content["unavailable"][
+        "ulcer_performance_index"
+    ]
+
+
+def test_daily_risk_metrics_sample_insufficiency_and_invalid_returns() -> None:
+    # 单个快照：只有 1 个有效日收益，ddof=1 与样本约束使夏普/索提诺为 null。
+    single = build_metrics_content(
+        trades=[],
+        daily=_daily(["900"], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0.015"),
+    )
+    assert single["metrics"]["risk_free_rate_daily"] == "0.0000595238"
+    assert single["metrics"]["daily_return_sample_count"] == 1
+    _assert_null_with_reason(single, "sharpe")
+    assert "不足 2" in single["unavailable"]["sharpe"]
+    _assert_null_with_reason(single, "sortino")
+    assert "不足 2" in single["unavailable"]["sortino"]
+    assert single["metrics"]["ulcer_index"] == "0.1"
+    _assert_null_with_reason(single, "ulcer_performance_index")
+    assert "复利年化" in single["unavailable"]["ulcer_performance_index"]
+
+    # 前值为非正的交易日收益无定义、不计入有效样本（3 个会话仅 2 个有效收益）。
+    invalid_previous = build_metrics_content(
+        trades=[],
+        daily=_daily(["1000", "-100", "50"], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+    metrics = invalid_previous["metrics"]
+    assert metrics["daily_return_sample_count"] == 2
+    assert metrics["sharpe"] == "-11.2249721603"
+    assert metrics["sortino"] == "-11.2249721603"
+    assert metrics["ulcer_index"] == "0.8391463917"
+
+    # 全部日收益无定义：比率 null 并给出“没有有效日收益”原因。
+    no_returns = build_metrics_content(
+        trades=[],
+        daily=_daily(["-5"], initial_capital="0"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+    assert no_returns["metrics"]["daily_return_sample_count"] == 0
+    _assert_null_with_reason(no_returns, "sharpe")
+    assert "没有有效日收益" in no_returns["unavailable"]["sharpe"]
+    _assert_null_with_reason(no_returns, "sortino")
+    assert "没有有效日收益" in no_returns["unavailable"]["sortino"]
+    _assert_null_with_reason(no_returns, "ulcer_index")
+    assert "峰值" in no_returns["unavailable"]["ulcer_index"]
+
+
+def test_ulcer_index_uses_initial_capital_as_peak() -> None:
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(["900", "1100", "990"], initial_capital="1000"),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    # 峰值序列 [1000, 1100, 1100] → dd_pct [0.1, 0, 0.1]。
+    assert content["metrics"]["ulcer_index"] == "0.0816496581"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "0.015",
+        0,
+        True,
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-0.01"),
+    ],
+)
+def test_build_metrics_content_rejects_invalid_risk_free_rate(
+    value: object,
+) -> None:
+    with pytest.raises(ValueError, match="risk_free_rate_annual"):
+        build_metrics_content(
+            trades=[],
+            daily=_daily(),
+            instrument_key="600000.XSHG",
+            risk_free_rate_annual=value,  # type: ignore[arg-type]
+        )
+
+
+def test_build_metrics_content_requires_explicit_risk_free_rate() -> None:
+    with pytest.raises(TypeError):
+        build_metrics_content(
+            trades=[],
+            daily=_daily(),
+            instrument_key="600000.XSHG",
+        )  # type: ignore[call-arg]

@@ -31,8 +31,11 @@ from app.services.backtest import (
     MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
+    SHARPE_NOTE,
     SHORT_SAMPLE_KEY,
+    SORTINO_NOTE,
     TRADE_FILENAME,
+    ULCER_NOTE,
 )
 from tests.test_cli_backtest import (
     _run_args,
@@ -176,6 +179,18 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
             assert f"{key}：{value}" in output
     assert "说明：" in output
     assert AVG_TRADE_PNL_NOTE in output
+    assert metrics["metrics"]["risk_free_rate_daily"] == "0"
+    assert metrics["metrics"]["daily_return_sample_count"] >= 2
+    for key in (
+        "sharpe",
+        "sortino",
+        "ulcer_index",
+        "ulcer_performance_index",
+    ):
+        assert key in metrics["metrics"]
+    assert SHARPE_NOTE in output
+    assert SORTINO_NOTE in output
+    assert ULCER_NOTE in output
     short_sample = metrics[SHORT_SAMPLE_KEY]
     assert short_sample["is_short_sample"] is True
     assert (
