@@ -83,6 +83,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 from app.domain.enums import Direction, Exchange
@@ -117,11 +118,13 @@ __all__ = [
     "Action",
     "BacktestEnvironment",
     "BacktestResult",
+    "DailySnapshot",
     "TradingCalendar",
     "Bar",
     "Close",
     "ExecutionRecord",
     "FeatureWindow",
+    "LotReport",
     "LotView",
     "Observation",
     "Open",
@@ -132,14 +135,56 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
+class LotReport:
+    """报告层可见的在场批次视图：在 :class:`LotView` 字段之外附剩余未摊销开仓费。
+
+    只出现在 :class:`DailySnapshot` 中，不进入策略可见的 :class:`Observation`，
+    也不改变 :class:`LotView` 的字段。
+    """
+
+    lot_id: int
+    instrument_key: str
+    direction: Direction
+    entry_time: datetime
+    entry_price: Decimal
+    remaining_qty: int
+    initial_stop: Decimal
+    current_stop: Decimal
+    favorable_extreme: Decimal
+    unamortized_open_fee: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class DailySnapshot:
+    """每个交易日事件全部处理完、调用策略之前的收盘快照。
+
+    :param as_of: 该交易日的收盘时刻（与环境交易日历会话一致）
+    :param account: 完整账户快照
+    :param positions: 按创建顺序排列的在场批次报告视图
+    :param mark_prices: 该交易日活跃标的的收盘标记价
+    """
+
+    as_of: datetime
+    account: AccountSnapshot
+    positions: tuple[LotReport, ...] = ()
+    mark_prices: Mapping[str, Decimal] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "positions", tuple(self.positions))
+        object.__setattr__(self, "mark_prices", MappingProxyType(dict(self.mark_prices)))
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestResult:
-    """一次运行的结果：最后一根 bar 的 Observation 与按发生顺序排列的执行记录。"""
+    """一次运行的结果：最终 Observation、执行记录与逐日收盘快照。"""
 
     final_observation: Observation
     executions: tuple[ExecutionRecord, ...] = ()
+    snapshots: tuple[DailySnapshot, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "executions", tuple(self.executions))
+        object.__setattr__(self, "snapshots", tuple(self.snapshots))
 
     @property
     def observation(self) -> Observation:
@@ -414,6 +459,20 @@ class _Lot:
             initial_stop=self.initial_stop,
             current_stop=self.current_stop,
             favorable_extreme=self.favorable_extreme,
+        )
+
+    def report(self) -> LotReport:
+        return LotReport(
+            lot_id=self.lot_id,
+            instrument_key=self.instrument_key,
+            direction=self.direction,
+            entry_time=self.entry_time,
+            entry_price=self.entry_price,
+            remaining_qty=self.remaining_qty,
+            initial_stop=self.initial_stop,
+            current_stop=self.current_stop,
+            favorable_extreme=self.favorable_extreme,
+            unamortized_open_fee=self.open_fee,
         )
 
 
@@ -1195,6 +1254,7 @@ def run_backtest(
 
     final_observation: Observation | None = None
     executions: list[ExecutionRecord] = []
+    snapshots: list[DailySnapshot] = []
     histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
     atr_history: dict[str, tuple[list[float], list[float], list[float]]] = {
         key: ([], [], []) for key in bar_series
@@ -1278,13 +1338,28 @@ def run_backtest(
             if features
             else as_of
         )
+        account_snapshot = state.snapshot()
         observation = Observation(
             as_of=as_of,
             known_at=known_at,
             features=features,
-            account=state.snapshot(),
+            account=account_snapshot,
             positions=tuple(lot.view() for lot in state.lots),
             last_execution=last_execution,
+        )
+        # 收盘快照与 Observation 同一时点：当日全部事件与有利极值更新完成后、
+        # 调用策略之前；报告视图带未摊销开仓费，但不进入 Observation。
+        snapshots.append(
+            DailySnapshot(
+                as_of=as_of,
+                account=account_snapshot,
+                positions=tuple(lot.report() for lot in state.lots),
+                mark_prices={
+                    key: current_bars[key].close
+                    for key in ordered_keys
+                    if key in current_bars
+                },
+            )
         )
         if step + 1 < len(decision_times):
             action = policy(observation)
@@ -1310,4 +1385,8 @@ def run_backtest(
 
     if final_observation is None:
         raise ValueError("bars 不能为空")
-    return BacktestResult(final_observation=final_observation, executions=tuple(executions))
+    return BacktestResult(
+        final_observation=final_observation,
+        executions=tuple(executions),
+        snapshots=tuple(snapshots),
+    )
