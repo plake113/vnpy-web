@@ -240,7 +240,8 @@ def test_parser_accepts_explicit_zero_risk_free_and_optional_price_tick(
 def test_run_requires_every_explicit_parameter(
     tmp_path: Path, flag: str
 ) -> None:
-    args = _run_args(tmp_path / "market", tmp_path / "results")
+    output_root = tmp_path / "results"
+    args = _run_args(tmp_path / "market", output_root)
     index = args.index(flag)
     missing = args[:index] + args[index + 2 :]
 
@@ -248,13 +249,16 @@ def test_run_requires_every_explicit_parameter(
         cli.main(missing)
 
     assert exc_info.value.code != 0
+    # 参数缺失在解析阶段拒绝，不创建结果根目录或最终结果目录。
+    assert not output_root.exists()
 
 
 @pytest.mark.parametrize("value", ["", "abc", "NaN", "Infinity", "-Infinity"])
 def test_parser_rejects_invalid_decimal_parameters(tmp_path: Path, value: str) -> None:
+    output_root = tmp_path / "results"
     args = _run_args(
         tmp_path / "market",
-        tmp_path / "results",
+        output_root,
         risk_free_rate_annual=value,
     )
 
@@ -262,6 +266,7 @@ def test_parser_rejects_invalid_decimal_parameters(tmp_path: Path, value: str) -
         cli.main(args)
 
     assert exc_info.value.code == 2
+    assert not output_root.exists()
 
 
 # ------------------------------------------------------------------ 成功路径

@@ -13,6 +13,7 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 `python -m app.cli.backtest run|show`（单标的日线首版，结果只落文件，不接 API / 数据库 /
 页面 / 调度）；前端只有空白模板；纸面 / 回放网关尚未开始。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
+验收与覆盖矩阵见 [回测 V2 全量验收与覆盖矩阵](docs/design/2026-12-21-回测V2全量验收与覆盖矩阵.md)，
 术语见 [GLOSSARY.md](GLOSSARY.md)，协作约定见 [AGENTS.md](AGENTS.md)。
 
 ## 特性
@@ -292,8 +293,10 @@ python -m app.cli.market_store merge --month 2026-09
 overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
 
 完整契约、事件顺序、结果 schema 与 A–E 全部指标公式见
-[回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，取舍见
-[ADR-0005](docs/adr/0005-回测V2首交付文件结果包与CLI.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
+[回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
+#35 的逐项覆盖与验收证据见
+[回测 V2 全量验收与覆盖矩阵](docs/design/2026-12-21-回测V2全量验收与覆盖矩阵.md)，
+取舍见 [ADR-0005](docs/adr/0005-回测V2首交付文件结果包与CLI.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ### 前置条件
 
@@ -309,23 +312,30 @@ overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
 ```bash
 cd backend
 
-# 真实日线冒烟（参数示例；所有影响结果的输入都必须显式给出，0 也必须显式传入）
+# 真实日线运行：以下占位符全部由维护者按本次研究显式提供，平台没有内置标的、区间或默认数值
 python -m app.cli.backtest run \
-    --instrument-key 600000.XSHG \
-    --start-date 2024-01-02 --end-date 2024-01-18 \
-    --initial-capital 100000 --lookback-bars 15 \
-    --risk-free-rate-annual 0.015 \
-    --min-trade-unit 100 --slippage 0.001 --fee-per-unit 0.0003 \
-    --output-root data/backtest-results
+    --instrument-key '<instrument_key>' \
+    --start-date '<YYYY-MM-DD>' --end-date '<YYYY-MM-DD>' \
+    --initial-capital '<positive_decimal>' \
+    --lookback-bars '<positive_integer>' \
+    --risk-free-rate-annual '<non_negative_decimal>' \
+    --min-trade-unit '<positive_integer>' \
+    --slippage '<non_negative_decimal>' \
+    --fee-per-unit '<non_negative_decimal>' \
+    --output-root '<output_root>'
 
 # 只读查看已发布结果（不访问行情库，不重算指标）
-python -m app.cli.backtest show data/backtest-results/<结果目录>
+python -m app.cli.backtest show '<result_directory>'
 ```
 
 - `run` 使用内置 `smoke-long` 冒烟多头策略（`smoke-long` / `1`），只用于产生成交验证链路，
   **不是可盈利策略**；平台不预选代码、区间或参数。
-- `--price-tick` 可省略，省略时从 `instruments.tick_size` 读取；其余规格
-  （`--min-trade-unit`、`--slippage`、`--fee-per-unit`）与 `--risk-free-rate-annual` 均必须显式。
+- 上面命令中的占位符不是示例标的或推荐参数：标的、区间、初始资金、`lookback-bars`、
+  无风险年利率（可显式填 `0`）、最小交易单位、滑点、每单位费用与输出根目录都由维护者运行时
+  显式给出；平台没有隐藏默认值，也不提供标的筛选建议或固定区间。
+- `--price-tick` 可省略，省略时从 `instruments.tick_size` 读取（并在 manifest 记录来源）；
+  其余规格（`--min-trade-unit`、`--slippage`、`--fee-per-unit`）与 `--risk-free-rate-annual`
+  均必须显式。
 - 任一步失败返回非零退出码并打印可读错误，不留下最终结果目录或半成品。
 - 结果发布到 `--output-root` 下唯一新目录（`YYYYMMDDTHHMMSSZ-<slug>-<hash8>[-attempt]`），
   先写隐藏临时目录再以不覆盖语义原子改名；已有结果永不覆盖。

@@ -20,14 +20,19 @@
     cd backend
 
     python -m app.cli.backtest run \\
-        --instrument-key 600000.XSHG \\
-        --start-date 2024-01-02 --end-date 2024-01-18 \\
-        --initial-capital 100000 --lookback-bars 15 \\
-        --risk-free-rate-annual 0.015 \\
-        --min-trade-unit 100 --slippage 0.001 --fee-per-unit 0.0003 \\
-        --output-root data/backtest-results
+        --instrument-key '<instrument_key>' \\
+        --start-date '<YYYY-MM-DD>' --end-date '<YYYY-MM-DD>' \\
+        --initial-capital '<positive_decimal>' \\
+        --lookback-bars '<positive_integer>' \\
+        --risk-free-rate-annual '<non_negative_decimal>' \\
+        --min-trade-unit '<positive_integer>' \\
+        --slippage '<non_negative_decimal>' \\
+        --fee-per-unit '<non_negative_decimal>' \\
+        --output-root '<output_root>'
 
-    python -m app.cli.backtest show data/backtest-results/<结果目录>
+    python -m app.cli.backtest show '<result_directory>'
+
+    所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
 
 from __future__ import annotations
@@ -149,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--instrument-key",
         required=True,
-        help="跨交易所合约键，例如 600000.XSHG",
+        help="跨交易所合约键（symbol.MIC，按 ISO 10383 MIC）",
     )
     run.add_argument(
         "--start-date",
