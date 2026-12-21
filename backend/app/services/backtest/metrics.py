@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#58）。
+"""指标容器、已平仓交易统计、账户收益与双曲线回撤指标（issue #52–#59）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
 本模块接收与 ``trades.jsonl`` / ``daily.jsonl`` 文件行一致的 JSON 记录字典（十进制
@@ -92,6 +92,18 @@
   的会话时间，并列时取最早会话；无上涨日/下跌日或无有效前值时置 ``null`` 并给
   原因。这里的“最大单日”是日终净值变化，不是盘中最大浮盈，与最大回撤、交易盈亏
   分属不同口径。
+- E 组仓位、时间与占用（#59）：
+  基于逐日落盘快照统计 ``total_sessions``（交易日数）、``held_sessions``（收盘
+  ``position_qty > 0`` 的持仓日）、``holding_time_ratio = held_sessions /
+  total_sessions``；``max_flat_sessions`` 为全样本最长连续无持仓交易日段（包含首尾
+  空仓段，并列取最早），起止会话与持续期记在 ``position_time_details`` 的
+  ``max_flat_episode``（全程持仓时为 ``null`` 并在 ``unavailable`` 给原因）；
+  ``average_exposure_ratio = mean(gross_exposure_t / nav_t)``，按收盘市值敞口而非
+  建仓成本，当日 ``nav <= 0`` 时该日仓位比无定义并逐日记入
+  ``position_time_details.exposure_ratio_excluded_sessions``，全部无定义时指标为
+  ``null`` 并给原因；``max_gross_exposure_amount = max(gross_exposure_t)`` 作为最大
+  占用资金，``max_holding_quantity = max(Σ |remaining_qty|)``（首版单标的合计口径），
+  ``min_nav = min(nav_t)``；平均仓位仅作逐日口径的平均，不得当作压力时点。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -134,6 +146,10 @@ __all__ = [
     "NAV_TOTAL_PNL_NOTE",
     "OUTLIER_NOTE",
     "OUTLIER_SIGMA",
+    "POSITION_TIME_DETAILS_KEY",
+    "POSITION_TIME_DETAILS_NOTE",
+    "POSITION_TIME_DETAIL_UNITS",
+    "POSITION_TIME_DETAIL_UNITS_KEY",
     "SEASONAL_CALENDAR_MONTH_BUCKETS_KEY",
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS",
     "SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY",
@@ -261,6 +277,47 @@ DAILY_DISTRIBUTION_NOTE = (
     "这里是日终净值口径，不是盘中最大浮盈，与最大回撤、交易盈亏分属不同口径"
 )
 
+#: E 组仓位、时间与占用统计说明（#59）。
+POSITION_TIME_NOTE = (
+    "仓位与时间按逐日落盘快照统计：total_sessions 为交易日数；"
+    "held_sessions 为收盘 position_qty > 0 的持仓日；"
+    "holding_time_ratio = held_sessions / total_sessions；"
+    "max_flat_sessions 为全样本最长连续无持仓交易日段（包含首尾空仓段，"
+    "并列取最早），起止会话与持续期见 position_time_details.max_flat_episode"
+)
+
+AVERAGE_EXPOSURE_NOTE = (
+    "average_exposure_ratio = mean(gross_exposure_t / nav_t)，"
+    "按收盘市值敞口而非建仓成本；当日 nav <= 0 时该日仓位比无定义并在 "
+    "position_time_details.exposure_ratio_excluded_sessions 逐日记原因；"
+    "全部交易日无定义时为 null 并给原因；平均仓位仅为逐日口径的平均，"
+    "不得当作压力时点"
+)
+
+MAX_HOLDING_QUANTITY_NOTE = (
+    "max_holding_quantity = max(Σ |remaining_qty|)，首版单标的合计口径；"
+    "max_gross_exposure_amount = max(gross_exposure_t) 作为最大占用资金；"
+    "min_nav = min(nav_t)"
+)
+
+POSITION_TIME_DETAILS_KEY = "position_time_details"
+POSITION_TIME_DETAIL_UNITS_KEY = "position_time_detail_units"
+POSITION_TIME_DETAILS_NOTE = (
+    "position_time_details.max_flat_episode 记录最长连续空仓段的起始/结束会话"
+    "与持续交易日数（全程持仓时为 null 并在 unavailable 给原因）；"
+    "exposure_ratio_excluded_sessions 按会话顺序记录 average_exposure_ratio "
+    "计算中因当日 nav <= 0 被排除的会话、净值与原因"
+)
+
+#: 仓位与时间明细字段的单位键。
+POSITION_TIME_DETAIL_UNITS: Mapping[str, str] = MappingProxyType(
+    {
+        "start_session": "session",
+        "end_session": "session",
+        "duration_sessions": "sessions_count",
+    }
+)
+
 #: 回撤明细中会话时间、布尔与持续期字段的单位键。
 DRAWDOWN_DETAIL_UNITS: Mapping[str, str] = MappingProxyType(
     {
@@ -372,6 +429,13 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "max_single_day_loss": "amount",
         "max_single_day_loss_return": "return",
         "max_single_day_loss_session": "session",
+        "held_sessions": "count",
+        "holding_time_ratio": "ratio",
+        "max_flat_sessions": "sessions_count",
+        "average_exposure_ratio": "ratio",
+        "max_gross_exposure_amount": "amount",
+        "max_holding_quantity": "count",
+        "min_nav": "amount",
     }
 )
 
@@ -405,6 +469,10 @@ METRIC_NOTES: Mapping[str, str] = MappingProxyType(
         "sortino": SORTINO_NOTE,
         "ulcer_index": ULCER_NOTE,
         "max_single_day_gain": DAILY_DISTRIBUTION_NOTE,
+        "holding_time_ratio": POSITION_TIME_NOTE,
+        "average_exposure_ratio": AVERAGE_EXPOSURE_NOTE,
+        "max_holding_quantity": MAX_HOLDING_QUANTITY_NOTE,
+        POSITION_TIME_DETAILS_KEY: POSITION_TIME_DETAILS_NOTE,
     }
 )
 
@@ -565,6 +633,8 @@ class _DailyPoint:
     as_of: datetime
     nav: Decimal
     realized_equity: Decimal
+    position_qty: int
+    gross_exposure: Decimal
 
 
 def _parse_exchange(instrument_key: object) -> Exchange:
@@ -602,7 +672,13 @@ def _read_daily_as_of(record: object, *, index: int) -> datetime:
     return moment
 
 
-def _read_daily_decimal(record: object, *, key: str, index: int) -> Decimal:
+def _read_daily_decimal(
+    record: object,
+    *,
+    key: str,
+    index: int,
+    non_negative: bool = False,
+) -> Decimal:
     if not isinstance(record, Mapping):
         raise ValueError(f"daily[{index}] 必须是对象：{record!r}")
     raw = record.get(key)
@@ -620,7 +696,22 @@ def _read_daily_decimal(record: object, *, key: str, index: int) -> Decimal:
         raise ValueError(
             f"daily[{index}].{key} 必须是有限数值：{raw!r}"
         )
+    if non_negative and value < 0:
+        raise ValueError(
+            f"daily[{index}].{key} 不能为负数：{raw!r}"
+        )
     return value
+
+
+def _read_daily_position_qty(record: object, *, index: int) -> int:
+    if not isinstance(record, Mapping):
+        raise ValueError(f"daily[{index}] 必须是对象：{record!r}")
+    raw = record.get("position_qty")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(
+            f"daily[{index}].position_qty 必须是非负整数：{raw!r}"
+        )
+    return raw
 
 
 def _read_daily_points(
@@ -639,6 +730,10 @@ def _read_daily_points(
         realized_equity = _read_daily_decimal(
             record, key="realized_equity", index=index
         )
+        position_qty = _read_daily_position_qty(record, index=index)
+        gross_exposure = _read_daily_decimal(
+            record, key="gross_exposure", index=index, non_negative=True
+        )
         row_initial = _read_daily_decimal(
             record, key="initial_capital", index=index
         )
@@ -654,6 +749,8 @@ def _read_daily_points(
                 as_of=as_of,
                 nav=nav,
                 realized_equity=realized_equity,
+                position_qty=position_qty,
+                gross_exposure=gross_exposure,
             )
         )
     assert initial_capital is not None
@@ -796,6 +893,115 @@ def _build_daily_distribution(
                 _quantize(extreme.raw_return), name="metric"
             )
     return values, unavailable
+
+
+def _build_position_time(
+    points: Sequence[_DailyPoint],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """基于逐日收盘快照统计 E 组仓位、时间与占用指标（#59）。"""
+    total_sessions = len(points)
+    labels = [
+        format_utc_datetime(point.as_of, name="daily.as_of")
+        for point in points
+    ]
+    held_sessions = sum(
+        1 for point in points if point.position_qty > 0
+    )
+    values: dict[str, Any] = {
+        "held_sessions": held_sessions,
+        "holding_time_ratio": _ratio_text(
+            Decimal(held_sessions), Decimal(total_sessions)
+        ),
+        "max_gross_exposure_amount": canonical_decimal(
+            max(point.gross_exposure for point in points), name="metric"
+        ),
+        "max_holding_quantity": max(
+            point.position_qty for point in points
+        ),
+        "min_nav": canonical_decimal(
+            min(point.nav for point in points), name="metric"
+        ),
+    }
+    unavailable: dict[str, str] = {}
+
+    # 最长连续无持仓交易日段：包含首尾空仓段，并列取最早。
+    longest_flat = 0
+    best_start: int | None = None
+    best_end: int | None = None
+    index = 0
+    while index < total_sessions:
+        if points[index].position_qty == 0:
+            start = index
+            while (
+                index + 1 < total_sessions
+                and points[index + 1].position_qty == 0
+            ):
+                index += 1
+            end = index
+            length = end - start + 1
+            if length > longest_flat:
+                longest_flat = length
+                best_start = start
+                best_end = end
+        index += 1
+    values["max_flat_sessions"] = longest_flat
+
+    details_unavailable: dict[str, str] = {}
+    if best_start is None or best_end is None:
+        max_flat_episode: dict[str, Any] | None = None
+        details_unavailable["max_flat_episode"] = (
+            "全样本每个交易日收盘均有持仓（position_qty > 0），"
+            "最长连续空仓段为 0，无起止会话"
+        )
+    else:
+        max_flat_episode = {
+            "start_session": labels[best_start],
+            "end_session": labels[best_end],
+            "duration_sessions": longest_flat,
+        }
+
+    # 平均仓位：逐日 gross_exposure / nav 的均值；当日 nav <= 0 该日无定义并排除。
+    excluded_sessions: list[dict[str, Any]] = []
+    valid_ratios: list[Decimal] = []
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        for point, label in zip(points, labels, strict=True):
+            if point.nav <= 0:
+                nav_text = canonical_decimal(point.nav, name="metric")
+                excluded_sessions.append(
+                    {
+                        "session": label,
+                        "nav": nav_text,
+                        "reason": (
+                            f"当日盯市净值 {nav_text} 非正（<= 0），"
+                            "仓位比无定义"
+                        ),
+                    }
+                )
+                continue
+            valid_ratios.append(point.gross_exposure / point.nav)
+        raw_mean = (
+            sum(valid_ratios, _ZERO) / Decimal(len(valid_ratios))
+            if valid_ratios
+            else None
+        )
+    if raw_mean is None:
+        values["average_exposure_ratio"] = None
+        unavailable["average_exposure_ratio"] = (
+            f"全部 {total_sessions} 个交易日盯市净值非正（<= 0），"
+            "平均仓位无定义"
+        )
+    else:
+        values["average_exposure_ratio"] = canonical_decimal(
+            _quantize(raw_mean), name="metric"
+        )
+
+    details = {
+        "max_flat_episode": max_flat_episode,
+        "exposure_ratio_excluded_sessions": excluded_sessions,
+        "unavailable": details_unavailable,
+    }
+    return values, unavailable, details
 
 
 def _elapsed_days_between(first: datetime, last: datetime) -> Decimal:
@@ -1377,7 +1583,8 @@ def build_metrics_content(
 
     ``trades`` 必须是与 ``trades.jsonl`` 行结构一致的记录字典序列，顺序即落盘
     平仓顺序；``daily`` 必须是与 ``daily.jsonl`` 行结构一致的逐日快照记录序列
-    （至少一行），提供 ``as_of``、``nav`` 与 ``initial_capital``；``instrument_key``
+    （至少一行），提供 ``as_of``、``nav``、``realized_equity``、
+    ``initial_capital``、``position_qty`` 与 ``gross_exposure``；``instrument_key``
     决定交易所时区，用于把快照与平仓交易归属到交易所本地日历月；
     ``risk_free_rate_annual`` 必须显式传入（十进制小数，0 也必须明确给出），
     用于派生日频风险调整指标，不设隐式默认。本函数不接收领域对象、不访问行情库
@@ -1385,7 +1592,8 @@ def build_metrics_content(
     口径分开计算、分开命名。
 
     :raises ValueError: 记录不是对象、``realized_pnl`` / ``nav`` /
-        ``initial_capital`` 不是合法有限十进制字符串、``outcome`` 与
+        ``initial_capital`` / ``gross_exposure`` 不是合法有限十进制字符串、
+        ``gross_exposure`` 为负、``position_qty`` 不是非负整数、``outcome`` 与
         ``realized_pnl`` 符号矛盾、持仓跨度不是非负整数、``daily`` 为空、
         ``as_of`` / ``exit_time`` 缺失、无时区或非法、各行
         ``initial_capital`` 不一致、``instrument_key`` 缺失/非法，或
@@ -1956,6 +2164,13 @@ def build_metrics_content(
     metrics.update(daily_distribution_values)
     unavailable.update(daily_distribution_unavailable)
 
+    # ------------------------------------------------ E 组仓位与时间（#59）
+    position_time_values, position_time_unavailable, position_time_details = (
+        _build_position_time(daily_points)
+    )
+    metrics.update(position_time_values)
+    unavailable.update(position_time_unavailable)
+
     drawdown_details = {
         "asset": _curve_drawdown_details(asset_drawdown),
         "realized_equity": _curve_drawdown_details(realized_drawdown),
@@ -2015,5 +2230,7 @@ def build_metrics_content(
         MONTHLY_RETURN_UNITS_KEY: dict(MONTHLY_RETURN_UNITS),
         DRAWDOWN_DETAILS_KEY: drawdown_details,
         DRAWDOWN_DETAIL_UNITS_KEY: dict(DRAWDOWN_DETAIL_UNITS),
+        POSITION_TIME_DETAILS_KEY: position_time_details,
+        POSITION_TIME_DETAIL_UNITS_KEY: dict(POSITION_TIME_DETAIL_UNITS),
         SHORT_SAMPLE_KEY: short_sample,
     }

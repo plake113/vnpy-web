@@ -22,15 +22,20 @@ import pytest
 
 from app.cli import backtest as cli
 from app.services.backtest import (
+    AVERAGE_EXPOSURE_NOTE,
     AVG_TRADE_PNL_NOTE,
     DAILY_DISTRIBUTION_NOTE,
     DAILY_FILENAME,
     DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
+    MAX_HOLDING_QUANTITY_NOTE,
     METRICS_FILENAME,
     MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
+    POSITION_TIME_DETAILS_KEY,
+    POSITION_TIME_DETAILS_NOTE,
+    POSITION_TIME_NOTE,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHARPE_NOTE,
     SHORT_SAMPLE_KEY,
@@ -211,6 +216,48 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
             assert f"{key}：null" in output
         else:
             assert f"{key}：{metrics['metrics'][key]}" in output
+    assert POSITION_TIME_NOTE in output
+    assert AVERAGE_EXPOSURE_NOTE in output
+    assert MAX_HOLDING_QUANTITY_NOTE in output
+    assert POSITION_TIME_DETAILS_NOTE in output
+    for key in (
+        "total_sessions",
+        "held_sessions",
+        "holding_time_ratio",
+        "max_flat_sessions",
+        "average_exposure_ratio",
+        "max_gross_exposure_amount",
+        "max_holding_quantity",
+        "min_nav",
+    ):
+        assert key in metrics["metrics"]
+        if metrics["metrics"][key] is None:
+            assert f"{key}：null" in output
+        else:
+            assert f"{key}：{metrics['metrics'][key]}" in output
+    position_time = metrics[POSITION_TIME_DETAILS_KEY]
+    assert "仓位与时间明细（逐日收盘快照）：" in output
+    episode = position_time["max_flat_episode"]
+    if episode is None:
+        assert (
+            "max_flat_episode：null（原因："
+            f"{position_time['unavailable']['max_flat_episode']}）"
+        ) in output
+    else:
+        assert (
+            f"start_session={episode['start_session']}" in output
+        )
+        assert f"end_session={episode['end_session']}" in output
+        assert (
+            f"duration_sessions={episode['duration_sessions']}" in output
+        )
+    if not position_time["exposure_ratio_excluded_sessions"]:
+        assert "exposure_ratio_excluded_sessions：无" in output
+    else:
+        for entry in position_time["exposure_ratio_excluded_sessions"]:
+            assert f"session={entry['session']}" in output
+            assert f"nav={entry['nav']}" in output
+            assert entry["reason"] in output
     short_sample = metrics[SHORT_SAMPLE_KEY]
     assert short_sample["is_short_sample"] is True
     assert (
@@ -650,3 +697,60 @@ def test_show_rejects_metrics_contradictions(
     error = capsys.readouterr().err
     assert "longest_duration_episode" in error
     assert "recovered" in error
+
+    position_time_without_reason = _copy_directory(
+        published_directory,
+        tmp_path / "position-time-without-reason",
+    )
+    payload = _read_json(position_time_without_reason / METRICS_FILENAME)
+    payload[POSITION_TIME_DETAILS_KEY]["max_flat_episode"] = None
+    payload[POSITION_TIME_DETAILS_KEY]["unavailable"].pop(
+        "max_flat_episode", None
+    )
+    (position_time_without_reason / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(position_time_without_reason)]) == 1
+    error = capsys.readouterr().err
+    assert POSITION_TIME_DETAILS_KEY in error
+    assert "max_flat_episode" in error
+    assert "原因" in error
+
+    position_time_bad_duration = _copy_directory(
+        published_directory,
+        tmp_path / "position-time-bad-duration",
+    )
+    payload = _read_json(position_time_bad_duration / METRICS_FILENAME)
+    payload[POSITION_TIME_DETAILS_KEY]["max_flat_episode"] = {
+        "start_session": "2024-01-02T07:00:00+00:00",
+        "end_session": "2024-01-02T07:00:00+00:00",
+        "duration_sessions": 0,
+    }
+    payload[POSITION_TIME_DETAILS_KEY]["unavailable"].pop(
+        "max_flat_episode", None
+    )
+    (position_time_bad_duration / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(position_time_bad_duration)]) == 1
+    error = capsys.readouterr().err
+    assert "duration_sessions" in error
+
+    position_time_bad_excluded = _copy_directory(
+        published_directory,
+        tmp_path / "position-time-bad-excluded",
+    )
+    payload = _read_json(position_time_bad_excluded / METRICS_FILENAME)
+    payload[POSITION_TIME_DETAILS_KEY][
+        "exposure_ratio_excluded_sessions"
+    ].append({"session": "2024-01-02T07:00:00+00:00", "nav": "0"})
+    (position_time_bad_excluded / METRICS_FILENAME).write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", str(position_time_bad_excluded)]) == 1
+    error = capsys.readouterr().err
+    assert "exposure_ratio_excluded_sessions" in error
+    assert "reason" in error

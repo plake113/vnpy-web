@@ -1,4 +1,4 @@
-"""指标容器、已平仓交易统计与账户收益指标测试（issue #52–#58）。
+"""指标容器、已平仓交易统计与账户收益指标测试（issue #52–#59）。
 
 验证 ``metrics.json`` 的统一口径契约、A 组 / 基础交易指标、C 组利润来源
 （集中度、连续盈亏、持仓周期、月历季节桶与去离群辅助）以及 B 组账户收益、
@@ -23,7 +23,10 @@
   标记、按交易所本地日历月聚合的实际逐月序列（首月前值 initial_capital）、
   月收益几何平均（ddof=1 标准差、月化波动比）及其无定义原因；
 - 日度分布按日终盯市 nav 变化统计上涨/下跌/保白日、获利日占比与最大单日
-  增值/减值的金额、日收益率和日期（并列取最早，日终口径而非盘中）。
+  增值/减值的金额、日收益率和日期（并列取最早，日终口径而非盘中）；
+- 仓位与时间按逐日收盘快照统计交易日/持仓日/持仓时间占比、最长连续空仓段
+  （含首尾并记起止会话）、按收盘市值敞口计算且逐日排除 nav≤0 的平均仓位、
+  最大总敞口金额、最大持仓数量（单标的合计口径）与最低净值。
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from typing import Any
 import pytest
 
 from app.services.backtest.metrics import (
+    AVERAGE_EXPOSURE_NOTE,
     AVG_TRADE_PNL_NOTE,
     CAGR_NOTE,
     DAILY_DISTRIBUTION_NOTE,
@@ -43,6 +47,7 @@ from app.services.backtest.metrics import (
     DRAWDOWN_DETAILS_KEY,
     DRAWDOWN_DETAILS_NOTE,
     DRAWDOWN_RATIOS_NOTE,
+    MAX_HOLDING_QUANTITY_NOTE,
     METRIC_DECIMAL_PLACES,
     METRIC_ROUNDING_MODE,
     METRIC_UNIT_CONVENTIONS,
@@ -54,6 +59,11 @@ from app.services.backtest.metrics import (
     NAV_TOTAL_PNL_NOTE,
     OUTLIER_NOTE,
     OUTLIER_SIGMA,
+    POSITION_TIME_DETAIL_UNITS,
+    POSITION_TIME_DETAIL_UNITS_KEY,
+    POSITION_TIME_DETAILS_KEY,
+    POSITION_TIME_DETAILS_NOTE,
+    POSITION_TIME_NOTE,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
@@ -126,6 +136,8 @@ def _daily(
     realized_equities: list[str] | None = None,
     as_ofs: list[str] | None = None,
     initial_capital: str = "1000",
+    position_qtys: list[int] | None = None,
+    gross_exposures: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """构造与 ``daily.jsonl`` 行一致的逐日快照记录（只保留指标所需字段）。"""
     if navs is None:
@@ -134,8 +146,14 @@ def _daily(
         realized_equities = list(navs)
     if as_ofs is None:
         as_ofs = ["2024-01-31T07:00:00+00:00" for _ in navs]
+    if position_qtys is None:
+        position_qtys = [0] * len(navs)
+    if gross_exposures is None:
+        gross_exposures = ["0"] * len(navs)
     assert len(as_ofs) == len(navs)
     assert len(realized_equities) == len(navs)
+    assert len(position_qtys) == len(navs)
+    assert len(gross_exposures) == len(navs)
     return [
         {
             "schema": "backtest.daily",
@@ -144,6 +162,8 @@ def _daily(
             "initial_capital": initial_capital,
             "nav": nav,
             "realized_equity": realized_equities[index],
+            "position_qty": position_qtys[index],
+            "gross_exposure": gross_exposures[index],
         }
         for index, nav in enumerate(navs)
     ]
@@ -240,6 +260,13 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "max_single_day_loss": None,
         "max_single_day_loss_return": None,
         "max_single_day_loss_session": None,
+        "held_sessions": 0,
+        "holding_time_ratio": "0",
+        "max_flat_sessions": 1,
+        "average_exposure_ratio": "0",
+        "max_gross_exposure_amount": "0",
+        "max_holding_quantity": 0,
+        "min_nav": "1000",
     }
     assert set(content["unavailable"]) == {
         "cagr",
@@ -326,6 +353,10 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
         "sortino": SORTINO_NOTE,
         "ulcer_index": ULCER_NOTE,
         "max_single_day_gain": DAILY_DISTRIBUTION_NOTE,
+        "holding_time_ratio": POSITION_TIME_NOTE,
+        "average_exposure_ratio": AVERAGE_EXPOSURE_NOTE,
+        "max_holding_quantity": MAX_HOLDING_QUANTITY_NOTE,
+        POSITION_TIME_DETAILS_KEY: POSITION_TIME_DETAILS_NOTE,
     }
     assert content["metric_units"]["max_asset_drawdown_amount"] == "amount"
     assert content["metric_units"]["max_asset_drawdown_pct"] == "ratio"
@@ -351,6 +382,17 @@ def test_mixed_trades_metrics_match_hand_calculation() -> None:
     assert content["metric_units"]["ulcer_index"] == "ratio"
     assert content["metric_units"]["ulcer_performance_index"] == "ratio"
     assert content[DRAWDOWN_DETAIL_UNITS_KEY] == dict(DRAWDOWN_DETAIL_UNITS)
+    assert content[POSITION_TIME_DETAIL_UNITS_KEY] == dict(
+        POSITION_TIME_DETAIL_UNITS
+    )
+    position_time = content[POSITION_TIME_DETAILS_KEY]
+    assert position_time["max_flat_episode"] == {
+        "start_session": "2024-01-31T07:00:00+00:00",
+        "end_session": "2024-01-31T07:00:00+00:00",
+        "duration_sessions": 1,
+    }
+    assert position_time["exposure_ratio_excluded_sessions"] == []
+    assert position_time["unavailable"] == {}
     for curve in ("asset", "realized_equity"):
         block = content[DRAWDOWN_DETAILS_KEY][curve]
         assert block["max_amount_episode"] is None
@@ -577,6 +619,13 @@ def test_all_breakeven_trades_count_but_are_not_win_or_loss() -> None:
         "max_single_day_loss": None,
         "max_single_day_loss_return": None,
         "max_single_day_loss_session": None,
+        "held_sessions": 0,
+        "holding_time_ratio": "0",
+        "max_flat_sessions": 1,
+        "average_exposure_ratio": "0",
+        "max_gross_exposure_amount": "0",
+        "max_holding_quantity": 0,
+        "min_nav": "1000",
     }
     assert content["unavailable"]["profit_factor"]
     assert content["unavailable"]["avg_win"]
@@ -1663,7 +1712,14 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
             risk_free_rate_annual=Decimal("0"),
         )
 
-    for key in ("as_of", "nav", "realized_equity", "initial_capital"):
+    for key in (
+        "as_of",
+        "nav",
+        "realized_equity",
+        "initial_capital",
+        "position_qty",
+        "gross_exposure",
+    ):
         record = {k: v for k, v in valid.items() if k != key}
         with pytest.raises(ValueError, match=key):
             build_metrics_content(
@@ -1686,6 +1742,13 @@ def test_metrics_content_rejects_invalid_daily_series_and_instrument_key() -> No
         ("initial_capital", "abc"),
         ("initial_capital", "Infinity"),
         ("initial_capital", 1000),
+        ("position_qty", -1),
+        ("position_qty", True),
+        ("position_qty", "100"),
+        ("gross_exposure", "abc"),
+        ("gross_exposure", "NaN"),
+        ("gross_exposure", "-1"),
+        ("gross_exposure", 100),
     ):
         record = dict(valid)
         record[key] = bad_value
@@ -2132,3 +2195,264 @@ def test_daily_distribution_nonpositive_previous_nav_has_undefined_return() -> (
     assert loss["metrics"]["max_single_day_loss_session"] == labels[0]
     _assert_null_with_reason(loss, "max_single_day_loss_return")
     assert "前值净值" in loss["unavailable"]["max_single_day_loss_return"]
+
+
+# ---------------------------------------------- E 组仓位与时间（#59）
+
+
+def test_position_time_mixed_sessions_hand_calculated() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 7)
+    ]
+    daily = _daily(
+        ["1000", "1100", "990", "1000", "950"],
+        as_ofs=labels,
+        initial_capital="1000",
+        position_qtys=[0, 100, 100, 0, 0],
+        gross_exposures=["0", "500", "400", "0", "0"],
+    )
+    content = build_metrics_content(
+        trades=[],
+        daily=daily,
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["total_sessions"] == 5
+    assert metrics["held_sessions"] == 2
+    assert metrics["holding_time_ratio"] == "0.4"
+    assert metrics["max_flat_sessions"] == 2
+    # 平均仓位 = mean(0/1000, 500/1100, 400/990, 0/1000, 0/950)
+    #          = (5/11 + 40/99) / 5 = (85/99) / 5 = 17/99。
+    assert metrics["average_exposure_ratio"] == "0.1717171717"
+    assert metrics["max_gross_exposure_amount"] == "500"
+    assert metrics["max_holding_quantity"] == 100
+    assert metrics["min_nav"] == "950"
+    for key in (
+        "held_sessions",
+        "holding_time_ratio",
+        "max_flat_sessions",
+        "average_exposure_ratio",
+        "max_gross_exposure_amount",
+        "max_holding_quantity",
+        "min_nav",
+    ):
+        assert key not in content["unavailable"]
+    details = content[POSITION_TIME_DETAILS_KEY]
+    # 首段空仓 1 日、尾段空仓 2 日：最长取尾段。
+    assert details["max_flat_episode"] == {
+        "start_session": labels[3],
+        "end_session": labels[4],
+        "duration_sessions": 2,
+    }
+    assert details["exposure_ratio_excluded_sessions"] == []
+    assert details["unavailable"] == {}
+
+
+def test_position_time_flat_segment_ties_pick_earliest() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 7)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1000", "1000", "1000", "1000"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[0, 0, 100, 0, 0],
+            gross_exposures=["0", "0", "500", "0", "0"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["held_sessions"] == 1
+    assert metrics["holding_time_ratio"] == "0.2"
+    assert metrics["max_flat_sessions"] == 2
+    assert content[POSITION_TIME_DETAILS_KEY]["max_flat_episode"] == {
+        "start_session": labels[0],
+        "end_session": labels[1],
+        "duration_sessions": 2,
+    }
+
+
+def test_position_time_all_held_has_zero_flat_and_null_episode() -> None:
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1100"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[100, 200],
+            gross_exposures=["1000", "2000"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["held_sessions"] == 2
+    assert metrics["holding_time_ratio"] == "1"
+    assert metrics["max_flat_sessions"] == 0
+    # 每日比率 1 与 20/11，均值为 31/22。
+    assert metrics["average_exposure_ratio"] == "1.4090909091"
+    assert metrics["max_gross_exposure_amount"] == "2000"
+    assert metrics["max_holding_quantity"] == 200
+    assert metrics["min_nav"] == "1000"
+    assert "max_flat_sessions" not in content["unavailable"]
+    assert "average_exposure_ratio" not in content["unavailable"]
+    details = content[POSITION_TIME_DETAILS_KEY]
+    assert details["max_flat_episode"] is None
+    assert "max_flat_episode" in details["unavailable"]
+    reason = details["unavailable"]["max_flat_episode"]
+    assert "均有持仓" in reason
+    assert details["exposure_ratio_excluded_sessions"] == []
+
+
+def test_position_time_all_flat_and_zero_boundaries() -> None:
+    labels = [
+        f"2024-01-{day:02d}T07:00:00+00:00" for day in range(2, 5)
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1000", "1000"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[0, 0, 0],
+            gross_exposures=["0", "0", "0"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["held_sessions"] == 0
+    assert metrics["holding_time_ratio"] == "0"
+    assert metrics["max_flat_sessions"] == 3
+    assert metrics["average_exposure_ratio"] == "0"
+    assert metrics["max_gross_exposure_amount"] == "0"
+    assert metrics["max_holding_quantity"] == 0
+    assert metrics["min_nav"] == "1000"
+    details = content[POSITION_TIME_DETAILS_KEY]
+    assert details["max_flat_episode"] == {
+        "start_session": labels[0],
+        "end_session": labels[2],
+        "duration_sessions": 3,
+    }
+    assert details["exposure_ratio_excluded_sessions"] == []
+    assert details["unavailable"] == {}
+
+
+def test_position_time_multi_lot_same_instrument_aggregates_quantity_and_exposure() -> (
+    None
+):
+    # 同一标的多个在场批次：position_qty 与 gross_exposure 已按快照合计。
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+        "2024-01-04T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "1000", "1000"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[0, 300, 150],
+            gross_exposures=["0", "3000", "1500"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    assert metrics["held_sessions"] == 2
+    assert metrics["holding_time_ratio"] == "0.6666666667"
+    assert metrics["max_holding_quantity"] == 300
+    assert metrics["max_gross_exposure_amount"] == "3000"
+    # 逐日比率 0、3000/1000、1500/1000 → 均值 4.5/3。
+    assert metrics["average_exposure_ratio"] == "1.5"
+    assert metrics["max_flat_sessions"] == 1
+    assert content[POSITION_TIME_DETAILS_KEY]["max_flat_episode"] == {
+        "start_session": labels[0],
+        "end_session": labels[0],
+        "duration_sessions": 1,
+    }
+
+
+def test_position_time_exposure_ratio_excludes_nonpositive_nav_days_with_reasons() -> (
+    None
+):
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+        "2024-01-04T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["1000", "0", "-50"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[100, 100, 100],
+            gross_exposures=["200", "200", "200"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    metrics = content["metrics"]
+    # 仅首日 nav=1000 > 0：200/1000 = 0.2；后两日排除。
+    assert metrics["average_exposure_ratio"] == "0.2"
+    assert "average_exposure_ratio" not in content["unavailable"]
+    assert metrics["min_nav"] == "-50"
+    assert metrics["held_sessions"] == 3
+    assert metrics["holding_time_ratio"] == "1"
+    details = content[POSITION_TIME_DETAILS_KEY]
+    excluded = details["exposure_ratio_excluded_sessions"]
+    assert [entry["session"] for entry in excluded] == labels[1:]
+    assert [entry["nav"] for entry in excluded] == ["0", "-50"]
+    for entry in excluded:
+        assert "非正" in entry["reason"]
+        assert "<= 0" in entry["reason"]
+
+
+def test_position_time_all_nonpositive_nav_makes_average_exposure_null() -> None:
+    labels = [
+        "2024-01-02T07:00:00+00:00",
+        "2024-01-03T07:00:00+00:00",
+    ]
+    content = build_metrics_content(
+        trades=[],
+        daily=_daily(
+            ["0", "-100"],
+            as_ofs=labels,
+            initial_capital="1000",
+            position_qtys=[0, 100],
+            gross_exposures=["0", "200"],
+        ),
+        instrument_key="600000.XSHG",
+        risk_free_rate_annual=Decimal("0"),
+    )
+
+    _assert_null_with_reason(content, "average_exposure_ratio")
+    reason = content["unavailable"]["average_exposure_ratio"]
+    assert "全部 2 个交易日" in reason
+    assert "<= 0" in reason
+    # 其余 E 组指标仍由对应快照导出。
+    metrics = content["metrics"]
+    assert metrics["held_sessions"] == 1
+    assert metrics["holding_time_ratio"] == "0.5"
+    assert metrics["max_flat_sessions"] == 1
+    assert metrics["max_gross_exposure_amount"] == "200"
+    assert metrics["max_holding_quantity"] == 100
+    assert metrics["min_nav"] == "-100"
+    details = content[POSITION_TIME_DETAILS_KEY]
+    assert len(details["exposure_ratio_excluded_sessions"]) == 2

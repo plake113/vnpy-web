@@ -27,6 +27,8 @@ from app.services.backtest.metrics import (
     MONTHLY_RETURN_UNITS,
     MONTHLY_RETURN_UNITS_KEY,
     MONTHLY_RETURNS_KEY,
+    POSITION_TIME_DETAIL_UNITS_KEY,
+    POSITION_TIME_DETAILS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
@@ -517,6 +519,73 @@ def _validate_drawdown_details(
             )
 
 
+def _validate_position_time_details(
+    payload: Mapping[str, Any],
+    *,
+    name: str,
+) -> None:
+    details = payload.get(POSITION_TIME_DETAILS_KEY)
+    if details is None:
+        return
+    if not isinstance(details, dict):
+        raise ValueError(
+            f"{name} 的 {POSITION_TIME_DETAILS_KEY!r} 必须是对象"
+        )
+    label = f"{name}.{POSITION_TIME_DETAILS_KEY}"
+    unavailable = details.get("unavailable")
+    if not isinstance(unavailable, dict):
+        raise ValueError(f"{label} 缺少对象字段 'unavailable'")
+    for key, reason in unavailable.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"{label}.unavailable 的键必须是非空字符串：{key!r}"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"{label}.unavailable.{key} 必须是非空原因字符串"
+            )
+    if "max_flat_episode" not in details:
+        raise ValueError(f"{label} 缺少字段 'max_flat_episode'")
+    episode = details["max_flat_episode"]
+    episode_label = f"{label}.max_flat_episode"
+    if episode is None:
+        if "max_flat_episode" not in unavailable:
+            raise ValueError(
+                f"{episode_label} 值为 null 但未在 unavailable 中给出原因"
+            )
+    else:
+        if "max_flat_episode" in unavailable:
+            raise ValueError(
+                f"{label} 的 'max_flat_episode' 同时出现在明细与 "
+                "unavailable 原因中"
+            )
+        if not isinstance(episode, dict):
+            raise ValueError(f"{episode_label} 必须是对象或 null")
+        _require_str(episode, "start_session", name=episode_label)
+        _require_str(episode, "end_session", name=episode_label)
+        duration = episode.get("duration_sessions")
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, int)
+            or duration <= 0
+        ):
+            raise ValueError(
+                f"{episode_label}.duration_sessions 必须是正整数：{duration!r}"
+            )
+    excluded = details.get("exposure_ratio_excluded_sessions")
+    if not isinstance(excluded, list):
+        raise ValueError(
+            f"{label} 缺少列表字段 'exposure_ratio_excluded_sessions'"
+        )
+    for index, entry in enumerate(excluded):
+        entry_label = f"{label}.exposure_ratio_excluded_sessions[{index}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{entry_label} 必须是对象")
+        _require_str(entry, "session", name=entry_label)
+        _require_str(entry, "nav", name=entry_label)
+        _require_str(entry, "reason", name=entry_label)
+
+
 def _validate_short_sample(
     payload: Mapping[str, Any],
     *,
@@ -578,6 +647,7 @@ def _validate_metrics(
         SEASONAL_CALENDAR_MONTH_BUCKET_UNITS_KEY,
         MONTHLY_RETURN_UNITS_KEY,
         DRAWDOWN_DETAIL_UNITS_KEY,
+        POSITION_TIME_DETAIL_UNITS_KEY,
     ):
         if field not in payload:
             continue
@@ -696,6 +766,7 @@ def _validate_metrics(
             )
     _validate_monthly_returns(payload, name=name)
     _validate_drawdown_details(payload, name=name)
+    _validate_position_time_details(payload, name=name)
     _validate_short_sample(payload, name=name)
 
 

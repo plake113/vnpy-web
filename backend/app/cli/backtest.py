@@ -65,6 +65,7 @@ from app.services.backtest import (
     MONTHLY_RETURN_UNITS,
     MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
+    POSITION_TIME_DETAILS_KEY,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHORT_SAMPLE_KEY,
@@ -546,6 +547,50 @@ def _print_drawdown_details(payload: Mapping[str, Any]) -> None:
             print(f"  {curve_label}.{key}：{'，'.join(parts)}")
 
 
+def _print_position_time_details(payload: Mapping[str, Any]) -> None:
+    """打印仓位与时间明细：最长空仓段起止与平均仓位被排除的会话及原因。"""
+    details = payload.get(POSITION_TIME_DETAILS_KEY)
+    if not isinstance(details, Mapping) or not details:
+        return
+    unavailable = details.get("unavailable")
+    if not isinstance(unavailable, Mapping):
+        return
+    print("仓位与时间明细（逐日收盘快照）：")
+    episode = details.get("max_flat_episode")
+    if episode is None:
+        reason = unavailable.get("max_flat_episode", "未提供原因")
+        print(f"  max_flat_episode：null（原因：{reason}）")
+    elif isinstance(episode, Mapping):
+        print(
+            "  max_flat_episode："
+            "duration_sessions="
+            f"{_format_metric_value(episode.get('duration_sessions'))}，"
+            "start_session="
+            f"{_format_metric_value(episode.get('start_session'))}，"
+            "end_session="
+            f"{_format_metric_value(episode.get('end_session'))}"
+        )
+    excluded = details.get("exposure_ratio_excluded_sessions")
+    if isinstance(excluded, list):
+        if not excluded:
+            print("  exposure_ratio_excluded_sessions：无")
+        else:
+            print(
+                "  exposure_ratio_excluded_sessions"
+                "（当日 nav <= 0，仓位比无定义）："
+            )
+            for entry in excluded:
+                if not isinstance(entry, Mapping):
+                    continue
+                print(
+                    "    session="
+                    f"{_format_metric_value(entry.get('session'))}，"
+                    "nav="
+                    f"{_format_metric_value(entry.get('nav'))}，"
+                    f"原因：{entry.get('reason')}"
+                )
+
+
 def _print_short_sample(payload: Mapping[str, Any]) -> None:
     info = payload.get(SHORT_SAMPLE_KEY)
     if not isinstance(info, Mapping):
@@ -608,6 +653,7 @@ def _print_result_view(view: ResultView) -> None:
     _print_metrics(view.metrics)
     _print_short_sample(view.metrics)
     _print_drawdown_details(view.metrics)
+    _print_position_time_details(view.metrics)
     _print_monthly_returns(view.metrics)
     _print_seasonal_calendar_month_buckets(view.metrics)
     print("明细入口：")
