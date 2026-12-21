@@ -29,6 +29,7 @@ __all__ = [
     "ResolvedInstrumentSpec",
     "SpecFieldSource",
     "assemble_instrument_spec",
+    "load_instrument_metadata",
     "load_instrument_spec",
 ]
 
@@ -228,6 +229,30 @@ def assemble_instrument_spec(
     )
 
 
+async def load_instrument_metadata(
+    db: AsyncSession,
+    instrument_key: str,
+) -> InstrumentMetadata | None:
+    """从 ``instruments`` 读取在市标的的元数据子集。
+
+    行不存在时返回 ``None``（视同元数据字段全部缺失，由调用方决定如何用显式预设
+    补齐）；不写数据库、不 ``commit``。
+
+    :raises ValueError: ``instrument_key`` 不是合法跨交易所合约键
+    """
+    if not isinstance(instrument_key, str):
+        raise ValueError(f"instrument_key 必须是字符串：{instrument_key!r}")
+    symbol, exchange = parse_instrument_key(instrument_key)
+    record = await get_instrument(db, mic=exchange.value, symbol=symbol)
+    if record is None:
+        return None
+    return InstrumentMetadata(
+        tick_size=record.tick_size,
+        lot_size=record.lot_size,
+        currency=record.currency,
+    )
+
+
 async def load_instrument_spec(
     db: AsyncSession,
     instrument_key: str,
@@ -240,18 +265,9 @@ async def load_instrument_spec(
     """
     if not isinstance(instrument_key, str):
         raise ValueError(f"instrument_key 必须是字符串：{instrument_key!r}")
-    symbol, exchange = parse_instrument_key(instrument_key)
+    parse_instrument_key(instrument_key)
     if not isinstance(preset, InstrumentSpecPreset):
         raise ValueError(f"preset 必须是 InstrumentSpecPreset：{preset!r}")
 
-    record = await get_instrument(db, mic=exchange.value, symbol=symbol)
-    metadata = (
-        None
-        if record is None
-        else InstrumentMetadata(
-            tick_size=record.tick_size,
-            lot_size=record.lot_size,
-            currency=record.currency,
-        )
-    )
+    metadata = await load_instrument_metadata(db, instrument_key)
     return assemble_instrument_spec(instrument_key, preset, metadata=metadata)

@@ -25,6 +25,7 @@ from app.services.backtest.spec import (
     ResolvedInstrumentSpec,
     SpecFieldSource,
     assemble_instrument_spec,
+    load_instrument_metadata,
     load_instrument_spec,
 )
 
@@ -250,6 +251,31 @@ def test_invalid_instrument_key_or_arguments_are_rejected() -> None:
 
 
 # ------------------------------------------------------------------ 数据库元数据读取
+
+
+async def test_load_instrument_metadata_reads_row_or_returns_none(
+    db_session: AsyncSession,
+) -> None:
+    assert await load_instrument_metadata(db_session, KEY) is None
+
+    await ensure_instrument(
+        db_session,
+        mic="XSHG",
+        symbol="600000",
+        asset_class="EQUITY",
+        instrument_type="COMMON_STOCK",
+        source="vendor:tushare",
+        tick_size=Decimal("0.01"),
+        lot_size=100,
+    )
+    await db_session.flush()
+
+    metadata = await load_instrument_metadata(db_session, KEY)
+    assert metadata == InstrumentMetadata(
+        tick_size=Decimal("0.01"),
+        lot_size=100,
+        currency="CNY",
+    )
 
 
 async def test_load_instrument_spec_uses_database_metadata_and_preset(

@@ -58,6 +58,7 @@ from app.services.backtest.spec import (
     ResolvedInstrumentSpec,
     SpecFieldSource,
     assemble_instrument_spec,
+    load_instrument_metadata,
     load_instrument_spec,
 )
 
@@ -97,6 +98,7 @@ __all__ = [
     "build_daily_report",
     "build_result_package",
     "load_daily_bars",
+    "load_instrument_metadata",
     "load_instrument_spec",
     "load_reference_calendar",
     "load_validated_daily_input",
