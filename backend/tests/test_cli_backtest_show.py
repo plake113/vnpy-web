@@ -21,6 +21,7 @@ import pytest
 
 from app.cli import backtest as cli
 from app.services.backtest import (
+    AVG_TRADE_PNL_NOTE,
     DAILY_FILENAME,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
@@ -161,8 +162,16 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
     assert f"期末持仓数量：{daily[-1]['position_qty']}" in output
     assert f"已平仓交易：{len(trades)} 笔" in output
     assert "成交笔数：2" in output
-    assert "指标：未提供" in output
-    assert metrics["note"] in output
+    assert "指标：" in output
+    for key, value in metrics["metrics"].items():
+        if value is None:
+            reason = metrics["unavailable"][key]
+            assert f"{key}：null（原因：{reason}）" in output
+        else:
+            assert f"{key}：{value}" in output
+    assert "说明：" in output
+    assert AVG_TRADE_PNL_NOTE in output
+    assert "不适用：" in output
     assert (
         f"逐日结果：{published_directory / DAILY_FILENAME}"
         f"（{len(daily)} 行）"

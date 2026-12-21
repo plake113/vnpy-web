@@ -8,7 +8,8 @@
 - ``positions.jsonl``：每交易日每个在场批次一行，按交易日与批次创建顺序排列；
 - ``executions.jsonl``：全运行执行事件账本，按 ``seq`` 顺序一行一个；
 - ``trades.jsonl``：每次平仓成交一行，按平仓顺序排列；
-- ``metrics.json``：本票仅落口径版本与空指标容器，不编造任何指标数值。
+- ``metrics.json``：由已序列化平仓交易记录派生的指标容器（口径/公式版本、单位
+  约定、每指标数值或 null 原因、说明与不适用/未执行项），原始账本保持主体。
 
 编码约定：UTF-8；时间归一为带偏移的 UTC ISO 8601；金额、价格、数量、费用、盈亏、
 净值等十进制字段用规范十进制字符串；JSON 键顺序规范化（``sort_keys``）；无定义
@@ -32,6 +33,7 @@ from app.domain.strategy import MONTHLY_RISK_LIMIT_RATIO, PER_TRADE_RISK_RATIO
 from app.domain.symbols import parse_instrument_key
 from app.services.backtest.daily_range import RUN_TIMEZONE_NAME
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
+from app.services.backtest.metrics import build_metrics_content
 from app.services.backtest.report import (
     DailyPositionReport,
     DailyReportRow,
@@ -58,7 +60,7 @@ __all__ = [
 #: 结果包与六类产物的 schema 版本（字段或编码契约变化时递增）。
 RESULT_SCHEMA_VERSION = 1
 
-#: 指标口径 / 公式版本；本票尚未计算指标，仅随 manifest 与 metrics 留痕。
+#: 指标口径 / 公式版本；随 manifest 与 metrics 留痕。
 FORMULA_VERSION = "1"
 
 #: 回测引擎标识与版本（写入 manifest）。
@@ -509,15 +511,15 @@ def _manifest_payload(
     }
 
 
-def _metrics_payload() -> dict[str, Any]:
+def _metrics_payload(
+    trade_records: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    content = build_metrics_content(trades=trade_records)
     return {
         "schema": METRICS_SCHEMA,
         "schema_version": RESULT_SCHEMA_VERSION,
         "formula_version": FORMULA_VERSION,
-        "metrics": {},
-        "unavailable": {},
-        "inapplicable": [],
-        "note": "本版本仅落地版本化指标容器，尚未计算任何指标，不编造数值。",
+        **content,
     }
 
 
@@ -631,7 +633,7 @@ def build_result_package(
         created_at=checked_created_at,
         record_counts=record_counts,
     )
-    metrics = _metrics_payload()
+    metrics = _metrics_payload(trade_records)
     files = {
         MANIFEST_FILENAME: _dump_json(manifest),
         DAILY_FILENAME: _dump_jsonl(daily_records),

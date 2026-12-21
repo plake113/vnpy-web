@@ -416,6 +416,11 @@ def _print_metrics(payload: Mapping[str, Any]) -> None:
         print("不适用：")
         for item in inapplicable:
             print(f"  {_format_inapplicable(item)}")
+    notes = payload.get("notes")
+    if isinstance(notes, Mapping) and notes:
+        print("说明：")
+        for key in sorted(notes):
+            print(f"  {key}：{notes[key]}")
 
 
 def _print_result_view(view: ResultView) -> None:

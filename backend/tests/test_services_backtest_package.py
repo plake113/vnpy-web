@@ -36,6 +36,7 @@ from app.services.backtest import (
     ALWAYS_TRADABLE_NAME,
     ALWAYS_TRADABLE_VERSION,
     ARTIFACT_FILENAMES,
+    AVG_TRADE_PNL_NOTE,
     DAILY_FILENAME,
     ENGINE_ID,
     ENGINE_VERSION,
@@ -54,6 +55,7 @@ from app.services.backtest import (
     RunInput,
     RunResult,
     SpecFieldSource,
+    build_metrics_content,
     build_result_package,
     run_daily_backtest,
 )
@@ -495,10 +497,38 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert metrics["schema"] == "backtest.metrics"
     assert metrics["schema_version"] == 1
     assert metrics["formula_version"] == FORMULA_VERSION
-    assert metrics["metrics"] == {}
-    assert metrics["unavailable"] == {}
-    assert metrics["inapplicable"] == []
-    assert "不编造" in metrics["note"]
+    trade_pnls = [Decimal(record["realized_pnl"]) for record in trades]
+    wins = [pnl for pnl in trade_pnls if pnl > 0]
+    losses = [pnl for pnl in trade_pnls if pnl < 0]
+    assert metrics["metrics"]["trade_count"] == len(trades) == 2
+    assert metrics["metrics"]["win_count"] == len(wins)
+    assert metrics["metrics"]["loss_count"] == len(losses)
+    assert metrics["metrics"]["breakeven_count"] == (
+        len(trades) - len(wins) - len(losses)
+    )
+    assert metrics["metrics"]["closed_net_pnl"] == canonical_decimal(
+        sum(trade_pnls, Decimal("0"))
+    )
+    assert metrics["metrics"]["gross_profit"] == canonical_decimal(
+        sum(wins, Decimal("0"))
+    )
+    assert metrics["metrics"]["gross_loss"] == canonical_decimal(
+        sum((-pnl for pnl in losses), Decimal("0"))
+    )
+    assert set(metrics["metrics"]) == set(metrics["metric_units"])
+    for key, value in metrics["metrics"].items():
+        if value is None:
+            assert key in metrics["unavailable"]
+        else:
+            assert key not in metrics["unavailable"]
+    assert "0.05" in metrics["units"]["return"]
+    assert metrics["rounding"]["decimal_places"] == 10
+    assert metrics["notes"]["avg_trade_pnl"] == AVG_TRADE_PNL_NOTE
+    assert any(item["name"] == "monte_carlo" for item in metrics["inapplicable"])
+    # 指标只依赖落盘 trades.jsonl 记录，可由已发布内容原样复算。
+    recomputed = build_metrics_content(trades=trades)
+    for key, value in recomputed.items():
+        assert metrics[key] == value
 
 
 # ------------------------------------------------------------------ 确定性与空结果
@@ -579,9 +609,15 @@ def test_empty_run_keeps_six_files_and_does_not_fabricate_records_or_metrics(
     assert manifest["artifacts"][EXECUTION_FILENAME]["record_count"] == 0
     assert manifest["artifacts"][TRADE_FILENAME]["record_count"] == 0
     metrics = parse_json_file(package.files[METRICS_FILENAME])
-    assert metrics["metrics"] == {}
-    assert metrics["unavailable"] == {}
-    assert metrics["inapplicable"] == []
+    assert metrics["metrics"]["trade_count"] == 0
+    assert metrics["metrics"]["win_count"] == 0
+    assert metrics["metrics"]["closed_net_pnl"] == "0"
+    assert metrics["metrics"]["win_rate"] is None
+    assert metrics["metrics"]["profit_factor"] is None
+    assert metrics["unavailable"]["win_rate"]
+    assert metrics["unavailable"]["profit_factor"]
+    assert metrics["notes"]["avg_trade_pnl"] == AVG_TRADE_PNL_NOTE
+    assert metrics["inapplicable"]
 
 
 def test_data_snapshot_id_and_package_change_when_input_bars_change(

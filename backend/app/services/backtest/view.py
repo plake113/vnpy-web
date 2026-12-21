@@ -336,6 +336,37 @@ def _validate_metrics(
     if note is not None and not isinstance(note, str):
         raise ValueError(f"{name} 的 'note' 必须是字符串或 null")
 
+    for field in ("units", "metric_units", "notes"):
+        if field not in payload:
+            continue
+        mapping = payload[field]
+        if not isinstance(mapping, dict):
+            raise ValueError(f"{name} 的 {field!r} 必须是对象")
+        for field_key, field_value in mapping.items():
+            if not isinstance(field_key, str) or not field_key.strip():
+                raise ValueError(
+                    f"{name}.{field} 的键必须是非空字符串：{field_key!r}"
+                )
+            if not isinstance(field_value, str) or not field_value.strip():
+                raise ValueError(
+                    f"{name}.{field}.{field_key} 必须是非空字符串"
+                )
+    rounding = payload.get("rounding")
+    if rounding is not None:
+        if not isinstance(rounding, dict):
+            raise ValueError(f"{name} 的 'rounding' 必须是对象")
+        decimal_places = rounding.get("decimal_places")
+        if (
+            isinstance(decimal_places, bool)
+            or not isinstance(decimal_places, int)
+            or decimal_places < 0
+        ):
+            raise ValueError(
+                f"{name}.rounding.decimal_places 必须是非负整数："
+                f"{decimal_places!r}"
+            )
+        _require_str(rounding, "mode", name=f"{name}.rounding")
+
     for key in values:
         if not isinstance(key, str) or not key.strip():
             raise ValueError(f"{name} 的 metrics 键必须是非空字符串：{key!r}")
