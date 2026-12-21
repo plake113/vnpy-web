@@ -18,15 +18,31 @@ from app.services.backtest.daily_range import (
     resolve_date_range,
     validate_candidate_bars,
 )
+from app.services.backtest.spec import (
+    InstrumentMetadata,
+    InstrumentSpecPreset,
+    InstrumentSpecSources,
+    ResolvedInstrumentSpec,
+    SpecFieldSource,
+    assemble_instrument_spec,
+    load_instrument_spec,
+)
 
 __all__ = [
     "REFERENCE_CALENDAR_INSTRUMENT_KEY",
     "RUN_TIMEZONE_NAME",
     "DailyDateRange",
+    "InstrumentMetadata",
+    "InstrumentSpecPreset",
+    "InstrumentSpecSources",
+    "ResolvedInstrumentSpec",
+    "SpecFieldSource",
     "ValidatedDailyInput",
     "adapt_daily_bar",
     "adapt_daily_bars",
+    "assemble_instrument_spec",
     "load_daily_bars",
+    "load_instrument_spec",
     "load_reference_calendar",
     "load_validated_daily_input",
     "reference_calendar_from_bars",
