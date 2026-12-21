@@ -4,6 +4,10 @@
 `month=YYYY-MM.json` 记录每月行数与首末时间（`/api/v1/market/overview` 直接读它，
 不扫数据）。行情库改动（合并新月份、重跑构建）之后需要重算一次。
 
+时间口径：schema_version 2 的 ``ts`` 是 **UTC 收盘时刻**（naive 墙钟）。
+如果数据仍是 v1「开始时刻」，必须先运行 ``scripts/migrate_market_time.py``，
+不能只重算 ``_meta`` 把旧数据标成新结构。
+
 用法::
 
     cd backend
@@ -27,10 +31,11 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
+from app.services.market_store import MARKET_SCHEMA_VERSION  # noqa: E402
 
 __all__ = ["main", "write_meta"]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = MARKET_SCHEMA_VERSION
 
 #: 分钟线的列（与 ``MarketStore`` 的 ``_MINUTE_COLUMNS`` 一致）；日线多一列 ``bar_count``。
 COLUMNS = ("mic", "symbol", "ts", "open", "high", "low", "close", "volume", "amount")
@@ -60,7 +65,13 @@ def write_meta(*, market_root: Path, with_symbols: bool = False) -> dict[str, ob
         },
         "columns": {"1m": list(COLUMNS), "d": list(DAILY_COLUMNS)},
         "mic": {"standard": "ISO 10383", "values": ["XSHG", "XSHE", "BJSE"]},
-        "time": {"timezone": "UTC", "daily_ts": "trade_date 00:00 UTC"},
+        "time": {
+            "timezone": "UTC",
+            "bar_ts": "close",
+            "encoding": "naive UTC wall clock",
+            "minute_ts": "minute close; source end time (not start time)",
+            "daily_ts": "trade_date 15:00 Asia/Shanghai = trade_date 07:00 UTC",
+        },
         "note": "单标的查询：跨度 ≤3 个月走 ts_major（月份裁剪）；更长走 symbol_year 分桶 "
         "（文件内按 symbol, ts 排序，20 年原始查询实测 0.13 秒）。长历史不要走 HTTP。",
     }

@@ -27,6 +27,7 @@ row group（实测 1/555）。
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -40,6 +41,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
+from app.services.market_store import MARKET_SCHEMA_VERSION  # noqa: E402
 
 __all__ = ["main", "merge_year", "stage_month"]
 
@@ -140,6 +142,16 @@ def run(args: argparse.Namespace) -> int:
     if not ts_root.is_dir():
         print(f"找不到 ts_major：{ts_root}", file=sys.stderr)
         return 1
+    schema_path = root / "_meta" / "schema.json"
+    if schema_path.is_file():
+        version = json.loads(schema_path.read_text(encoding="utf-8")).get("schema_version")
+        if version != MARKET_SCHEMA_VERSION:
+            print(
+                f"ts_major 还是 schema_version={version!r}；本脚本只建 v{MARKET_SCHEMA_VERSION} "
+                "（ts=UTC 收盘时刻）的 symbol_year，请先迁移并重建 _meta。",
+                file=sys.stderr,
+            )
+            return 1
 
     if args.dry_run:
         import duckdb

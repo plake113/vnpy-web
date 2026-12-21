@@ -90,6 +90,9 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
   默认 `D:/data/market`），结构事实是数据集自带的 `_meta/schema.json`，读写入口只有一个
   `app/services/market_store.py`（DuckDB）。行情不写 PostgreSQL，因此没有 bars / ticks 表，
   改行情结构 = 改 Parquet 布局 + 重建数据集，不动 `schema.sql`。
+  当前 `schema_version` 为 2：K 线 `ts` 一律是 **UTC 收盘时刻**（1m 为分钟结束，
+  日线为交易日 15:00 Asia/Shanghai = 07:00 UTC），物理上仍是 naive UTC 墙钟，
+  `MarketStore` / API 边界返回 aware UTC；数据源适配器必须输出收盘时刻，不得再把源结束时间回退。
 - 配置只从 `app.core.config.Settings`（环境变量 / `backend/.env`）读取，不硬编码密钥或环境差异。
 - 新 endpoint 在 `app/api/v1/router.py` 注册；跨 endpoint 复用的依赖放到 `app/api/deps.py`。
 - 字段命名遵循 vnpy 领域术语（gateway / contract / order / trade / position / tick / bar / strategy），

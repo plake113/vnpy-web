@@ -124,6 +124,7 @@ class MarketQueryService:
     ) -> Page[BarRead]:
         """按合约 + 周期 + 时间区间（``[start, end)``）分页查询 K 线。
 
+        区间按 **收盘时刻**（``BarData.datetime``）筛选。
         分页下推：``limit`` / ``offset`` 直接进 DuckDB，``total`` 用一次 ``count(*)``
         （靠 row group 统计裁剪，20 年区间约 0.13 秒）。这样深区间也不会把整段数据
         取回内存——之前是「取全量再切片」，20 年请求会拉 115 万行、构造对象要 30 秒。

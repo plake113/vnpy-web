@@ -22,7 +22,8 @@ from httpx import AsyncClient
 from tests.market_seed import minute_row, write_daily, write_minute_month, write_month_meta
 
 
-def moment(day: int = 2, minute: int = 30) -> datetime:
+def moment(day: int = 2, minute: int = 31) -> datetime:
+    """naive UTC 收盘时刻（测试夹具直接按新口径造数）。"""
     return datetime(2024, 1, day, 1, minute)
 
 
@@ -32,11 +33,24 @@ def parse_ts(value: str) -> datetime:
 
 def seed_market(market_root: Path, *, count: int = 3) -> None:
     """写一个月的分钟线（3 根）+ 一条日线 + 对应 ``_meta``。"""
-    rows = [minute_row("XSHG", "600000", moment(minute=30 + i), 10.0 + i) for i in range(count)]
+    rows = [minute_row("XSHG", "600000", moment(minute=31 + i), 10.0 + i) for i in range(count)]
     write_minute_month(market_root, "2024-01", rows)
     write_daily(
         market_root,
-        [("XSHG", "600000", datetime(2024, 1, 2), 10.0, 10.1, 9.9, 10.05, 30, 300.0, 3)],
+        [
+            (
+                "XSHG",
+                "600000",
+                datetime(2024, 1, 2, 7, 0),
+                10.0,
+                10.1,
+                9.9,
+                10.05,
+                30,
+                300.0,
+                3,
+            )
+        ],
     )
     write_month_meta(
         market_root,
@@ -78,7 +92,7 @@ async def test_list_bars_with_pagination(
     assert first["symbol"] == "600000"
     assert first["exchange"] == "XSHG"
     assert first["interval"] == "1m"
-    assert parse_ts(first["datetime"]) == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
+    assert parse_ts(first["datetime"]) == datetime(2024, 1, 2, 1, 31, tzinfo=UTC)
     # 行情库里没有来源与持仓量，契约里也不再出现这两个字段
     assert "gateway_name" not in first
     assert "open_interest" not in first
@@ -109,7 +123,7 @@ async def test_list_bars_end_is_exclusive(
 
     response = await client.get(
         "/api/v1/market/bars",
-        params=bars_params(end="2024-01-02T01:32:00Z"),
+        params=bars_params(end="2024-01-02T01:33:00Z"),
     )
 
     body = response.json()
@@ -208,13 +222,13 @@ async def test_market_overview(client: AsyncClient, market_root: Path) -> None:
     month = body["bars"][0]
     assert month["month"] == "2024-01"
     assert month["rows"] == 3
-    assert parse_ts(month["first_ts"]) == datetime(2024, 1, 2, 1, 30, tzinfo=UTC)
-    assert parse_ts(month["last_ts"]) == datetime(2024, 1, 2, 1, 32, tzinfo=UTC)
+    assert parse_ts(month["first_ts"]) == datetime(2024, 1, 2, 1, 31, tzinfo=UTC)
+    assert parse_ts(month["last_ts"]) == datetime(2024, 1, 2, 1, 33, tzinfo=UTC)
 
     daily = body["daily"]
     assert daily["month"] == "d"
     assert daily["rows"] == 1
-    assert parse_ts(daily["first_ts"]) == datetime(2024, 1, 2, tzinfo=UTC)
+    assert parse_ts(daily["first_ts"]) == datetime(2024, 1, 2, 7, 0, tzinfo=UTC)
 
 
 async def test_market_overview_without_daily(client: AsyncClient) -> None:

@@ -56,7 +56,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------ 数据目录
     #: 行情数据根目录（Parquet 数据集在仓库外，容器里挂卷到同一路径）。
-    #: 布局见 ``docs/design/`` 的存储设计：``{1m,d}/{ts_major,symbol_major,_delta}``。
+    #: 布局见 README：1m 有 ts_major / symbol_year 双布局，日线单文件；ts 为 UTC 收盘时刻（v2）。
     market_root: Path = Path("D:/data/market")
 
     # ------------------------------------------------------------------ 历史数据源

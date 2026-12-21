@@ -3,8 +3,9 @@
 响应直接由领域对象 / 行情库概览（``app.services.market_store.BarOverview``）转换
 （``from_attributes``），字段保持 snake_case；时间统一为 **UTC** ISO，序列化带 ``+00:00``。
 
-区间语义：``/market/bars`` 的 ``[start, end)`` 是**左闭右开**（Parquet 的 ``ts`` 是
-K 线开始时间，右开才能让「按天 / 按月切片」不重不漏，见 README）。
+时间语义：K 线的 ``datetime`` / 行情库的 ``ts`` 都是**收盘时刻**（UTC aware 输出）。
+区间语义：``/market/bars`` 的 ``[start, end)`` 是**左闭右开**，按收盘时刻筛选，
+右开才能让「按天 / 按月切片」不重不漏（见 README）。
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ class BarRead(BaseModel):
     symbol: str
     exchange: Exchange
     interval: Interval
-    datetime: Datetime = Field(description="K 线时间（UTC）")
+    datetime: Datetime = Field(description="K 线收盘时刻（UTC）")
 
     open_price: float
     high_price: float
@@ -75,8 +76,8 @@ class BarOverviewRead(BaseModel):
 
     month: str = Field(description="月份 YYYY-MM；日线固定为 'd'")
     rows: int
-    first_ts: Datetime = Field(description="该范围内第一条 K 线的时间（UTC）")
-    last_ts: Datetime = Field(description="该范围内最后一条 K 线的时间（UTC）")
+    first_ts: Datetime = Field(description="该范围内第一条 K 线的收盘时刻（UTC）")
+    last_ts: Datetime = Field(description="该范围内最后一条 K 线的收盘时刻（UTC）")
 
 
 class MarketOverviewRead(BaseModel):

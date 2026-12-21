@@ -3,9 +3,11 @@
 各 ``vnpy_*`` 数据源包（MIT License，© Xiaoyou Chen）里重复出现的四件事，
 在 Web 版抽成一层，避免三个适配器各写一套：
 
-1. **K 线时间语义**：供应商返回的是「结束时间」，领域对象存「开始时间」，
-   必须减去一个周期。原实现把 ``INTERVAL_ADJUSTMENT_MAP`` 抄在每个包里，
-   这里收成一份 :data:`INTERVAL_DELTA`。
+1. **K 线时间语义**：K 线的 ``datetime`` 是交易所本地语义下的**收盘时刻**。
+   分钟 / 小时 / 周线的供应商源时刻本来就是结束时刻，原样保留；日线供应商常只给
+   交易日日期，这里统一补成该交易日 **15:00**（交易所本地时区），与策略契约的
+   ``Bar.ts`` 对齐。:data:`INTERVAL_DELTA` 只用于 TuShare 向前翻页时少取已见的最旧行，
+   不再用于改写入库时间。
 2. **清洗顺序**：缺字段补 0 → 丢弃空 ``open`` → 按 (合约, 时间) 去重 → 升序。
    顺序固定才能保证同一份数据多次导入结果一致。
 3. **时区**：供应商给的是交易所本地 naive 时间；适配器负责补成 aware
@@ -24,6 +26,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
+from datetime import time as dt_time
 from typing import TypeVar
 
 from app.domain.enums import Interval
@@ -36,10 +39,11 @@ from app.integrations.datafeeds.errors import (
 from app.utils.timezone import ensure_aware
 
 __all__ = [
+    "DAILY_CLOSE_TIME",
     "INTERVAL_DELTA",
     "RateLimiter",
     "as_float",
-    "bar_start",
+    "bar_close",
     "dedupe_bars",
     "dedupe_ticks",
     "ensure_aware",
@@ -51,7 +55,11 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+#: 日线的收盘钟点（交易所本地时区）。当前行情库只有沪深北三个 A 股场所。
+DAILY_CLOSE_TIME: dt_time = dt_time(15, 0)
+
 #: K 线周期对应的时长；``TICK`` 不是 K 线，查不到时抛配置错误。
+#: 仅用于 TuShare 向前翻页时避开已取到的最旧一行，**不再用于换算 bar 时间戳**。
 INTERVAL_DELTA: dict[Interval, timedelta] = {
     Interval.MINUTE: timedelta(minutes=1),
     Interval.HOUR: timedelta(hours=1),
@@ -60,22 +68,28 @@ INTERVAL_DELTA: dict[Interval, timedelta] = {
 }
 
 
-def bar_start(value: datetime, interval: Interval) -> datetime:
-    """把数据源的「K 线结束时间」转成领域层的「K 线开始时间」。
+def bar_close(value: datetime, interval: Interval) -> datetime:
+    """把数据源时刻统一成策略契约要求的 K 线**收盘时刻**。
 
-    与 vnpy 的 ``INTERVAL_ADJUSTMENT_MAP`` 一致：分钟 / 小时线需要回退一个周期，
-    **日线与周线不回退**（供应商按交易日 / 交易日所在周给日期，回退会整体错一天）。
+    - 分钟 / 小时 / 周线：数据源给的就是区间结束时刻，不加减周期；
+    - 日线：供应商常只给交易日日期（时间为零点）。这里把零点补齐为
+      交易所本地的 :data:`DAILY_CLOSE_TIME`（15:00）；已经是非零时刻的日线
+      视为源已给出收盘时刻，原样保留；
+    - ``TICK`` / 未知周期不是 K 线，直接拒绝。
+
+    本函数只做时间语义归一，不猜时区；调用方需先用数据源时区把 naive 时间补成 aware。
 
     :raises DataFeedConfigError: ``interval`` 是 ``TICK`` 或未知周期
     """
-    if interval in (Interval.DAILY, Interval.WEEKLY):
+    if interval in (Interval.MINUTE, Interval.HOUR, Interval.WEEKLY):
+        return value
+    if interval is Interval.DAILY:
+        midnight = dt_time(0, 0)
+        if value.time() == midnight:
+            return datetime.combine(value.date(), DAILY_CLOSE_TIME, tzinfo=value.tzinfo)
         return value
 
-    delta = INTERVAL_DELTA.get(interval)
-    if delta is None:
-        raise DataFeedConfigError(f"不支持的 K 线周期：{interval!r}")
-
-    return value - delta
+    raise DataFeedConfigError(f"不支持的 K 线周期：{interval!r}")
 
 
 def parse_datetime(text: str) -> datetime:

@@ -15,7 +15,7 @@
 保留的源特有知识：
 
 - 两种连接模式：``client``（本机迅投客户端）与 token 模式（``xtdatacenter``）；
-- K 线时间戳是毫秒且为**结束时间**，需回退一个周期（``common.bar_start``）；
+- K 线时间戳是毫秒且为**结束时刻**，保留源时刻；日线零点补成交易所本地 15:00；
 - 未走完的当日日线要过滤；
 - 集合竞价（09:29 / 08:59 / 20:59）那一根要合并进开盘后第一根；
 - Tick 的 2–5 档只在买二价非零时才填充。
@@ -35,8 +35,9 @@ from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData, HistoryRequest, TickData
 from app.integrations.datafeed import DataFeed
 from app.integrations.datafeeds.common import (
+    DAILY_CLOSE_TIME,
     as_float,
-    bar_start,
+    bar_close,
     dedupe_bars,
     dedupe_ticks,
     ensure_aware,
@@ -56,10 +57,6 @@ _STOCK_AUCTION_TIME: time = time(hour=9, minute=29)
 _FUTURE_AUCTION_TIMES: frozenset[time] = frozenset(
     {time(hour=8, minute=59), time(hour=20, minute=59)}
 )
-
-#: 日线在 15:00 之后才算走完。
-_DAILY_CLOSE_TIME: time = time(hour=15)
-
 
 class XtDataFeed(DataFeed):
     """迅投研的 K 线 / Tick 数据源。"""
@@ -223,14 +220,14 @@ class XtDataFeed(DataFeed):
 
             if interval is Interval.DAILY:
                 # 当日 15:00 前的日线还没走完，丢弃
-                if moment.date() == now.date() and now.time() < _DAILY_CLOSE_TIME:
+                if moment.date() == now.date() and now.time() < DAILY_CLOSE_TIME:
                     continue
             elif self._is_auction(request.exchange, moment):
                 auction_bar = BarData(
                     gateway_name=self.datafeed_name,
                     symbol=request.symbol,
                     exchange=request.exchange,
-                    datetime=bar_start(moment, interval),
+                    datetime=bar_close(moment, interval),
                     interval=interval,
                     open_price=as_float(getattr(row, "open", None)),
                     volume=as_float(getattr(row, "volume", None)),
@@ -242,7 +239,7 @@ class XtDataFeed(DataFeed):
                 gateway_name=self.datafeed_name,
                 symbol=request.symbol,
                 exchange=request.exchange,
-                datetime=bar_start(moment, interval),
+                datetime=bar_close(moment, interval),
                 interval=interval,
                 volume=as_float(getattr(row, "volume", None)),
                 turnover=as_float(getattr(row, "amount", None)),

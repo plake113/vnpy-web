@@ -18,7 +18,8 @@
 - 交易所 / 周期码映射（``CFX`` / ``SHF`` / ``ZCE``…、``1min`` / ``60min`` / ``D``）；
 - 郑商所三位年份补全（``SR409`` → ``SR2409``）；
 - 分钟线单次 8000 行上限与「取本页最早时间再往前翻页」；
-- 源时间是 K 线**结束时间**，要回退一个周期（由 ``common.bar_start`` 统一处理）；
+- 源分钟时间是 K 线**收盘时刻**，原样保留；日线只有交易日日期，由 ``common.bar_close``
+  统一补成交易所本地 15:00；
 - 缺失字段（``amount`` / ``oi``）按 0 处理。
 """
 
@@ -39,7 +40,7 @@ from app.integrations.datafeeds.common import (
     INTERVAL_DELTA,
     RateLimiter,
     as_float,
-    bar_start,
+    bar_close,
     dedupe_bars,
     ensure_aware,
     parse_datetime,
@@ -201,7 +202,8 @@ class TushareDataFeed(DataFeed):
         assert interval is not None  # 调用方已校验
 
         time_column = "trade_date" if freq == "D" else "trade_time"
-        adjustment = INTERVAL_DELTA[interval]
+        # 翻页回退只用于避开已取到的最旧一行，不改变输出 bar 的时间语义。
+        page_backoff = INTERVAL_DELTA[interval]
 
         end = ensure_aware(request.end, self._tz) if request.end else datetime.now(self._tz)
         end_naive = end.replace(tzinfo=None)
@@ -230,7 +232,7 @@ class TushareDataFeed(DataFeed):
                 break
             seen_oldest = oldest
 
-            next_end = parse_datetime(oldest) - adjustment
+            next_end = parse_datetime(oldest) - page_backoff
             if next_end >= end_naive:
                 break
             end_naive = next_end
@@ -290,7 +292,7 @@ class TushareDataFeed(DataFeed):
         else:
             moment = parse_datetime(str(row.get("trade_time") or ""))
 
-        moment = ensure_aware(bar_start(moment, interval), self._tz)
+        moment = bar_close(ensure_aware(moment, self._tz), interval)
 
         return BarData(
             gateway_name=self.datafeed_name,

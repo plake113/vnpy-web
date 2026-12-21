@@ -39,7 +39,7 @@ vnpy/                            # 仓库根目录
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
 │   ├── schema.sql               # 当前数据库结构（唯一事实）
-│   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、行情库重建等）
+│   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局与时间迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
 │   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入
@@ -191,8 +191,12 @@ python -m app.cli.market_history sync --source tushare \
 约定：
 
 - **周期只有 1m / d**：小时线由 1m 聚合得到，入库链路不生成；`--interval 1h` 会被拒绝；
-- CSV 的 `datetime` 视为 K 线**开始时间**；TuShare / XT 的源时间是结束时间，适配器回退一个周期；
-- 适配器输出带时区的时间（默认 `Asia/Shanghai`），落盘统一转成 **UTC**，并按 UTC 日期分区；
+- **所有 K 线时间戳都是收盘时刻**（与策略契约 `Bar.ts` 一致，UTC aware 输出）；
+  CSV 的 `datetime` 直接按收盘时刻解释，日线需写完整时刻（例如 `15:00:00`）；
+  TuShare / XT 的分钟源时间原样保留，不再回退 1 分钟；日线只给交易日日期的，由适配器补成
+  交易所本地 `15:00`（当前 A 股为 `07:00 UTC`）；
+- 适配器输出带时区的时间（默认 `Asia/Shanghai`），落盘统一转成 **UTC**（naive UTC 墙钟），
+  delta 按收盘时刻的 UTC 日期分区；
 - **按天覆盖**：同一天重复导入会先删当天目录（行情不可变，重导即覆盖），
   所以一个交易日应一次导完；分批导同一天的后半段会覆盖前半段；
 - `sync` 不再有「按已入库水位续跑」：水位原来存在 PostgreSQL 概览查询里，行情链路离开 PG
@@ -211,10 +215,26 @@ DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta�
 ├── 1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线：带 mic 列，文件内按 (ts, symbol)
 ├── 1m/symbol_year/year=YYYY/bucket=XX/data.parquet # 分钟线第二份：文件内按 (symbol, ts)，桶键=代码前两位
 ├── 1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区（导入写这里）
-├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日 00:00 UTC
+├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日收盘（上海 15:00 = 07:00 UTC）
 ├── d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
-└── _meta/{schema.json, month=YYYY-MM.json}       # 行数与首末时间（概览读它）
+└── _meta/{schema.json, month=YYYY-MM.json, symbols.json} # 结构说明、行数与首末收盘时刻
 ```
+
+当前结构是 **`schema_version: 2`**：所有 `ts` 都是 UTC **收盘时刻**（naive UTC 墙钟存储，
+`MarketStore` 边界转 aware UTC 返回）。旧行情库是 v1「开始时刻」口径，新代码会直接拒绝，
+不会把旧数据当新口径读。v1 → v2 的一次性迁移（先完整备份 SHA-256 对账，再逐文件原地
+`os.replace`，支持断点续跑与全量逐行验证）：
+
+```bash
+cd backend
+python scripts/migrate_market_time.py prepare  --backup-root D:/data/market.v1-backup-20261218
+python scripts/migrate_market_time.py apply    --backup-root D:/data/market.v1-backup-20261218 --jobs 3
+python scripts/migrate_market_time.py finalize --backup-root D:/data/market.v1-backup-20261218
+python scripts/migrate_market_time.py verify   --backup-root D:/data/market.v1-backup-20261218 --jobs 3
+```
+
+迁移只做 `1m` 两份布局 + 日线 + 两类 `_delta` 的时间平移和 `_meta` 重建；详见
+[ADR-0004](docs/adr/0004-行情库ts统一为收盘时刻.md)。备份目录不自动删除，验收后再由维护者决定。
 
 **为什么两份布局**：同一份文件不可能同时对「按时间的横截面」和「按标的的时序」都快。
 `ts_major` 文件内按 `(ts, symbol)` 排，单日横截面只扫 5/10,140 个 row group（0.14 秒），
@@ -236,10 +256,14 @@ python -m app.cli.market_store merge --month 2026-09
 
 约定：
 
+- **K 线 `ts` 是收盘时刻**：v2 中分钟线是所在分钟的结束时刻，日线是交易日
+  `15:00 Asia/Shanghai`（等价 `07:00 UTC`）；`datetime` / `first_ts` / `last_ts` 与查询区间
+  全部按这个时刻理解；
 - **区间左闭右开**：`MarketStore.bars` 与 `/api/v1/market/bars` 的 `[start, end)` 一致，
   `end` 不含——右开才能让「按天 / 按月切片」不重不漏；
-- **时间全 UTC**：Parquet 的 `ts` 是 naive TIMESTAMP（UTC 墙钟），查询按 `TIMESTAMP` 比较；
-  换成 `TIMESTAMPTZ` 会让 DuckDB 逐行 cast，row group 裁剪失效（实测横截面 55 秒 → 0.05 秒）；
+- **物理存储全 UTC**：Parquet 的 `ts` 仍是 naive TIMESTAMP（UTC 墙钟），查询按 `TIMESTAMP`
+  比较；读出的 API / `BarData.datetime` 是 aware UTC。换成 `TIMESTAMPTZ` 会让 DuckDB 逐行
+  cast，row group 裁剪失效（实测横截面 55 秒 → 0.05 秒）；
 - **按月份挑文件**：先按时间区间算出候选月文件，再作为参数交给 `read_parquet`，
   不会为了过滤打开全部 273 个文件；
 - **合并**：先写 `.tmp` 再 `os.replace` 原子替换；去重键 `(mic, symbol, ts)`、delta 优先。

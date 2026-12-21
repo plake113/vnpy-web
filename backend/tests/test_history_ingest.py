@@ -60,8 +60,9 @@ def store(market_root: Path) -> Iterator[MarketStore]:
 
 
 def make_bar(
-    minute: int = 30,
+    minute: int = 31,
     *,
+    hour: int = 9,
     interval: Interval | None = None,
     gateway_name: str = "",
     tz: ZoneInfo = TZ,
@@ -70,7 +71,7 @@ def make_bar(
         gateway_name=gateway_name,
         symbol="rb2410",
         exchange=Exchange.XSGE,
-        datetime=datetime(2026, 11, 17, 9, minute, tzinfo=tz),
+        datetime=datetime(2026, 11, 17, hour, minute, tzinfo=tz),
         interval=interval,
         open_price=3500,
         high_price=3501,
@@ -103,7 +104,7 @@ async def test_ingest_writes_delta_and_keeps_utc(
     store: MarketStore,
     market_root: Path,
 ) -> None:
-    feed = StaticDataFeed([make_bar(30, interval=None, gateway_name="")])
+    feed = StaticDataFeed([make_bar(31, interval=None, gateway_name="")])
     service = HistoryIngestService(store)
 
     result = await service.ingest_bars(feed, make_request())
@@ -112,7 +113,7 @@ async def test_ingest_writes_delta_and_keeps_utc(
     assert result.interval is Interval.MINUTE
     parts = delta_parts(market_root)
     assert len(parts) == 1
-    # 09:30 上海时间 == 01:30 UTC，delta 按 UTC 日期分区
+    # 09:31 上海收盘 == 01:31 UTC，delta 按 UTC 日期分区
     assert parts[0].parent.name == "date=2026-11-17"
 
     # 合并后才在 ts_major 里可见：时间补成 UTC，周期与合约键正确
@@ -123,7 +124,7 @@ async def test_ingest_writes_delta_and_keeps_utc(
         datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
         datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
     )
-    assert [bar.datetime for bar in stored] == [datetime(2026, 11, 17, 1, 30, tzinfo=UTC)]
+    assert [bar.datetime for bar in stored] == [datetime(2026, 11, 17, 1, 31, tzinfo=UTC)]
     assert stored[0].interval is Interval.MINUTE
     assert stored[0].symbol == "rb2410"
     assert stored[0].exchange is Exchange.XSGE
@@ -135,7 +136,7 @@ async def test_reingest_same_day_overwrites(
     market_root: Path,
 ) -> None:
     """同一天重导：先删当天目录，delta 里仍只有一个 part，合并后行数不翻倍。"""
-    feed = StaticDataFeed([make_bar(30), make_bar(31)])
+    feed = StaticDataFeed([make_bar(31), make_bar(32)])
     service = HistoryIngestService(store)
 
     await service.ingest_bars(feed, make_request())
@@ -174,7 +175,7 @@ async def test_ingest_daily_writes_daily_layout(
     service = HistoryIngestService(store)
 
     result = await service.ingest_bars(
-        StaticDataFeed([make_bar(interval=None)]),
+        StaticDataFeed([make_bar(hour=15, minute=0, interval=None)]),
         make_request(interval=Interval.DAILY),
     )
 
@@ -186,16 +187,17 @@ async def test_ingest_daily_writes_daily_layout(
     stored = store.bars(
         "rb2410.XSGE",
         Interval.DAILY,
-        datetime(2026, 11, 17, tzinfo=UTC),
+        datetime(2026, 11, 17, 7, 0, tzinfo=UTC),
         datetime(2026, 11, 18, tzinfo=UTC),
     )
     assert len(stored) == 1
     assert stored[0].interval is Interval.DAILY
+    assert stored[0].datetime == datetime(2026, 11, 17, 7, 0, tzinfo=UTC)
 
 
 async def test_naive_bar_time_is_rejected(store: MarketStore, market_root: Path) -> None:
-    naive_bar = make_bar(30)
-    naive_bar.datetime = datetime(2026, 11, 17, 9, 30)
+    naive_bar = make_bar(31)
+    naive_bar.datetime = datetime(2026, 11, 17, 9, 31)
     service = HistoryIngestService(store)
 
     with pytest.raises(BadRequestError, match="无时区"):

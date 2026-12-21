@@ -115,7 +115,7 @@ def bar_row(
     )
 
 
-async def test_minute_bar_end_time_is_shifted_back(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_minute_bar_keeps_source_close_time(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_settings(monkeypatch)
     install_fake_xt(
         monkeypatch,
@@ -126,7 +126,7 @@ async def test_minute_bar_end_time_is_shifted_back(monkeypatch: pytest.MonkeyPat
     bars = await feed.query_bar_history(make_request())
 
     assert len(bars) == 1
-    assert bars[0].datetime == datetime(2026, 11, 17, 9, 30, tzinfo=TZ)
+    assert bars[0].datetime == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
     assert bars[0].gateway_name == "XT"
 
 
@@ -145,7 +145,7 @@ async def test_incomplete_daily_bar_is_filtered(monkeypatch: pytest.MonkeyPatch)
     bars = await feed.query_bar_history(make_request(interval=Interval.DAILY))
 
     assert len(bars) == 1
-    assert bars[0].datetime.date().isoformat() == "2026-11-16"
+    assert bars[0].datetime == datetime(2026, 11, 16, 15, 0, tzinfo=TZ)
 
 
 async def test_stock_auction_bar_is_merged_into_first_bar(
@@ -181,6 +181,7 @@ async def test_stock_auction_bar_is_merged_into_first_bar(
 
     assert len(bars) == 1
     bar = bars[0]
+    assert bar.datetime == datetime(2026, 11, 17, 9, 30, tzinfo=TZ)
     assert bar.open_price == 100
     assert bar.high_price == 102
     assert bar.low_price == 100

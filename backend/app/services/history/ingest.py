@@ -3,8 +3,8 @@
 职责边界（与 vnpy 的差异）：原 ``vnpy_*`` 包只负责「查询并返回列表」，
 落库由调用方另行完成；Web 版把「查询 → 校验 → 幂等落盘」收成一个 service：
 
-- **校验适配器契约**：时间必须 aware、K 线必须带周期、``gateway_name`` 为空时
-  用数据源名补齐。校验失败说明适配器有 bug，直接抛 ``BadRequestError``，
+- **校验适配器契约**：时间必须 aware 且是 bar 的**收盘时刻**、K 线必须带周期、
+  ``gateway_name`` 为空时用数据源名补齐。校验失败说明适配器有 bug，直接抛 ``BadRequestError``，
   不会把坏数据写进行情库；
 - **只写 delta，不碰 PostgreSQL**：行情链路的唯一出口是
   :meth:`app.services.market_store.MarketStore.append_delta`。标的元数据（
@@ -73,7 +73,8 @@ class HistoryIngestService:
     # ------------------------------------------------------------------ 单批导入
 
     async def ingest_bars(self, datafeed: DataFeed, request: HistoryRequest) -> IngestResult:
-        """查询并写入一个合约的 K 线批次（落到 ``_delta/{1m|d}/date=.../``）。
+        """查询并写入一个合约的 K 线批次（``bar.datetime`` 为 aware 收盘时刻，
+        落到 ``_delta/{1m|d}/date=.../``）。
 
         :raises BadRequestError: 请求周期非法 / 没有对应布局、请求时间不是 aware、
             或适配器返回了无时区 / 周期不符的数据

@@ -3,8 +3,8 @@
 K 线 / 概览是只读查询，数据来自 Parquet 行情库（``MarketStore``，经
 ``MarketQueryService`` 转成 HTTP 契约）；订阅 / 退订走 ``MarketDataService``，指令转发
 给网关端口，网关按批回调 tick（实时推送通道另行落地）。
-时间参数要求带时区（UTC ISO），区间是 **``[start, end)``**——右开才能让按天 / 按月
-切片不重不漏。
+时间戳都是 **收盘时刻**；时间参数要求带时区（UTC ISO），区间是 **``[start, end)``**——
+右开才能让按天 / 按月切片不重不漏。
 """
 
 from __future__ import annotations
@@ -36,8 +36,8 @@ async def list_bars(
     pagination: MarketPaginationDep,
     instrument_key: Annotated[str, Query(min_length=1, max_length=128, description="合约键")],
     interval: Annotated[Interval, Query(description="K 线周期（行情库只有 1m / d）")],
-    start: Annotated[datetime, Query(description="起始时间（UTC，含）")],
-    end: Annotated[datetime, Query(description="结束时间（UTC，不含）")],
+    start: Annotated[datetime, Query(description="起始收盘时刻（UTC，含）")],
+    end: Annotated[datetime, Query(description="结束收盘时刻（UTC，不含）")],
 ) -> Page[BarRead]:
     return await service.list_bars(
         instrument_key=instrument_key,

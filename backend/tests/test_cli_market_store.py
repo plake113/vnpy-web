@@ -53,18 +53,18 @@ def test_merge_dry_run_reports_plan(
     write_minute_month(
         root,
         "2004-01",
-        [minute_row("XSHG", "600000", datetime(2004, 1, 5, 1, 30), 10.0)],
+        [minute_row("XSHG", "600000", datetime(2004, 1, 5, 1, 31), 10.0)],
     )
     write_month_meta(
         root,
         "2004-01",
         rows=1,
-        first_ts=datetime(2004, 1, 5, 1, 30),
-        last_ts=datetime(2004, 1, 5, 1, 30),
+        first_ts=datetime(2004, 1, 5, 1, 31),
+        last_ts=datetime(2004, 1, 5, 1, 31),
     )
 
     store = MarketStore(root)
-    row = _bar(datetime(2004, 1, 6, 1, 30, tzinfo=UTC))
+    row = _bar(datetime(2004, 1, 6, 1, 31, tzinfo=UTC))
     assert store.append_delta([row], interval=Interval.MINUTE) == 1
 
     exit_code = cli.main(["merge", "--month", "2004-01", "--dry-run", "--market-root", str(root)])

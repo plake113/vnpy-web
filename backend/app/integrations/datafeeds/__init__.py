@@ -11,7 +11,7 @@ SDK 一律懒加载，未安装对应依赖时只在实例化后的 ``init`` 阶
 ``DataFeedUnavailableError``，不影响应用启动与测试。
 
 一次性批量导入（如券商导出的历史文件）**不放在这里**：那类任务只跑一次、
-不提供运行时查询，写成独立脚本即可（数据集重建见 ``backend/scripts/rebuild_store.py``）。
+不提供运行时查询，写成独立脚本即可（结构 / 布局维护见 ``backend/scripts/``）。
 行情落盘统一走 ``app/services/market_store.py`` 的 Parquet 行情库。
 """
 

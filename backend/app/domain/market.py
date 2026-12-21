@@ -8,9 +8,10 @@
 - ``vt_symbol`` 改为 :attr:`~app.domain.base.InstrumentKeyMixin.instrument_key` 只读派生属性
   （键名统一为 ``*_key``）；
 - 去掉 ``__post_init__`` 里的动态属性赋值，字段全部由 dataclass 声明，便于静态检查；
-- 时间字段与原版一致：网关给出交易所本地墙钟时间（naive）。补时区不在领域层做，
+- 时间字段的形状与原版一致：网关给出交易所本地墙钟时间（naive）。补时区不在领域层做，
   由 :class:`~app.services.trading.runtime.TradingRuntime` 在 sink 入口补成 UTC aware
-  （MIGRATION §4.5「出网关时转换」），领域对象因此不依赖配置；
+  （MIGRATION §4.5「出网关时转换」），领域对象因此不依赖配置；历史 K 线的
+  ``datetime`` 统一表示**收盘时刻**（策略契约的 ``Bar.ts``），Tick 则是快照时刻；
 - 字段名、默认值、精度（``float``）保持不变，网关适配层不需要额外映射。
 
 ``TickData`` 的 5 档买卖盘用平铺字段表达（与 vnpy 一致）；如后续需要统一遍历，
@@ -94,6 +95,7 @@ class BarData(InstrumentKeyMixin, BaseData):
     """某个周期的 K 线（烛台）数据。
 
     :param interval: K 线周期；历史查询结果里通常由请求带入，聚合场景下可留空
+    :param datetime: K 线**收盘时刻**；历史数据源返回时必须带时区
     """
 
     symbol: str

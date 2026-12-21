@@ -29,8 +29,8 @@ from tests.market_seed import (
 #: 微型数据集的标的：(MIC, symbol)。
 MICRO = (("XSHG", "600000"), ("XSHE", "000001"))
 
-#: 一天里的三个分钟点（A 股连续竞价的开始附近）。
-MINUTES = (30, 31, 32)
+#: 一天里的三个分钟收盘点（09:31 / 09:32 / 09:33 上海 = 01:31..01:33 UTC）。
+MINUTES = (31, 32, 33)
 
 
 def moment(day: int, minute: int = 0) -> datetime:
@@ -44,12 +44,18 @@ def utc(day: int, minute: int = 0) -> datetime:
 
 
 def midnight(day: int) -> datetime:
+    """UTC 日界（只当作查询边界用）。"""
     return datetime(2024, 1, day, tzinfo=UTC)
 
 
-def day_start(day: int) -> datetime:
-    """日线的 ``ts``：交易日 00:00 UTC（naive 墙钟，与 Parquet 的 TIMESTAMP 同口径）。"""
-    return datetime(2024, 1, day)
+def day_close(day: int) -> datetime:
+    """v2 日线 ``ts``：交易日 15:00 上海 = 07:00 UTC（naive 墙钟）。"""
+    return datetime(2024, 1, day, 7, 0)
+
+
+def day_close_utc(day: int) -> datetime:
+    """同一收盘时刻的 aware UTC 表示（查询参数 / 返回值口径）。"""
+    return datetime(2024, 1, day, 7, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -65,16 +71,16 @@ def store(market_root: Path) -> Iterator[MarketStore]:
     write_daily(
         market_root,
         [
-            ("XSHG", "600000", day_start(2), 10.0, 10.1, 9.9, 10.05, 300, 3000.0, 3),
-            ("XSHG", "600000", day_start(3), 10.1, 10.2, 10.0, 10.15, 310, 3100.0, 3),
+            ("XSHG", "600000", day_close(2), 10.0, 10.1, 9.9, 10.05, 300, 3000.0, 3),
+            ("XSHG", "600000", day_close(3), 10.1, 10.2, 10.0, 10.15, 310, 3100.0, 3),
         ],
     )
     write_month_meta(
         market_root,
         "2024-01",
         rows=len(rows),
-        first_ts=moment(2, 30),
-        last_ts=moment(3, 32),
+        first_ts=moment(2, 31),
+        last_ts=moment(3, 33),
         size_bytes=1024,
     )
 
@@ -86,10 +92,10 @@ def store(market_root: Path) -> Iterator[MarketStore]:
 
 
 def delta_bars() -> list[BarData]:
-    """两根待合并的 K 线：01:30 覆盖已有值，01:33 是新增。"""
+    """两根待合并的 K 线：01:31 覆盖已有值，01:34 是新增。"""
     return [
-        _bar(30, 99.0),
-        _bar(33, 100.0),
+        _bar(31, 99.0),
+        _bar(34, 100.0),
     ]
 
 
@@ -124,13 +130,13 @@ def test_bars_returns_utc_series(store: MarketStore) -> None:
     bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(4))
 
     assert len(bars) == len(MINUTES) * 2
-    assert [round(bar.close_price, 3) for bar in bars[:3]] == [10.3, 10.31, 10.32]
+    assert [round(bar.close_price, 3) for bar in bars[:3]] == [10.31, 10.32, 10.33]
     first = bars[0]
     assert first.instrument_key == "600000.XSHG"
     assert first.symbol == "600000"
     assert first.exchange is Exchange.XSHG
     assert first.interval is Interval.MINUTE
-    assert first.datetime == utc(2, 30)
+    assert first.datetime == utc(2, 31)
     assert first.datetime.tzinfo is UTC
     # 行情库没有网关名与持仓量
     assert first.gateway_name == ""
@@ -139,22 +145,22 @@ def test_bars_returns_utc_series(store: MarketStore) -> None:
 
 def test_bars_range_is_half_open(store: MarketStore) -> None:
     """``[start, end)``：结束时间那一根不算，区间不重不漏。"""
-    bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2, 30), utc(2, 31))
+    bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2, 31), utc(2, 32))
 
-    assert [bar.datetime for bar in bars] == [utc(2, 30)]
+    assert [bar.datetime for bar in bars] == [utc(2, 31)]
     assert store.bars("600000.XSHG", Interval.MINUTE, utc(5), utc(4)) == []
 
 
 def test_bars_limit_keeps_ascending_order(store: MarketStore) -> None:
     bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(4), limit=2)
 
-    assert [bar.datetime for bar in bars] == [utc(2, 30), utc(2, 31)]
+    assert [bar.datetime for bar in bars] == [utc(2, 31), utc(2, 32)]
 
 
 def test_bars_daily_reads_single_file(store: MarketStore) -> None:
     bars = store.bars("600000.XSHG", Interval.DAILY, midnight(1), midnight(5))
 
-    assert [bar.datetime for bar in bars] == [midnight(2), midnight(3)]
+    assert [bar.datetime for bar in bars] == [day_close_utc(2), day_close_utc(3)]
     assert [bar.interval for bar in bars] == [Interval.DAILY, Interval.DAILY]
     assert bars[1].close_price == 10.15
     assert bars[1].turnover == 3100.0
@@ -184,24 +190,24 @@ def test_bars_rejects_interval_without_layout(store: MarketStore) -> None:
 
 
 def test_cross_section_spans_exchanges(store: MarketStore) -> None:
-    bars = store.cross_section(utc(2, 30))
+    bars = store.cross_section(utc(2, 31))
 
     assert [bar.instrument_key for bar in bars] == ["000001.XSHE", "600000.XSHG"]
-    assert all(bar.datetime == utc(2, 30) for bar in bars)
+    assert all(bar.datetime == utc(2, 31) for bar in bars)
     assert all(bar.interval is Interval.MINUTE for bar in bars)
 
 
 def test_cross_section_limit(store: MarketStore) -> None:
-    assert len(store.cross_section(utc(2, 30), limit=1)) == 1
+    assert len(store.cross_section(utc(2, 31), limit=1)) == 1
 
 
 def test_cross_section_off_grid_is_empty(store: MarketStore) -> None:
     """没有那一分钟的数据：返回空列表（不返回邻近的分钟）。"""
-    assert store.cross_section(utc(2, 33)) == []
+    assert store.cross_section(utc(2, 34)) == []
 
 
 def test_cross_section_daily(store: MarketStore) -> None:
-    bars = store.cross_section(midnight(2), interval=Interval.DAILY)
+    bars = store.cross_section(day_close_utc(2), interval=Interval.DAILY)
 
     assert [bar.instrument_key for bar in bars] == ["600000.XSHG"]
     assert bars[0].interval is Interval.DAILY
@@ -216,13 +222,13 @@ def test_overview_reads_meta(store: MarketStore) -> None:
     months = [item for item in items if item.month != "d"]
     assert [item.month for item in months] == ["2024-01"]
     assert months[0].rows == len(MICRO) * 2 * len(MINUTES)
-    assert months[0].first_ts == utc(2, 30)
-    assert months[0].last_ts == utc(3, 32)
+    assert months[0].first_ts == utc(2, 31)
+    assert months[0].last_ts == utc(3, 33)
 
     daily = next(item for item in items if item.month == "d")
     assert daily.rows == 2
-    assert daily.first_ts == midnight(2)
-    assert daily.last_ts == midnight(3)
+    assert daily.first_ts == day_close_utc(2)
+    assert daily.last_ts == day_close_utc(3)
 
 
 def test_overview_without_meta_or_daily(tmp_path: Path) -> None:
@@ -280,7 +286,7 @@ def test_merge_dry_run_reports_without_writing(
     assert report.dry_run is True
     assert report.target == target
     assert report.delta_rows == 2
-    # 12 根已有（2 个标的 × 2 天 × 3 根）+ 1 根新增（01:30 被 delta 覆盖，不增行）
+    # 12 根已有（2 个标的 × 2 天 × 3 根）+ 1 根新增（01:31 被 delta 覆盖，不增行）
     assert report.merged_rows == 13
     assert target.read_bytes() == before
     assert len(delta_parts(market_root)) == 1
@@ -300,7 +306,7 @@ def test_merge_applies_delta_and_is_idempotent(
     assert not list(target.parent.glob("*.tmp")), "合并必须走 .tmp + os.replace，不留半成品"
 
     bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
-    assert [round(bar.close_price, 2) for bar in bars] == [99.0, 10.31, 10.32, 100.0]
+    assert [round(bar.close_price, 2) for bar in bars] == [99.0, 10.32, 10.33, 100.0]
 
     # delta 保留（合并幂等），再跑一次结果不变
     assert store.merge("2024-01").merged_rows == 13
@@ -319,9 +325,9 @@ def test_merge_without_delta_does_not_create_target(
 
 
 def test_merge_daily_target(store: MarketStore, market_root: Path) -> None:
-    daily_bar = _bar(30, 55.0)
+    daily_bar = _bar(31, 55.0)
     daily_bar.interval = Interval.DAILY
-    daily_bar.datetime = midnight(2)
+    daily_bar.datetime = day_close_utc(2)
     store.append_delta([daily_bar], interval=Interval.DAILY)
 
     report = store.merge("d")
@@ -364,8 +370,8 @@ def test_count_bars_and_offset(store: MarketStore) -> None:
 
     page = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(4), limit=2, offset=1)
     assert len(page) == 2
-    # offset=1 时第一根应当是全天第二根（分钟 31）
-    assert page[0].datetime == utc(2, 31)
+    # offset=1 时第一根应当是全天第二根（分钟 32 收盘）
+    assert page[0].datetime == utc(2, 32)
     # 空区间与越界 offset 都返回空
     assert store.count_bars("600000.XSHG", Interval.MINUTE, utc(4), utc(4)) == 0
     assert store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(4), limit=10, offset=99) == []
@@ -382,7 +388,7 @@ def _write_months(root: Path, months: tuple[str, ...]) -> list[datetime]:
     moments: list[datetime] = []
     for month in months:
         month_number = int(month.split("-")[1])
-        when = datetime(2024, month_number, 2, 1, 30)
+        when = datetime(2024, month_number, 2, 1, 31)
         write_minute_month(root, month, [minute_row("XSHG", "600000", when, 10.0)])
         write_month_meta(root, month, rows=1, first_ts=when, last_ts=when)
         moments.append(when)

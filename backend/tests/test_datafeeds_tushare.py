@@ -1,7 +1,7 @@
 """TuShare 数据源适配器测试：不联网，用假 SDK 验证映射、分页、清洗与错误。
 
 重点不是"能否调通 TuShare"，而是把源特有知识（周期码、郑商所年份补全、
-8000 行分页、结束时间回退一个周期）钉死在测试里，换真凭证时行为不变。
+8000 行分页）和 K 线收盘时刻口径钉死在测试里，换真凭证时行为不变。
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ async def test_missing_token_raises_config_error(monkeypatch: pytest.MonkeyPatch
         await feed.init()
 
 
-async def test_minute_bar_end_time_is_shifted_back(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_minute_bar_keeps_source_close_time(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_tushare(
         monkeypatch,
         [[{
@@ -113,14 +113,14 @@ async def test_minute_bar_end_time_is_shifted_back(monkeypatch: pytest.MonkeyPat
     bars = await feed.query_bar_history(make_request())
 
     assert len(bars) == 1
-    assert bars[0].datetime == datetime(2026, 11, 17, 9, 30, tzinfo=TZ)
+    assert bars[0].datetime == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
     # 缺失字段按 0 处理
     assert bars[0].turnover == 0
     assert bars[0].open_interest == 0
     assert bars[0].gateway_name == "TUSHARE"
 
 
-async def test_daily_bar_keeps_trade_date(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_daily_bar_uses_local_1500_close(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_tushare(
         monkeypatch,
         [[{
@@ -138,7 +138,7 @@ async def test_daily_bar_keeps_trade_date(monkeypatch: pytest.MonkeyPatch) -> No
 
     bars = await feed.query_bar_history(make_request(interval=Interval.DAILY))
 
-    assert bars[0].datetime == datetime(2026, 11, 17, tzinfo=TZ)
+    assert bars[0].datetime == datetime(2026, 11, 17, 15, 0, tzinfo=TZ)
 
 
 async def test_rows_without_open_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -154,7 +154,7 @@ async def test_rows_without_open_are_dropped(monkeypatch: pytest.MonkeyPatch) ->
     bars = await feed.query_bar_history(make_request())
 
     assert len(bars) == 1
-    assert bars[0].datetime.minute == 31
+    assert bars[0].datetime.minute == 32
 
 
 async def test_pagination_walks_back_from_oldest_row(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,8 +175,8 @@ async def test_pagination_walks_back_from_oldest_row(monkeypatch: pytest.MonkeyP
 
     assert len(calls) == 2
     assert calls[1]["end_date"] == "2026-11-17 09:30:00"
-    # 09:15 是源数据的结束时间，转成开始时间后是 09:14
-    assert [bar.datetime.minute for bar in bars] == [14, 30, 31]
+    # 翻页回退一个周期只用于避开已取到的 09:31，不把源收盘时刻减 1 分钟
+    assert [bar.datetime.minute for bar in bars] == [15, 31, 32]
 
 
 async def test_unsupported_interval_raises() -> None:

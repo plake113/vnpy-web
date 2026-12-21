@@ -13,8 +13,8 @@ from app.domain.enums import Interval
 from app.services.market_store import MarketStore
 
 BAR_CSV = """datetime,symbol,exchange,open,high,low,close,volume,interval
-2026-11-17 09:30:00,rb2410,XSGE,3500,3501,3499,3500.5,10,1m
-2026-11-17 09:31:00,rb2410,XSGE,3500.5,3502,3500,3501,8,1m
+2026-11-17 09:31:00,rb2410,XSGE,3500,3501,3499,3500.5,10,1m
+2026-11-17 09:32:00,rb2410,XSGE,3500.5,3502,3500,3501,8,1m
 """
 
 
@@ -93,6 +93,11 @@ async def test_import_csv_writes_delta(market_root: Path, tmp_path: Path) -> Non
         store.close()
 
     assert [bar.close_price for bar in stored] == [3500.5, 3501.0]
+    # CSV 的 datetime 是收盘时刻：09:31 上海 → 01:31 UTC，不再回退 1 分钟
+    assert [bar.datetime for bar in stored] == [
+        datetime(2026, 11, 17, 1, 31, tzinfo=UTC),
+        datetime(2026, 11, 17, 1, 32, tzinfo=UTC),
+    ]
 
 
 async def test_import_csv_tick_is_rejected(market_root: Path, tmp_path: Path) -> None:

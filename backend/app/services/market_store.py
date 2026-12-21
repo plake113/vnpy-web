@@ -1,4 +1,4 @@
-﻿"""行情库（Parquet + DuckDB）的唯一入口：读历史、写增量、合并。
+"""行情库（Parquet + DuckDB）的唯一入口：读历史、写增量、合并。
 
 **为什么不再用 PostgreSQL 存行情**：1 分钟全历史是 48 亿行 / 50 GB 量级，按月分区的
 ``bars`` 只能靠逐行 ``INSERT`` / ``COPY`` 维护 B-tree，查询还得扫宽表；同样的数据放
@@ -10,15 +10,20 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 
     {root}/1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线，文件内按 (ts, symbol)
     {root}/1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区，待 merge 并回 ts_major
-    {root}/d/ts_major/data.parquet                       # 日线单文件，ts 为交易日 00:00 UTC
+    {root}/d/ts_major/data.parquet                       # 日线单文件，ts 为交易日收盘时刻
     {root}/d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
     {root}/_meta/{schema.json, month=YYYY-MM.json}       # 数据集自带的行数 / 时间范围
 
 约定：
 
-- **时间全 UTC**：Parquet 的 ``ts`` 列是 naive TIMESTAMP，语义是 UTC 墙钟。查询时把
-  aware 时间转成 naive UTC 再比较——用 ``TIMESTAMPTZ`` 会让 DuckDB 逐行 cast，
-  row group 统计裁剪直接失效（实测一分钟横截面 55 秒 → 0.05 秒）；
+- **K 线时间戳是收盘时刻**（schema_version 2）：所有 bar 的 ``ts`` 与策略契约的
+  ``Bar.ts`` 同一语义——已收盘 K 线可用的时刻。分钟线是所在分钟的结束时刻（源时刻
+  不再回退 1 分钟）；日线是交易日收盘时刻，当前库内 A 股统一为 ``15:00 Asia/Shanghai``
+  （等价于 ``07:00 UTC``）。查询参数也按收盘时刻理解；
+- **落盘全 UTC，边界返回 aware**：Parquet 的 ``ts`` 列仍是 naive TIMESTAMP，语义是
+  UTC 墙钟。读取时在边界补 UTC 时区（:func:`_parse_meta_ts`），写入前要求 aware 并归一到
+  UTC。查询时把 aware 时间转成 naive UTC 再比较——用 ``TIMESTAMPTZ`` 会让 DuckDB 逐行
+  cast，row group 统计裁剪直接失效（实测一分钟横截面 55 秒 → 0.05 秒）；
 - **区间半开**：``[start, end)``。左闭右开才让「按天 / 按月切片」不重不漏，
   ``/api/v1/market/bars`` 的 ``end`` 因此是**不含**的（见 README）；
 - **按月份挑文件**：不把 ``year=*`` 全量交给 DuckDB 再 ``WHERE`` 过滤——那样它仍会打开
@@ -59,9 +64,12 @@ from app.domain.symbols import parse_instrument_key
 from app.models.market_data import InstrumentRecord
 from app.utils.timezone import to_utc
 
-__all__ = ["BarOverview", "MarketStore", "MergeReport"]
+__all__ = ["MARKET_SCHEMA_VERSION", "BarOverview", "MarketStore", "MergeReport"]
 
 logger = logging.getLogger(__name__)
+
+#: 当前代码只读写这个版本的行情库。旧口径（K 线时间戳为开始时间）是 v1，已迁移为 v2。
+MARKET_SCHEMA_VERSION = 2
 
 #: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``。
 _MINUTE_COLUMNS: tuple[str, ...] = (
@@ -151,6 +159,7 @@ class MarketStore:
         timeout_s: float = 5.0,
     ) -> None:
         self._root = Path(market_root)
+        self._require_schema_version()
         self._timeout_s = timeout_s
         self._lock = threading.RLock()  # 可重入：merge 内部会调用同样取锁的 _query
         self._memory_limit = memory_limit
@@ -174,6 +183,25 @@ class MarketStore:
         with self._lock:
             self._conn.close()
 
+    def _require_schema_version(self) -> None:
+        """有结构说明时拒绝旧口径数据；空目录 / 只造了片段的新测试库仍可使用。"""
+        schema_path = self._root / "_meta" / "schema.json"
+        if not schema_path.is_file():
+            return
+
+        try:
+            payload = json.loads(schema_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"行情库结构说明无法读取：{schema_path}（{exc}）") from exc
+
+        version = payload.get("schema_version")
+        if version != MARKET_SCHEMA_VERSION:
+            raise ValueError(
+                f"行情库 schema_version={version!r}，当前代码只支持 "
+                f"v{MARKET_SCHEMA_VERSION}（bar ts 为 UTC 收盘时刻）。"
+                "请先运行 scripts/migrate_market_time.py 完成迁移并重建 _meta。"
+            )
+
     # ------------------------------------------------------------------ 读：K 线
 
     def bars(
@@ -186,7 +214,7 @@ class MarketStore:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[BarData]:
-        """查单个标的的 K 线，区间 **``[start, end)``**，按时间升序。
+        """查单个标的的 K 线，区间 **``[start, end)``**，按收盘时刻升序。
 
         :param instrument_key: 合约键，例如 ``rb2410.XSGE``
         :param interval: ``Interval.MINUTE``（读 ``1m/ts_major``）或
@@ -289,10 +317,10 @@ class MarketStore:
         interval: Interval = Interval.MINUTE,
         limit: int | None = None,
     ) -> list[BarData]:
-        """某一时刻的**全市场**横截面（跨 mic），按 ``symbol`` 升序。
+        """某一收盘时刻的**全市场**横截面（跨 mic），按 ``symbol`` 升序。
 
-        分钟线的 ``moment`` 必须是整分钟（``ts`` 精确比较）；日线取交易日
-        ``00:00 UTC``。区间外 / 非交易时点返回空列表。
+        分钟线的 ``moment`` 是整分钟的收盘时刻（``ts`` 精确比较）；日线取该交易日的
+        收盘时刻（当前 A 股库为 ``07:00 UTC``）。区间外 / 非交易时点返回空列表。
 
         :raises ValueError: 时间不是 aware、周期没有对应布局
         """
@@ -377,9 +405,10 @@ class MarketStore:
     def append_delta(self, rows: Sequence[BarData], *, interval: Interval) -> int:
         """把一批 K 线写进 ``_delta/{1m|d}/date=YYYY-MM-DD/``，返回写入行数。
 
-        **按数据日期分区**：一批数据可能跨天，按 ``ts`` 的 UTC 日期分组，每天一个目录、
-        一个 part 文件。**同一天重复导入先删当天目录**（幂等）：行情是不可变数据，
-        重导同一天视为覆盖，不做逐行去重。
+        ``bar.datetime`` 必须是该 bar 的 aware **收盘时刻**。**按数据日期分区**：一批数据
+        可能跨天，按收盘时刻的 UTC 日期分组，每天一个目录、一个 part 文件。
+        **同一天重复导入先删当天目录**（幂等）：行情是不可变数据，重导同一天视为覆盖，
+        不做逐行去重。
 
         :returns: 写入文件的**总行数**（等于 ``len(rows)``）
         :raises ValueError: 周期没有对应布局、K 线没带周期 / 周期不符、时间不是 aware
@@ -416,8 +445,8 @@ class MarketStore:
           ``1m/ts_major/year=YYYY/month=MM/data.parquet``；
         - ``month="d"``：合并 ``d/_delta`` 的全部 part 到 ``d/ts_major/data.parquet``。
 
-        去重键是 ``(mic, symbol, ts)``，delta 优先（新数据覆盖旧值），输出按
-        ``(ts, symbol)`` 排序——与 ``ts_major`` 的布局约定一致。**先写 ``.tmp`` 再
+        去重键是 ``(mic, symbol, ts)``（``ts`` 为 UTC 收盘时刻），delta 优先（新数据覆盖
+        旧值），输出按 ``(ts, symbol)`` 排序——与 ``ts_major`` 的布局约定一致。**先写 ``.tmp`` 再
         ``os.replace``**，读者要么看到旧文件、要么看到新文件，不会看到半成品。
 
         ``dry_run=True`` 只计算并返回 :class:`MergeReport`，不落盘。

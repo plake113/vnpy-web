@@ -5,6 +5,7 @@
 
 - ``build_meta.py``：重算行情库的 ``_meta``（结构说明 + 逐月统计 + 可选标的索引）；
 - ``build_symbol_layout.py``：建 ``1m/symbol_year`` 分桶布局（单标的长历史查询用）；
+- ``migrate_market_time.py``：一次性 v1 → v2 时间口径迁移（备份对账、逐文件重写、全量验证）；
 - ``sync_instruments.py`` / ``sync_names_tencent.py``：证券主数据（``instruments``）补录。
 
 注意：建库入口不在这里——``app/cli/db.py`` 是部署启动链路的一部分；
