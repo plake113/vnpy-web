@@ -42,10 +42,15 @@ class SpecFieldSource(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class InstrumentMetadata:
-    """从 ``instruments`` 元数据提取的、与交易规格相关的字段子集。"""
+    """从 ``instruments`` 元数据提取的字段子集。
+
+    ``tick_size`` / ``lot_size`` 参与交易规格组装；``currency`` 不参与规格，
+    仅用于运行 manifest 记录币种（缺省时可按交易所 MIC 推导）。
+    """
 
     tick_size: Decimal | None = None
     lot_size: int | None = None
+    currency: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +148,14 @@ def assemble_instrument_spec(
         _require_decimal(meta_tick, "metadata.tick_size", strictly_positive=True)
     if meta_lot is not None:
         _require_positive_int(meta_lot, "metadata.lot_size")
+    if (
+        metadata is not None
+        and metadata.currency is not None
+        and (not isinstance(metadata.currency, str) or not metadata.currency.strip())
+    ):
+        raise ValueError(
+            f"metadata.currency 必须是非空字符串：{metadata.currency!r}"
+        )
     if preset.price_tick is not None:
         _require_decimal(
             preset.price_tick, "preset.price_tick", strictly_positive=True
@@ -235,6 +248,10 @@ async def load_instrument_spec(
     metadata = (
         None
         if record is None
-        else InstrumentMetadata(tick_size=record.tick_size, lot_size=record.lot_size)
+        else InstrumentMetadata(
+            tick_size=record.tick_size,
+            lot_size=record.lot_size,
+            currency=record.currency,
+        )
     )
     return assemble_instrument_spec(instrument_key, preset, metadata=metadata)

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -30,16 +31,17 @@ from app.domain.backtest import (
     run_backtest,
 )
 from app.domain.environment import AlwaysTradable, BacktestEnvironment, InstrumentSpec
-from app.domain.strategy import ExecutionRecord, Policy
+from app.domain.strategy import Bar, ExecutionRecord, Policy
 from app.domain.symbols import parse_instrument_key
 from app.services.backtest.daily_range import load_validated_daily_input
+from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 from app.services.backtest.spec import (
     InstrumentMetadata,
     InstrumentSpecPreset,
     InstrumentSpecSources,
     assemble_instrument_spec,
 )
-from app.services.market_store import MarketStore
+from app.services.market_store import MARKET_SCHEMA_VERSION, MarketStore
 
 __all__ = [
     "ALWAYS_TRADABLE_NAME",
@@ -179,12 +181,24 @@ class RunContext:
     spec_sources: InstrumentSpecSources
     tradability_name: str
     tradability_version: str
+    market_schema_version: int
+    data_snapshot_id: str
 
     def __post_init__(self) -> None:
         sessions = tuple(self.sessions)
         if not sessions:
             raise ValueError("sessions 不能为空")
         object.__setattr__(self, "sessions", sessions)
+        if (
+            isinstance(self.market_schema_version, bool)
+            or not isinstance(self.market_schema_version, int)
+            or self.market_schema_version <= 0
+        ):
+            raise ValueError(
+                "market_schema_version 必须是正整数："
+                f"{self.market_schema_version!r}"
+            )
+        _require_non_empty_str(self.data_snapshot_id, "data_snapshot_id")
 
     @property
     def first_session(self) -> datetime:
@@ -233,6 +247,39 @@ class RunResult:
     def trades(self) -> tuple[ClosedTrade, ...]:
         """逐笔平仓交易明细。"""
         return self.backtest_result.trades
+
+
+_DATA_SNAPSHOT_PREFIX = b"vnpy-web:backtest-daily-data-snapshot:v1\n"
+
+
+def _compute_data_snapshot_id(
+    instrument_key: str,
+    sessions: tuple[datetime, ...],
+    bars: tuple[Bar, ...],
+) -> str:
+    """对本次运行实际消费的参考日历会话与适配后日线计算确定性内容摘要。"""
+    digest = hashlib.sha256()
+    digest.update(_DATA_SNAPSHOT_PREFIX)
+    digest.update(instrument_key.encode("utf-8"))
+    for moment in sessions:
+        digest.update(b"\nsession:")
+        digest.update(format_utc_datetime(moment, name="session").encode("utf-8"))
+    for bar in bars:
+        digest.update(b"\nbar:")
+        digest.update(format_utc_datetime(bar.ts, name="bar.ts").encode("utf-8"))
+        for label, value in (
+            ("open", bar.open),
+            ("high", bar.high),
+            ("low", bar.low),
+            ("close", bar.close),
+            ("volume", bar.volume),
+            ("amount", bar.amount),
+        ):
+            digest.update(b",")
+            digest.update(
+                canonical_decimal(value, name=f"bar.{label}").encode("utf-8")
+            )
+    return f"sha256:{digest.hexdigest()}"
 
 
 def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
@@ -288,5 +335,9 @@ def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
         spec_sources=resolved_spec.sources,
         tradability_name=ALWAYS_TRADABLE_NAME,
         tradability_version=ALWAYS_TRADABLE_VERSION,
+        market_schema_version=MARKET_SCHEMA_VERSION,
+        data_snapshot_id=_compute_data_snapshot_id(
+            run_input.instrument_key, validated.sessions, validated.bars
+        ),
     )
     return RunResult(context=context, backtest_result=backtest_result)
