@@ -1,4 +1,4 @@
-"""指标容器与已平仓交易基础统计（issue #52）。
+"""指标容器与已平仓交易统计（issue #52、#53）。
 
 统一口径契约：``metrics.json`` 的指标内容只从结果包中已落盘的记录派生——
 本模块接收与 ``trades.jsonl`` 文件行一致的 JSON 记录字典（十进制字段为规范字符串），
@@ -13,13 +13,21 @@
 - 计数使用 JSON 整数；
 - 非整除的派生值与比率统一以 ``ROUND_HALF_UP`` 保留 10 位小数；原始账本保持主体。
 
-首批交付 A 组与基础交易口径（全部平仓交易，净盈亏已扣分摊开仓费与平仓费）：
+已交付口径（全部平仓交易，净盈亏已扣分摊开仓费与平仓费）：
 
-- ``trade_count`` / ``win_count`` / ``loss_count`` / ``breakeven_count``；
-- ``win_rate = win_count / trade_count``（总分母为全部平仓交易）；
-- ``closed_net_pnl``、``gross_profit``、``gross_loss``、``profit_factor``；
-- ``avg_trade_pnl``、``avg_win``、``avg_loss``、``payoff_ratio``；
-- ``max_single_win``、``max_single_loss``（后者按带符号净盈亏保存，最负的一笔）。
+- A 组与基础交易（#52）：
+  ``trade_count`` / ``win_count`` / ``loss_count`` / ``breakeven_count``；
+  ``win_rate = win_count / trade_count``（总分母为全部平仓交易）；
+  ``closed_net_pnl``、``gross_profit``、``gross_loss``、``profit_factor``；
+  ``avg_trade_pnl``、``avg_win``、``avg_loss``、``payoff_ratio``；
+  ``max_single_win``、``max_single_loss``（后者按带符号净盈亏保存，最负的一笔）。
+- C 组利润来源与持仓周期（#53）：
+  ``max_single_win_to_gross_profit``、``max_single_loss_to_gross_loss``
+  （最大单笔亏损取绝对值）、``closed_net_pnl_to_max_single_loss``；
+  ``max_consecutive_wins`` / ``max_consecutive_losses``（按落盘平仓顺序统计，
+  保本交易中断两种连续段）；
+  全部/盈利/亏损交易的平均 ``holding_sessions`` 与 ``holding_calendar_days``
+  （直接聚合落盘单笔跨度字段，不重新解析时间或访问行情）。
 
 盈亏分类严格按 ``realized_pnl`` 与 0 比较：>0 盈利、<0 亏损、=0 保本。
 ``closed_net_pnl`` 是已平仓交易口径，与账户口径的 ``nav_total_pnl`` 分开命名，
@@ -67,6 +75,8 @@ METRIC_UNIT_CONVENTIONS: Mapping[str, str] = MappingProxyType(
         "quantity": "数量：规范十进制字符串",
         "ratio": "比率：规范十进制字符串的小数形式（0.05 表示 5%）",
         "return": "收益率：规范十进制字符串的小数形式（0.05 表示 5%）",
+        "sessions": "交易日数：规范十进制字符串（均值可为小数）",
+        "calendar_days": "自然日数：规范十进制字符串（均值可为小数）",
     }
 )
 
@@ -88,6 +98,17 @@ METRIC_UNITS: Mapping[str, str] = MappingProxyType(
         "payoff_ratio": "ratio",
         "max_single_win": "amount",
         "max_single_loss": "amount",
+        "max_single_win_to_gross_profit": "ratio",
+        "max_single_loss_to_gross_loss": "ratio",
+        "closed_net_pnl_to_max_single_loss": "ratio",
+        "max_consecutive_wins": "count",
+        "max_consecutive_losses": "count",
+        "avg_holding_sessions": "sessions",
+        "avg_win_holding_sessions": "sessions",
+        "avg_loss_holding_sessions": "sessions",
+        "avg_holding_calendar_days": "calendar_days",
+        "avg_win_holding_calendar_days": "calendar_days",
+        "avg_loss_holding_calendar_days": "calendar_days",
     }
 )
 
@@ -200,6 +221,67 @@ def _read_realized_pnl(record: object, *, index: int) -> Decimal:
     return value
 
 
+def _read_holding(record: object, *, index: int, key: str) -> int:
+    if not isinstance(record, Mapping):
+        raise ValueError(f"trades[{index}] 必须是对象：{record!r}")
+    raw = record.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(
+            f"trades[{index}].{key} 必须是非负整数：{raw!r}"
+        )
+    return raw
+
+
+def _max_consecutive(pnls: Sequence[Decimal], *, wins: bool) -> int:
+    longest = 0
+    current = 0
+    for pnl in pnls:
+        matched = pnl > 0 if wins else pnl < 0
+        if matched:
+            current += 1
+            if current > longest:
+                longest = current
+        else:
+            current = 0
+    return longest
+
+
+def _mean_decimal_text(total: int, count: int) -> str:
+    return canonical_decimal(
+        _divide(Decimal(total), Decimal(count)), name="metric"
+    )
+
+
+_HoldingEntry = tuple[Decimal, int, int]
+
+
+def _holding_metrics(
+    group: Sequence[_HoldingEntry],
+    *,
+    sessions_key: str,
+    calendar_days_key: str,
+    sessions_desc: str,
+    calendar_days_desc: str,
+    empty_reason: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    values: dict[str, Any] = {}
+    reasons: dict[str, str] = {}
+    if not group:
+        values[sessions_key] = None
+        reasons[sessions_key] = f"{empty_reason}，{sessions_desc}无定义"
+        values[calendar_days_key] = None
+        reasons[calendar_days_key] = f"{empty_reason}，{calendar_days_desc}无定义"
+        return values, reasons
+    count = len(group)
+    values[sessions_key] = _mean_decimal_text(
+        sum(entry[1] for entry in group), count
+    )
+    values[calendar_days_key] = _mean_decimal_text(
+        sum(entry[2] for entry in group), count
+    )
+    return values, reasons
+
+
 def _quantize(value: Decimal) -> Decimal:
     """按固定小数位与取整模式量化，并把负零归一为正零。"""
     digits = len(value.as_tuple().digits)
@@ -232,26 +314,38 @@ def build_metrics_content(
 ) -> dict[str, Any]:
     """从落盘交易记录内容派生 ``metrics.json`` 除 schema/公式版本外的全部字段。
 
-    ``trades`` 必须是与 ``trades.jsonl`` 行结构一致的记录字典序列；这里只读取
-    ``realized_pnl``（并校验可选的 ``outcome`` 与符号一致），不接收领域对象、
-    不访问行情库或数据库。
+    ``trades`` 必须是与 ``trades.jsonl`` 行结构一致的记录字典序列，顺序即落盘
+    平仓顺序；这里读取 ``realized_pnl``（并校验可选的 ``outcome`` 与符号一致）、
+    ``holding_sessions`` 与 ``holding_calendar_days``，不接收领域对象、不访问
+    行情库或数据库。
 
-    :raises ValueError: 记录不是对象、``realized_pnl`` 不是合法有限十进制字符串，
-        或 ``outcome`` 与 ``realized_pnl`` 符号矛盾
+    :raises ValueError: 记录不是对象、``realized_pnl`` 不是合法有限十进制字符串、
+        ``outcome`` 与 ``realized_pnl`` 符号矛盾，或持仓跨度不是非负整数
     """
-    pnls = [
-        _read_realized_pnl(record, index=index)
-        for index, record in enumerate(trades, start=1)
-    ]
-    wins = [pnl for pnl in pnls if pnl > 0]
-    losses = [pnl for pnl in pnls if pnl < 0]
-    trade_count = len(pnls)
+    entries: list[_HoldingEntry] = []
+    pnls: list[Decimal] = []
+    for index, record in enumerate(trades, start=1):
+        pnl = _read_realized_pnl(record, index=index)
+        sessions = _read_holding(
+            record, index=index, key="holding_sessions"
+        )
+        calendar_days = _read_holding(
+            record, index=index, key="holding_calendar_days"
+        )
+        pnls.append(pnl)
+        entries.append((pnl, sessions, calendar_days))
+
+    wins = [entry for entry in entries if entry[0] > 0]
+    losses = [entry for entry in entries if entry[0] < 0]
+    trade_count = len(entries)
     win_count = len(wins)
     loss_count = len(losses)
 
     closed_net_pnl = sum(pnls, _ZERO)
-    gross_profit = sum(wins, _ZERO)
-    gross_loss = sum((-pnl for pnl in losses), _ZERO)
+    gross_profit = sum((entry[0] for entry in wins), _ZERO)
+    gross_loss = sum((-entry[0] for entry in losses), _ZERO)
+    max_single_win = max((entry[0] for entry in wins), default=None)
+    max_single_loss = min((entry[0] for entry in losses), default=None)
 
     metrics: dict[str, Any] = {
         "trade_count": trade_count,
@@ -261,6 +355,8 @@ def build_metrics_content(
         "closed_net_pnl": canonical_decimal(closed_net_pnl, name="metric"),
         "gross_profit": canonical_decimal(gross_profit, name="metric"),
         "gross_loss": canonical_decimal(gross_loss, name="metric"),
+        "max_consecutive_wins": _max_consecutive(pnls, wins=True),
+        "max_consecutive_losses": _max_consecutive(pnls, wins=False),
     }
     unavailable: dict[str, str] = {}
 
@@ -317,21 +413,86 @@ def build_metrics_content(
             gross_loss * Decimal(win_count),
         )
 
-    if win_count == 0:
+    if max_single_win is None:
         metrics["max_single_win"] = None
         unavailable["max_single_win"] = "没有盈利交易，最大单笔盈利无定义"
     else:
         metrics["max_single_win"] = canonical_decimal(
-            max(wins), name="metric"
+            max_single_win, name="metric"
         )
 
-    if loss_count == 0:
+    if max_single_loss is None:
         metrics["max_single_loss"] = None
         unavailable["max_single_loss"] = "没有亏损交易，最大单笔亏损无定义"
     else:
         metrics["max_single_loss"] = canonical_decimal(
-            min(losses), name="metric"
+            max_single_loss, name="metric"
         )
+
+    if max_single_win is None:
+        metrics["max_single_win_to_gross_profit"] = None
+        unavailable["max_single_win_to_gross_profit"] = (
+            "没有盈利交易，总盈利为 0，最大单笔盈利占比无定义"
+        )
+    else:
+        metrics["max_single_win_to_gross_profit"] = _ratio_text(
+            max_single_win, gross_profit
+        )
+
+    if max_single_loss is None:
+        metrics["max_single_loss_to_gross_loss"] = None
+        unavailable["max_single_loss_to_gross_loss"] = (
+            "没有亏损交易，总亏损为 0，最大单笔亏损占比无定义"
+        )
+        metrics["closed_net_pnl_to_max_single_loss"] = None
+        unavailable["closed_net_pnl_to_max_single_loss"] = (
+            "没有亏损交易，最大单笔亏损绝对值为 0，该比率无定义"
+        )
+    else:
+        max_single_loss_abs = -max_single_loss
+        metrics["max_single_loss_to_gross_loss"] = _ratio_text(
+            max_single_loss_abs, gross_loss
+        )
+        metrics["closed_net_pnl_to_max_single_loss"] = _ratio_text(
+            closed_net_pnl, max_single_loss_abs
+        )
+
+    for group, sessions_key, days_key, sessions_desc, days_desc, empty_reason in (
+        (
+            entries,
+            "avg_holding_sessions",
+            "avg_holding_calendar_days",
+            "平均持仓交易日数",
+            "平均持仓自然日数",
+            "没有平仓交易",
+        ),
+        (
+            wins,
+            "avg_win_holding_sessions",
+            "avg_win_holding_calendar_days",
+            "平均盈利持仓交易日数",
+            "平均盈利持仓自然日数",
+            "没有盈利交易",
+        ),
+        (
+            losses,
+            "avg_loss_holding_sessions",
+            "avg_loss_holding_calendar_days",
+            "平均亏损持仓交易日数",
+            "平均亏损持仓自然日数",
+            "没有亏损交易",
+        ),
+    ):
+        values, reasons = _holding_metrics(
+            group,
+            sessions_key=sessions_key,
+            calendar_days_key=days_key,
+            sessions_desc=sessions_desc,
+            calendar_days_desc=days_desc,
+            empty_reason=empty_reason,
+        )
+        metrics.update(values)
+        unavailable.update(reasons)
 
     return {
         "units": dict(METRIC_UNIT_CONVENTIONS),
