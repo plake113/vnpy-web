@@ -194,6 +194,88 @@ def test_break_even_alignment_uses_conservative_direction() -> None:
     )
 
 
+def test_aligned_break_even_unlocks_new_fractal_on_next_decision() -> None:
+    tick = Decimal("0.5")
+
+    # 多头入场 100.3 不是 tick 0.5 的整数倍：第一次只能把止损移到向下对齐的
+    # 成本价 100.0，不能同时采用当次已确认的更紧分形候选 101.0；环境保存 100.0
+    # 后，下一次决策必须以这个已对齐的成本价为阶段边界，继续接受新分形。
+    long_window = make_window(
+        highs=["110", "108", "109"],
+        lows=["102", "101.5", "103"],
+        atr14="1",
+    )
+    long_before_cost = make_lot(
+        direction=Direction.LONG,
+        entry_price="100.3",
+        initial_stop="96",
+        current_stop="98",
+        favorable_extreme="104.6",
+    )
+    long_cost = trailing_stop_price(long_before_cost, long_window, price_tick=tick)
+    assert long_cost == Decimal("100.0")
+    assert long_cost is not None
+    assert_valid_update(
+        long_cost, current_stop="98", direction=Direction.LONG, price_tick=tick
+    )
+
+    long_after_cost = make_lot(
+        direction=Direction.LONG,
+        entry_price="100.3",
+        initial_stop="96",
+        current_stop="100.0",
+        favorable_extreme="104.6",
+    )
+    long_trailed = trailing_stop_price(long_after_cost, long_window, price_tick=tick)
+    assert long_trailed == Decimal("101.0")
+    assert long_trailed is not None
+    assert_valid_update(
+        long_trailed,
+        current_stop="100.0",
+        direction=Direction.LONG,
+        price_tick=tick,
+    )
+
+    # 空头镜像：成本价向上对齐为 100.5；下一轮新确认顶分形候选为 99.0。
+    short_window = make_window(
+        highs=["98", "98.5", "97"],
+        lows=["96", "97", "95"],
+        atr14="1",
+    )
+    short_before_cost = make_lot(
+        direction=Direction.SHORT,
+        entry_price="100.3",
+        initial_stop="104",
+        current_stop="103",
+        favorable_extreme="96.6",
+    )
+    short_cost = trailing_stop_price(short_before_cost, short_window, price_tick=tick)
+    assert short_cost == Decimal("100.5")
+    assert short_cost is not None
+    assert_valid_update(
+        short_cost, current_stop="103", direction=Direction.SHORT, price_tick=tick
+    )
+
+    short_after_cost = make_lot(
+        direction=Direction.SHORT,
+        entry_price="100.3",
+        initial_stop="104",
+        current_stop="100.5",
+        favorable_extreme="96.6",
+    )
+    short_trailed = trailing_stop_price(
+        short_after_cost, short_window, price_tick=tick
+    )
+    assert short_trailed == Decimal("99.0")
+    assert short_trailed is not None
+    assert_valid_update(
+        short_trailed,
+        current_stop="100.5",
+        direction=Direction.SHORT,
+        price_tick=tick,
+    )
+
+
 def test_equal_or_weaker_candidate_after_rounding_returns_no_update() -> None:
     long_window = make_window(
         highs=["110", "108", "109"],

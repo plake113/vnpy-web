@@ -10,13 +10,13 @@
 
 跟踪止损（:func:`trailing_stop_price`）消费批次视图（有利极值、实际入场价、
 不可变初始止损与当前止损）、最新特征窗口及显式参数：初始风险 ``R`` 按
-``|entry_price - initial_stop|`` 计算；有利极值曾达到 1R 且当前止损尚未到
-成本价时，本次只建议把止损移到成本价（按保守方向对齐 tick），不叠加当次新
-确认分形；当前止损已在成本价或更有利一侧时，只检查最新一根已收盘 bar 确认的
-中间根分形（可见窗口至少三根）并按当次 ATR14 计算候选价，取整后必须严格收紧
-且为正才返回，旧分形不回头补用。候选价一律向扩大止损缓冲的方向对齐 tick
-（多头向下、空头向上），取整后等于或弱于当前止损即返回 ``None``，绝不返回
-未对齐、非正或放宽的价格。ATR14 不可用或未达到 1R 时返回 ``None``。
+``|entry_price - initial_stop|`` 计算；有利极值曾达到 1R 且当前止损尚未达到
+按保守方向对齐 tick 的成本价时，本次只建议把止损移到该对齐成本价，不叠加
+当次新确认分形；当前止损已在同一对齐成本价或更有利一侧时，只检查最新一根
+已收盘 bar 确认的中间根分形（可见窗口至少三根）并按当次 ATR14 计算候选价，
+取整后必须严格收紧且为正才返回，旧分形不回头补用。候选价一律向扩大止损缓冲的
+方向对齐 tick（多头向下、空头向上），取整后等于或弱于当前止损即返回 ``None``，
+绝不返回未对齐、非正或放宽的价格。ATR14 不可用或未达到 1R 时返回 ``None``。
 """
 
 from __future__ import annotations
@@ -161,12 +161,12 @@ def trailing_stop_price(
 
     - 多头 ``favorable_extreme >= entry_price + R``、空头
       ``favorable_extreme <= entry_price - R`` 视为曾达到 1R；未达到 1R 不产生更新。
-    - 达到 1R 且当前止损尚未到成本价（多头低于 / 空头高于入场价）时，本次只返回
-      按保守方向对齐 tick 的成本价，不叠加当次新确认分形。
-    - 当前止损已在成本价或更有利一侧时，只检查当前决策刚确认的分形（窗口最后
-      三根，中间根为倒数第二根）：多头底分形低点减缓冲、空头顶分形高点加缓冲，
-      用当次 ``window.atr14`` 计算并保守对齐 tick（多头向下、空头向上），仅
-      严格收紧且为正才返回；取整后等于或弱于当前止损同样无更新。
+    - 达到 1R 且当前止损尚未达到按保守方向对齐 tick 的成本价（多头低于 / 空头
+      高于该价）时，本次只返回该对齐成本价，不叠加当次新确认分形。
+    - 当前止损已在同一对齐成本价或更有利一侧时，只检查当前决策刚确认的分形
+      （窗口最后三根，中间根为倒数第二根）：多头底分形低点减缓冲、空头顶分形
+      高点加缓冲，用当次 ``window.atr14`` 计算并保守对齐 tick（多头向下、空头
+      向上），仅严格收紧且为正才返回；取整后等于或弱于当前止损同样无更新。
 
     :return: 对齐 tick 且严格收紧的止损建议价；无更新或 ATR14 不可用时返回 ``None``
     """
@@ -213,20 +213,25 @@ def trailing_stop_price(
 
     if direction is Direction.LONG:
         reached_1r = favorable_extreme >= entry_price + initial_risk
-        at_or_better_cost = current_stop >= entry_price
     else:
         reached_1r = favorable_extreme <= entry_price - initial_risk
-        at_or_better_cost = current_stop <= entry_price
 
     if not reached_1r:
         return None
 
+    # 阶段边界必须与实际发回环境的止损价使用同一个对齐值。否则入场价不是 tick
+    # 整数倍时，保存对齐成本价后仍会被判为“未到成本”，永久卡在保本分支。
+    break_even_stop = _align_stop(entry_price, price_tick, direction)
+    if break_even_stop <= 0:
+        return None
+    if direction is Direction.LONG:
+        at_or_better_cost = current_stop >= break_even_stop
+    else:
+        at_or_better_cost = current_stop <= break_even_stop
+
     if not at_or_better_cost:
-        candidate = _align_stop(entry_price, price_tick, direction)
-        if candidate <= 0:
-            return None
-        if _is_strictly_tighter(candidate, current_stop, direction):
-            return candidate
+        if _is_strictly_tighter(break_even_stop, current_stop, direction):
+            return break_even_stop
         return None
 
     bars = window.bars
