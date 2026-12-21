@@ -1,4 +1,4 @@
-"""回测命令行：真实日线运行入口（issue #50）。
+"""回测命令行：真实日线运行与只读结果查看（issue #50、#51）。
 
 ``run`` 子命令用内置冒烟多头策略（仅用于验证链路，不是可盈利策略）调用服务层
 完成一次真实日线回测并原子发布六类结果产物：
@@ -11,6 +11,10 @@
 - 成功后打印实际首末区间、初始/期末净值、交易/成交笔数、当前可用指标摘要与
   最终结果目录；计算和指标不在此重复实现。
 
+``show`` 子命令只读一个已发布结果目录，打印结果 schema、口径/公式版本、运行身份
+与区间、净值摘要、交易摘要、指标状态与明细查看入口；不访问行情库，也不重新计算
+指标。
+
 用法::
 
     cd backend
@@ -22,6 +26,8 @@
         --risk-free-rate-annual 0.015 \\
         --min-trade-unit 100 --slippage 0.001 --fee-per-unit 0.0003 \\
         --output-root data/backtest-results
+
+    python -m app.cli.backtest show data/backtest-results/<结果目录>
 """
 
 from __future__ import annotations
@@ -55,19 +61,27 @@ from app.services.backtest import (
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRICS_FILENAME,
+    POSITION_FILENAME,
     TRADE_FILENAME,
     InstrumentMetadata,
     InstrumentSpecPreset,
+    ResultView,
     RunInput,
     assemble_instrument_spec,
     build_result_package,
     load_instrument_metadata,
+    load_result_view,
     publish_result_package,
     run_daily_backtest,
 )
 from app.services.market_store import MarketStore
 
-__all__ = ["build_parser", "main", "run_backtest_command"]
+__all__ = [
+    "build_parser",
+    "main",
+    "run_backtest_command",
+    "show_result_command",
+]
 
 #: 执行事件账本中会形成真实成交的事件类型（开仓、策略平仓、保护性止损）。
 _FILL_KINDS = frozenset({"open", "close", "stop_loss"})
@@ -196,6 +210,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="行情库根目录（默认取 Settings.market_root）",
     )
+
+    show = subparsers.add_parser(
+        "show",
+        help="只读查看一个已发布结果目录的摘要与明细入口",
+    )
+    show.add_argument(
+        "result_directory",
+        type=_parse_path,
+        help="由 run 子命令发布的结果目录",
+    )
     return parser
 
 
@@ -209,11 +233,20 @@ async def _run(args: argparse.Namespace) -> int:
     try:
         if args.command == "run":
             return await run_backtest_command(args)
+        if args.command == "show":
+            return show_result_command(args)
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
         # 参数之外的校验 / 数据 / 规格 / 发布失败：给可读错误，不打印 traceback
         print(f"失败：{exc}", file=sys.stderr)
         return 1
+
+
+def show_result_command(args: argparse.Namespace) -> int:
+    """执行 ``show`` 子命令：只读结果目录并打印摘要与明细入口。"""
+    view = load_result_view(args.result_directory)
+    _print_result_view(view)
+    return 0
 
 
 async def run_backtest_command(
@@ -331,6 +364,127 @@ def _metrics_summary(payload: Mapping[str, Any]) -> str:
     if isinstance(note, str) and note.strip():
         return f"尚无可计算指标（{note.strip()}）"
     return "尚无可计算指标"
+
+
+def _format_metric_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _format_inapplicable(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    return json.dumps(item, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _print_metrics(payload: Mapping[str, Any]) -> None:
+    """区分数值（含 0）、null 且有原因、未提供与不适用四类状态。"""
+    values = payload["metrics"]
+    unavailable = payload["unavailable"]
+    inapplicable = payload["inapplicable"]
+    note = payload.get("note")
+
+    entries: list[str] = []
+    for key in sorted(values):
+        value = values[key]
+        if value is None:
+            entries.append(f"{key}：null（原因：{unavailable[key]}）")
+        else:
+            entries.append(f"{key}：{_format_metric_value(value)}")
+    for key in sorted(unavailable):
+        if key in values and values[key] is None:
+            continue
+        entries.append(f"{key}：null（原因：{unavailable[key]}）")
+
+    if not entries:
+        if isinstance(note, str) and note.strip():
+            print(f"指标：未提供（{note.strip()}）")
+        else:
+            print("指标：未提供")
+    else:
+        print("指标：")
+        for entry in entries:
+            print(f"  {entry}")
+        if isinstance(note, str) and note.strip():
+            print(f"  未提供：{note.strip()}")
+    if inapplicable:
+        print("不适用：")
+        for item in inapplicable:
+            print(f"  {_format_inapplicable(item)}")
+
+
+def _print_result_view(view: ResultView) -> None:
+    """把已校验的只读结果视图格式化为终端文本。"""
+    manifest = view.manifest
+    sessions = manifest["actual_sessions"]
+    requested = manifest["requested_date_range"]
+    strategy = manifest["strategy"]
+    engine = manifest["engine"]
+    last_daily = view.daily[-1]
+    fill_count = sum(
+        1 for event in view.executions if event["kind"] in _FILL_KINDS
+    )
+    timezone_name = requested.get("timezone")
+    timezone_suffix = (
+        f"（{timezone_name}）"
+        if isinstance(timezone_name, str) and timezone_name.strip()
+        else ""
+    )
+
+    print("结果查看")
+    print(
+        f"结果 schema 版本：{manifest['schema_version']}"
+        f"（口径/公式版本：{manifest['formula_version']}）"
+    )
+    print(f"运行标识：{manifest['run_id']}")
+    print(f"创建时间：{manifest['created_at']}")
+    print(
+        f"策略：{strategy['id']}（版本 {strategy['version']}）"
+        f"；引擎：{engine['id']}（版本 {engine['version']}）"
+    )
+    print(f"标的：{manifest['instrument_key']}")
+    print(
+        f"请求区间：{requested['start_date']} → {requested['end_date']}"
+        f"{timezone_suffix}"
+    )
+    print(
+        f"实际区间：{sessions['first_session']} → {sessions['last_session']}"
+        f"（{sessions['session_count']} 个交易日）"
+    )
+    print("净值摘要：")
+    print(f"  初始资金：{manifest['initial_capital']}")
+    print(f"  期末净值：{last_daily['nav']}")
+    print(f"  期末已实现权益：{last_daily['realized_equity']}")
+    print(f"  期末可用资金：{last_daily['available_funds']}")
+    print(f"  期末持仓数量：{last_daily['position_qty']}")
+    print("交易摘要：")
+    print(f"  已平仓交易：{len(view.trades)} 笔")
+    print(f"  成交笔数：{fill_count}")
+    _print_metrics(view.metrics)
+    print("明细入口：")
+    print(
+        f"  逐日结果：{view.directory / DAILY_FILENAME}"
+        f"（{len(view.daily)} 行）"
+    )
+    print(
+        f"  逐日持仓：{view.directory / POSITION_FILENAME}"
+        f"（{len(view.positions)} 行）"
+    )
+    print(
+        f"  执行事件：{view.directory / EXECUTION_FILENAME}"
+        f"（{len(view.executions)} 行）"
+    )
+    print(
+        f"  平仓交易：{view.directory / TRADE_FILENAME}"
+        f"（{len(view.trades)} 行）"
+    )
+    print(f"  运行配置：{view.directory / MANIFEST_FILENAME}")
+    print(f"  指标汇总：{view.directory / METRICS_FILENAME}")
 
 
 def _print_summary(directory: Path) -> None:

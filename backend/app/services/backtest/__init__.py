@@ -61,6 +61,7 @@ from app.services.backtest.spec import (
     load_instrument_metadata,
     load_instrument_spec,
 )
+from app.services.backtest.view import ResultView, load_result_view
 
 __all__ = [
     "ALWAYS_TRADABLE_NAME",
@@ -87,6 +88,7 @@ __all__ = [
     "InstrumentSpecSources",
     "ResolvedInstrumentSpec",
     "ResultPackage",
+    "ResultView",
     "RunContext",
     "RunInput",
     "RunResult",
@@ -101,6 +103,7 @@ __all__ = [
     "load_instrument_metadata",
     "load_instrument_spec",
     "load_reference_calendar",
+    "load_result_view",
     "load_validated_daily_input",
     "publish_result_package",
     "reference_calendar_from_bars",
