@@ -1,4 +1,4 @@
-"""已发布结果包的离线对比：输入差异、可比性判定与核心指标差值（issue #78、#79）。
+"""已发布结果包的离线对比：输入差异、可比性判定、指标差值与执行事件差异（issue #78、#79、#80）。
 
 本模块只读加载并校验两个已发布结果目录，复用 :func:`load_result_view` 的契约校验，
 不重跑策略、不访问行情库或数据库，也不修改结果包：
@@ -17,9 +17,11 @@
   用数值差，使用 :class:`~decimal.Decimal` 保持十进制精度；任一侧无定义或未记录时
   差值留空并保留原因，真实零值正常参与计算；短样本标记按侧保留并展示；
 - 旧 v1 / v2 结果包保持可读，缺失的生效策略参数、指标或短样本标记等明确标为
-  “当时未记录”并归入信息不足，不推断、不回填。
-
-首次执行事件差异（#80）在后续模块中基于同一对比结果扩展。
+  “当时未记录”并归入信息不足，不推断、不回填；
+- 按会话时间与会话内执行顺序核对两侧执行事件账本的事件类型、仓位批次、价格、数量、
+  费用与原因（覆盖成交与非成交事件），用最长公共子序列对齐避免单侧缺失导致后续事件
+  错位，定位并展示首次差异的会话、两侧原始记录与差异字段；完全一致时明确报告未发现
+  执行差异，不以成交时刻反推未记录信号，也不作优劣判断。
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, localcontext
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -47,13 +51,24 @@ __all__ = [
     "DIFFERENCE_UNIT_COUNT",
     "DIFFERENCE_UNIT_NUMERIC",
     "DIFFERENCE_UNIT_PERCENTAGE_POINT",
+    "EXECUTION_COMPARED_FIELDS",
+    "EXECUTION_DIFF_KIND_A_MISSING",
+    "EXECUTION_DIFF_KIND_B_MISSING",
+    "EXECUTION_DIFF_KIND_FIELD_CHANGE",
+    "EXECUTION_DIFF_STATUS_DIFFERENT",
+    "EXECUTION_DIFF_STATUS_IDENTICAL",
     "METRIC_STATUS_DEFINED",
     "METRIC_STATUS_MISSING",
     "METRIC_STATUS_UNDEFINED",
     "BacktestComparison",
     "ComparisonIdentity",
     "ConditionFieldSpec",
+    "ExecutionComparison",
+    "ExecutionEventFieldDifference",
+    "ExecutionEventFieldSpec",
+    "ExecutionEventRecord",
     "FieldComparison",
+    "FirstExecutionDifference",
     "MetricComparison",
     "MetricFieldSpec",
     "MetricSide",
@@ -99,6 +114,15 @@ DIFFERENCE_STATUS_UNAVAILABLE = "unavailable"
 DIFFERENCE_UNIT_PERCENTAGE_POINT = "percentage_point"
 DIFFERENCE_UNIT_COUNT = "count"
 DIFFERENCE_UNIT_NUMERIC = "numeric"
+
+#: 执行事件序列对比状态：完全一致或存在首次差异。
+EXECUTION_DIFF_STATUS_IDENTICAL = "identical"
+EXECUTION_DIFF_STATUS_DIFFERENT = "different"
+
+#: 首次执行差异类型：两侧事件字段不同，或单侧缺少该事件。
+EXECUTION_DIFF_KIND_FIELD_CHANGE = "field_change"
+EXECUTION_DIFF_KIND_A_MISSING = "a_missing"
+EXECUTION_DIFF_KIND_B_MISSING = "b_missing"
 
 _ONE_HUNDRED = Decimal(100)
 _HIGH_PRECISION = 50
@@ -367,8 +391,79 @@ class ComparisonIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionEventFieldSpec:
+    """执行事件对比时逐项核对的字段与展示名。"""
+
+    field: str
+    label: str
+
+
+#: 执行事件核对字段（顺序稳定）：不比较账本全局序号，只按会话内顺序对齐。
+EXECUTION_COMPARED_FIELDS: tuple[ExecutionEventFieldSpec, ...] = (
+    ExecutionEventFieldSpec("kind", "事件类型"),
+    ExecutionEventFieldSpec("lot_id", "仓位批次"),
+    ExecutionEventFieldSpec("price", "价格"),
+    ExecutionEventFieldSpec("qty", "数量"),
+    ExecutionEventFieldSpec("fee", "费用"),
+    ExecutionEventFieldSpec("reason", "原因"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionEventRecord:
+    """一侧结果包执行账本中的一条原始事件记录（只读保留原值）。"""
+
+    side: str
+    seq: int
+    session_ts: str
+    kind: str
+    reason: Any
+    instrument_key: Any
+    lot_id: Any
+    price: Any
+    qty: Any
+    fee: Any
+    realized_pnl: Any
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionEventFieldDifference:
+    """首次差异事件中一个被核对字段的两侧原值。"""
+
+    field: str
+    label: str
+    a_value: Any
+    b_value: Any
+
+
+@dataclass(frozen=True, slots=True)
+class FirstExecutionDifference:
+    """两次运行最早不同的执行事件：会话、差异类型与两侧记录。
+
+    ``difference_kind`` 为 ``field_change`` 时两侧均有事件并列出字段差异；
+    为 ``a_missing`` / ``b_missing`` 时对应侧无该会话事件，另一侧保留原记录。
+    """
+
+    session_ts: str
+    difference_kind: str
+    a_event: ExecutionEventRecord | None
+    b_event: ExecutionEventRecord | None
+    field_differences: tuple[ExecutionEventFieldDifference, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionComparison:
+    """两侧执行事件账本的只读对比结论。"""
+
+    status: str
+    first_difference: FirstExecutionDifference | None
+    base_event_count: int
+    candidate_event_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestComparison:
-    """两份已发布结果包的离线对比结果（输入差异、可比性与指标差值）。"""
+    """两份已发布结果包的离线对比结果（输入差异、可比性、指标差值与执行事件差异）。"""
 
     base: ResultView
     candidate: ResultView
@@ -379,6 +474,7 @@ class BacktestComparison:
     status: str
     reasons: tuple[str, ...]
     metrics: MetricsComparison
+    executions: ExecutionComparison
 
 
 def _lookup(manifest: Mapping[str, Any], path: Sequence[str]) -> Any:
@@ -763,6 +859,239 @@ def _compare_metrics(
     )
 
 
+def _parse_execution_session_ts(
+    value: Any,
+    *,
+    label: str,
+) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} 缺少非空字符串字段 'session_ts'")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} 的 session_ts 不是合法 ISO 8601 时间：{value!r}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            f"{label} 的 session_ts 必须带时区：{value!r}"
+        )
+    return parsed.astimezone(UTC)
+
+
+def _index_execution_events(
+    view: ResultView,
+    side: str,
+) -> tuple[tuple[ExecutionEventRecord, datetime], ...]:
+    indexed: list[tuple[ExecutionEventRecord, datetime]] = []
+    for index, raw in enumerate(view.executions, start=1):
+        label = f"{side} 结果包 executions.jsonl 第 {index} 条记录"
+        seq = raw.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+            raise ValueError(f"{label} 的 seq 必须是正整数：{seq!r}")
+        session_ts = raw.get("session_ts")
+        session_dt = _parse_execution_session_ts(session_ts, label=label)
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError(f"{label} 缺少非空字符串字段 'kind'")
+        assert isinstance(session_ts, str)
+        record = ExecutionEventRecord(
+            side=side,
+            seq=seq,
+            session_ts=session_ts,
+            kind=kind,
+            reason=raw.get("reason"),
+            instrument_key=raw.get("instrument_key"),
+            lot_id=raw.get("lot_id"),
+            price=raw.get("price"),
+            qty=raw.get("qty"),
+            fee=raw.get("fee"),
+            realized_pnl=raw.get("realized_pnl"),
+        )
+        indexed.append((record, session_dt))
+    return tuple(indexed)
+
+
+def _group_execution_events(
+    indexed: Sequence[tuple[ExecutionEventRecord, datetime]],
+) -> dict[datetime, list[ExecutionEventRecord]]:
+    groups: dict[datetime, list[ExecutionEventRecord]] = {}
+    for record, session_dt in indexed:
+        groups.setdefault(session_dt, []).append(record)
+    for records in groups.values():
+        records.sort(key=lambda item: item.seq)
+    return groups
+
+
+def _execution_key(record: ExecutionEventRecord) -> tuple[str, ...]:
+    return tuple(
+        _value_key(getattr(record, spec.field))
+        for spec in EXECUTION_COMPARED_FIELDS
+    )
+
+
+def _event_field_differences(
+    a_event: ExecutionEventRecord,
+    b_event: ExecutionEventRecord,
+) -> tuple[ExecutionEventFieldDifference, ...]:
+    differences: list[ExecutionEventFieldDifference] = []
+    for spec in EXECUTION_COMPARED_FIELDS:
+        a_value = getattr(a_event, spec.field)
+        b_value = getattr(b_event, spec.field)
+        if _value_key(a_value) != _value_key(b_value):
+            differences.append(
+                ExecutionEventFieldDifference(
+                    field=spec.field,
+                    label=spec.label,
+                    a_value=a_value,
+                    b_value=b_value,
+                )
+            )
+    return tuple(differences)
+
+
+def _missing_event_difference(
+    session_ts: str,
+    *,
+    difference_kind: str,
+    a_event: ExecutionEventRecord | None,
+    b_event: ExecutionEventRecord | None,
+) -> FirstExecutionDifference:
+    return FirstExecutionDifference(
+        session_ts=session_ts,
+        difference_kind=difference_kind,
+        a_event=a_event,
+        b_event=b_event,
+        field_differences=(),
+    )
+
+
+def _first_session_difference(
+    session_dt: datetime,
+    a_events: Sequence[ExecutionEventRecord],
+    b_events: Sequence[ExecutionEventRecord],
+) -> FirstExecutionDifference:
+    session_ts = session_dt.isoformat()
+    a_keys = [_execution_key(event) for event in a_events]
+    b_keys = [_execution_key(event) for event in b_events]
+    matcher = SequenceMatcher(None, a_keys, b_keys, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            return _missing_event_difference(
+                session_ts,
+                difference_kind=EXECUTION_DIFF_KIND_B_MISSING,
+                a_event=a_events[i1],
+                b_event=None,
+            )
+        if tag == "insert":
+            return _missing_event_difference(
+                session_ts,
+                difference_kind=EXECUTION_DIFF_KIND_A_MISSING,
+                a_event=None,
+                b_event=b_events[j1],
+            )
+        a_region = a_events[i1:i2]
+        b_region = b_events[j1:j2]
+        paired = min(len(a_region), len(b_region))
+        for offset in range(paired):
+            a_event = a_region[offset]
+            b_event = b_region[offset]
+            field_differences = _event_field_differences(a_event, b_event)
+            if field_differences:
+                return FirstExecutionDifference(
+                    session_ts=session_ts,
+                    difference_kind=EXECUTION_DIFF_KIND_FIELD_CHANGE,
+                    a_event=a_event,
+                    b_event=b_event,
+                    field_differences=field_differences,
+                )
+        if len(a_region) > paired:
+            return _missing_event_difference(
+                session_ts,
+                difference_kind=EXECUTION_DIFF_KIND_B_MISSING,
+                a_event=a_region[paired],
+                b_event=None,
+            )
+        if len(b_region) > paired:
+            return _missing_event_difference(
+                session_ts,
+                difference_kind=EXECUTION_DIFF_KIND_A_MISSING,
+                a_event=None,
+                b_event=b_region[paired],
+            )
+    # 键序列不同时上面的分支必会返回；此处仅防御性兜底。
+    if a_events and b_events:
+        return FirstExecutionDifference(
+            session_ts=session_ts,
+            difference_kind=EXECUTION_DIFF_KIND_FIELD_CHANGE,
+            a_event=a_events[0],
+            b_event=b_events[0],
+            field_differences=_event_field_differences(a_events[0], b_events[0]),
+        )
+    if a_events:
+        return _missing_event_difference(
+            session_ts,
+            difference_kind=EXECUTION_DIFF_KIND_B_MISSING,
+            a_event=a_events[0],
+            b_event=None,
+        )
+    return _missing_event_difference(
+        session_ts,
+        difference_kind=EXECUTION_DIFF_KIND_A_MISSING,
+        a_event=None,
+        b_event=b_events[0],
+    )
+
+
+def _compare_execution_events(
+    base: ResultView,
+    candidate: ResultView,
+) -> ExecutionComparison:
+    a_groups = _group_execution_events(_index_execution_events(base, "A"))
+    b_groups = _group_execution_events(_index_execution_events(candidate, "B"))
+    base_count = len(base.executions)
+    candidate_count = len(candidate.executions)
+    for session_dt in sorted(set(a_groups) | set(b_groups)):
+        a_events = a_groups.get(session_dt, [])
+        b_events = b_groups.get(session_dt, [])
+        if [_execution_key(event) for event in a_events] == [
+            _execution_key(event) for event in b_events
+        ]:
+            continue
+        if not a_events:
+            difference = _missing_event_difference(
+                session_dt.isoformat(),
+                difference_kind=EXECUTION_DIFF_KIND_A_MISSING,
+                a_event=None,
+                b_event=b_events[0],
+            )
+        elif not b_events:
+            difference = _missing_event_difference(
+                session_dt.isoformat(),
+                difference_kind=EXECUTION_DIFF_KIND_B_MISSING,
+                a_event=a_events[0],
+                b_event=None,
+            )
+        else:
+            difference = _first_session_difference(
+                session_dt, a_events, b_events
+            )
+        return ExecutionComparison(
+            status=EXECUTION_DIFF_STATUS_DIFFERENT,
+            first_difference=difference,
+            base_event_count=base_count,
+            candidate_event_count=candidate_count,
+        )
+    return ExecutionComparison(
+        status=EXECUTION_DIFF_STATUS_IDENTICAL,
+        first_difference=None,
+        base_event_count=base_count,
+        candidate_event_count=candidate_count,
+    )
+
+
 def compare_result_views(
     base: ResultView,
     candidate: ResultView,
@@ -906,6 +1235,7 @@ def compare_result_views(
             reasons.append(item.reason)
 
     metrics = _compare_metrics(base, candidate, status)
+    executions = _compare_execution_events(base, candidate)
 
     return BacktestComparison(
         base=base,
@@ -917,6 +1247,7 @@ def compare_result_views(
         status=status,
         reasons=tuple(reasons),
         metrics=metrics,
+        executions=executions,
     )
 
 

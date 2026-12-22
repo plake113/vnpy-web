@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表与结果对比。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -33,8 +33,11 @@
 与单参数对照；随后并列展示六项核心指标的两侧原值、单位与短样本标记，仅在可比较且
 两侧均有定义时按 B 减 A 计算差值（总收益率 / 最大资产回撤率 / 胜率用百分点，平仓
 交易数用笔，盈亏比与夏普比率用数值差，保持十进制精度）；条件不同、关键信息缺失或
-指标无定义时保留原值与原因、差值留空，不判断优劣。它不访问行情库、不重跑策略，也
-不修改结果包。
+指标无定义时保留原值与原因、差值留空，不判断优劣。最后按会话时间与会话内执行顺序
+核对两侧执行事件账本（事件类型、仓位批次、价格、数量、费用与原因，覆盖成交与非成交
+事件），展示首次差异的会话与两侧记录、明确标注单侧缺少事件，完全一致时报告未发现
+执行差异；只用账本记录，不由成交时刻反推未记录信号，不作优劣判断。它不访问行情库、
+不重跑策略，也不修改结果包。
 
 用法::
 
@@ -107,6 +110,10 @@ from app.services.backtest import (
     DIFFERENCE_UNIT_NUMERIC,
     DIFFERENCE_UNIT_PERCENTAGE_POINT,
     DRAWDOWN_DETAILS_KEY,
+    EXECUTION_DIFF_KIND_A_MISSING,
+    EXECUTION_DIFF_KIND_B_MISSING,
+    EXECUTION_DIFF_KIND_FIELD_CHANGE,
+    EXECUTION_DIFF_STATUS_IDENTICAL,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
@@ -121,6 +128,8 @@ from app.services.backtest import (
     SHORT_SAMPLE_KEY,
     TRADE_FILENAME,
     BacktestComparison,
+    ExecutionComparison,
+    ExecutionEventRecord,
     FieldComparison,
     InstrumentMetadata,
     InstrumentSpecPreset,
@@ -1111,6 +1120,7 @@ def _print_comparison(comparison: BacktestComparison) -> None:
     )
 
     _print_metrics_comparison(comparison.metrics)
+    _print_execution_comparison(comparison)
 
 
 def _format_metric_side(side: MetricSide) -> str:
@@ -1158,6 +1168,73 @@ def _print_metrics_comparison(metrics: MetricsComparison) -> None:
                 "    差值（B−A）：留空"
                 f"（原因：{item.difference_reason}）"
             )
+
+
+def _print_execution_event(
+    side: str,
+    event: ExecutionEventRecord | None,
+) -> None:
+    if event is None:
+        print(f"  {side}：该会话无对应事件")
+        return
+    print(
+        f"  {side}：seq={event.seq}，会话={event.session_ts}，"
+        f"事件类型={_format_compare_value(event.kind)}，"
+        f"原因={_format_compare_value(event.reason)}，"
+        f"标的={_format_compare_value(event.instrument_key)}，"
+        f"仓位批次={_format_compare_value(event.lot_id)}，"
+        f"价格={_format_compare_value(event.price)}，"
+        f"数量={_format_compare_value(event.qty)}，"
+        f"费用={_format_compare_value(event.fee)}，"
+        f"已实现盈亏={_format_compare_value(event.realized_pnl)}"
+    )
+
+
+def _print_execution_comparison(comparison: BacktestComparison) -> None:
+    """打印执行事件账本的首次差异定位；仅依据账本记录，不推断信号或优劣。"""
+    executions: ExecutionComparison = comparison.executions
+    print("执行事件差异：")
+    print(
+        f"  执行事件数：A={executions.base_event_count}，"
+        f"B={executions.candidate_event_count}"
+    )
+    if executions.status == EXECUTION_DIFF_STATUS_IDENTICAL:
+        print(
+            "  未发现执行差异"
+            "（两侧执行事件按会话时间与会话内顺序完全一致）"
+        )
+    else:
+        difference = executions.first_difference
+        assert difference is not None
+        print(f"  首次执行差异会话：{difference.session_ts}")
+        if difference.difference_kind == EXECUTION_DIFF_KIND_FIELD_CHANGE:
+            print("  差异类型：同一会话两侧对应事件字段不同")
+            for field in difference.field_differences:
+                print(
+                    f"    - {field.label}（{field.field}）："
+                    f"A={_format_compare_value(field.a_value)}，"
+                    f"B={_format_compare_value(field.b_value)}"
+                )
+        elif difference.difference_kind == EXECUTION_DIFF_KIND_B_MISSING:
+            print("  差异类型：B 在该会话缺少对应事件（A 侧有记录）")
+        elif difference.difference_kind == EXECUTION_DIFF_KIND_A_MISSING:
+            print("  差异类型：A 在该会话缺少对应事件（B 侧有记录）")
+        else:  # pragma: no cover - 防御未知差异类型
+            print(f"  差异类型：{difference.difference_kind}")
+        _print_execution_event("A", difference.a_event)
+        _print_execution_event("B", difference.b_event)
+    if comparison.status != COMPARISON_STATUS_COMPARABLE:
+        print(
+            "  提示：当前可比性为"
+            + _COMPARISON_STATUS_LABELS.get(
+                comparison.status, comparison.status
+            )
+            + "；执行事件差异仅定位账本记录，不作归因或优劣判断"
+        )
+    print(
+        "  说明：仅核对执行事件账本记录，"
+        "不以成交时刻反推未记录信号，不作优劣判断。"
+    )
 
 
 def _print_result_view(view: ResultView) -> None:
