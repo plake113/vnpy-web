@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -64,6 +64,14 @@
 目标指标无定义的组合保留原状态与排除原因；没有可选组合时明确说明，不自动选择备用
 参数。排序不访问行情库或数据库、不执行策略、不重算指标，也不改写任何已发布记录。
 
+``experiment freeze`` 子命令依据已发布样本内运行记录与结果包显式选择一组合格候选：
+必须给出组合序号与非空选择依据，拒绝不属于当前运行记录、失败、未执行、目标指标
+无定义或快照一致性异常的选择，不自动回退到排名首位。成功时把策略版本、规范化
+参数、固定运行条件、样本内 / 样本外两个区间、样本内结果运行标识与行情快照、目标
+指标及单位、排序方向与选择依据原子发布为独立不可变冻结记录 ``experiment-freeze.json``；
+不读取样本外价格，不访问行情库或数据库，也不改写已有记录或结果包。
+``experiment show-freeze`` 只读按冻结标识查回已发布冻结记录并打印所选内容。
+
 用法::
 
     cd backend
@@ -109,6 +117,17 @@
         --experiment-run-id '<experiment_run_id>' \
         --experiment-root '<experiment_root>' \
         --output-root '<output_root>'
+
+    python -m app.cli.backtest experiment freeze \
+        --experiment-run-id '<experiment_run_id>' \
+        --combination-ordinal '<ordinal>' \
+        --selection-rationale '<selection_rationale>' \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
+
+    python -m app.cli.backtest experiment show-freeze \
+        --freeze-id '<freeze_id>' \
+        --experiment-root '<experiment_root>'
 
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
@@ -166,6 +185,7 @@ from app.services.backtest import (
     EXECUTION_DIFF_STATUS_IDENTICAL,
     EXECUTION_FILENAME,
     EXPERIMENT_FILENAME,
+    EXPERIMENT_FREEZE_FILENAME,
     EXPERIMENT_RUN_FILENAME,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
@@ -187,6 +207,7 @@ from app.services.backtest import (
     ExecutionComparison,
     ExecutionEventRecord,
     ExperimentConditions,
+    ExperimentFreezeRecord,
     ExperimentRanking,
     ExperimentRecord,
     ExperimentRunRecord,
@@ -200,18 +221,22 @@ from app.services.backtest import (
     RunInput,
     ShortSampleInfo,
     assemble_instrument_spec,
+    build_experiment_freeze_record,
     build_experiment_record,
     build_experiment_run_record,
     build_parameter_preview,
     build_result_package,
     compare_result_packages,
     execute_in_sample_combinations,
+    find_experiment_freeze,
     find_experiment_preview,
     find_experiment_run,
     load_instrument_metadata,
     load_result_view,
+    parse_experiment_freeze_payload,
     parse_experiment_preview_payload,
     parse_experiment_run_payload,
+    publish_experiment_freeze_record,
     publish_experiment_record,
     publish_experiment_run_record,
     publish_result_package,
@@ -228,9 +253,11 @@ from app.services.market_store import MarketStore
 __all__ = [
     "build_parser",
     "compare_result_command",
+    "experiment_freeze_command",
     "experiment_preview_command",
     "experiment_rank_command",
     "experiment_run_command",
+    "experiment_show_freeze_command",
     "list_strategies_command",
     "main",
     "run_backtest_command",
@@ -460,7 +487,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     experiment = subparsers.add_parser(
         "experiment",
-        help="策略研究实验（执行前参数组合与区间预览、样本内批量执行与指标排序）",
+        help=(
+            "策略研究实验（执行前参数组合与区间预览、样本内批量执行、"
+            "指标排序与候选选择冻结）"
+        ),
     )
     experiment_subparsers = experiment.add_subparsers(
         dest="experiment_command", required=True
@@ -639,6 +669,60 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="回测结果根目录（只读发现运行记录引用的已发布结果包）",
     )
+    freeze = experiment_subparsers.add_parser(
+        "freeze",
+        help=(
+            "依据已发布样本内运行记录与结果包显式选择一组合格候选并保存选择依据，"
+            "原子发布不可变冻结记录（不读取样本外价格）"
+        ),
+    )
+    freeze.add_argument(
+        "--experiment-run-id",
+        required=True,
+        help="已发布实验运行记录的 32 位小写十六进制运行记录标识",
+    )
+    freeze.add_argument(
+        "--combination-ordinal",
+        "--ordinal",
+        dest="combination_ordinal",
+        required=True,
+        type=_parse_positive_int,
+        help="显式选择的候选组合序号（必须属于当前运行记录的合格候选）",
+    )
+    freeze.add_argument(
+        "--selection-rationale",
+        "--rationale",
+        dest="selection_rationale",
+        required=True,
+        help="非空选择依据（仅作研究提示，不自动判定优劣）",
+    )
+    freeze.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（读取预览与运行记录，并原子发布唯一新冻结记录目录）",
+    )
+    freeze.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（只读核对所选候选的结果包与行情快照）",
+    )
+    show_freeze = experiment_subparsers.add_parser(
+        "show-freeze",
+        help="只读按冻结标识查回已发布候选选择与冻结记录并打印所选内容",
+    )
+    show_freeze.add_argument(
+        "--freeze-id",
+        required=True,
+        help="已发布冻结记录的 32 位小写十六进制冻结标识",
+    )
+    show_freeze.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（按冻结标识只读发现已发布冻结记录）",
+    )
     return parser
 
 
@@ -665,6 +749,10 @@ async def _run(args: argparse.Namespace) -> int:
                 return await experiment_run_command(args)
             if args.experiment_command == "rank":
                 return experiment_rank_command(args)
+            if args.experiment_command == "freeze":
+                return experiment_freeze_command(args)
+            if args.experiment_command == "show-freeze":
+                return experiment_show_freeze_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -1434,6 +1522,162 @@ def experiment_rank_command(args: argparse.Namespace) -> int:
     _print_experiment_ranking(ranking)
     if ranking.anomalies or not ranking.ranked:
         return 1
+    return 0
+
+
+def _print_experiment_freeze(
+    record: ExperimentFreezeRecord,
+    directory: Path,
+    *,
+    readonly: bool,
+) -> None:
+    """打印候选选择冻结记录的稳定中文摘要。"""
+    conditions = record.conditions
+    resolved = conditions.resolved_spec
+    spec = resolved.spec
+    result = record.in_sample_result
+    if readonly:
+        print(
+            "冻结记录（只读查回；未访问行情库、数据库或样本外价格）"
+        )
+    else:
+        print(
+            "候选参数选择与冻结（依据样本内运行记录与结果包；"
+            "未访问行情库、数据库或样本外价格）"
+        )
+    print(f"冻结标识：{record.freeze_id}")
+    print(f"创建时间：{format_utc_datetime(record.created_at)}")
+    print(f"样本内运行记录标识：{record.experiment_run_id}")
+    print(f"预览实验标识：{record.preview_experiment_id}")
+    print(f"策略：{record.strategy_id}（版本 {record.strategy_version}）")
+    print(f"所选参数：{_format_experiment_parameters(record.parameters)}")
+    print(f"选择依据：{record.selection_rationale}")
+    print(
+        f"目标指标：{record.target_metric}"
+        f"（单位 {result.target_metric_unit}）"
+    )
+    print(f"排序方向：{record.sort_direction}")
+    print(
+        f"样本内结果：运行标识 {result.run_id}；"
+        f"组合序号 {result.ordinal}；第 {result.rank} 名；"
+        f"{record.target_metric}={result.target_metric_value}；"
+        f"行情快照 {result.data_snapshot_id}"
+    )
+    print("固定运行条件：")
+    print(f"  标的：{conditions.instrument_key}")
+    print(
+        "  初始资金："
+        + canonical_decimal(conditions.initial_capital, name="initial_capital")
+    )
+    print(f"  回看窗口 lookback_bars：{conditions.lookback_bars}")
+    print(
+        "  年化无风险利率："
+        + canonical_decimal(
+            conditions.risk_free_rate_annual,
+            name="risk_free_rate_annual",
+        )
+    )
+    print(
+        "  交易规格：price_tick="
+        + canonical_decimal(spec.price_tick, name="instrument_spec.price_tick")
+        + f"（来源 {resolved.sources.price_tick.value}），min_trade_unit="
+        + str(spec.min_trade_unit)
+        + f"（来源 {resolved.sources.min_trade_unit.value}），slippage="
+        + canonical_decimal(spec.slippage, name="instrument_spec.slippage")
+        + "，fee_per_unit="
+        + canonical_decimal(
+            spec.fee_per_unit, name="instrument_spec.fee_per_unit"
+        )
+    )
+    if conditions.currency is not None:
+        print(f"  币种：{conditions.currency}")
+    else:
+        print(
+            "  币种：null（原因："
+            f"{conditions.currency_unavailable_reason or '未提供'}）"
+        )
+    print("区间（Asia/Shanghai 本地交易日，端点包含）：")
+    for label, interval in (
+        ("样本内", record.in_sample),
+        ("样本外", record.out_of_sample),
+    ):
+        print(
+            f"  {label}：请求 {interval.start_date.isoformat()} → "
+            f"{interval.end_date.isoformat()}；实际 "
+            f"{format_utc_datetime(interval.first_session)} → "
+            f"{format_utc_datetime(interval.last_session)}"
+            f"（{interval.session_count} 个交易日）"
+        )
+    print(f"冻结记录：{directory / EXPERIMENT_FREEZE_FILENAME}")
+
+
+def experiment_freeze_command(
+    args: argparse.Namespace,
+    *,
+    registry: StrategyRegistry | None = None,
+) -> int:
+    """执行 ``experiment freeze``：发现运行记录与预览 → 显式选择 → 冻结发布。"""
+    _, run_payload = find_experiment_run(
+        args.experiment_root, args.experiment_run_id
+    )
+    run_record = parse_experiment_run_payload(run_payload)
+    if run_record.experiment_run_id != args.experiment_run_id:
+        raise ValueError(
+            "实验运行记录标识与请求不一致："
+            f"{run_record.experiment_run_id!r} != {args.experiment_run_id!r}"
+        )
+    active_registry = (
+        builtin_strategy_registry() if registry is None else registry
+    )
+    selection = active_registry.select(
+        run_record.strategy_id, run_record.strategy_version
+    )
+    if selection.descriptor.interval is not Interval.DAILY:
+        raise ValueError(
+            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+            f"{selection.descriptor.interval.value}，候选选择冻结仅支持 "
+            f"{Interval.DAILY.value}"
+        )
+    _, preview_payload = find_experiment_preview(
+        args.experiment_root, run_record.preview_experiment_id
+    )
+    preview = parse_experiment_preview_payload(
+        preview_payload, descriptor=selection.descriptor
+    )
+    if preview.experiment_id != run_record.preview_experiment_id:
+        raise ValueError(
+            "运行记录引用的预览实验标识与预览记录不一致："
+            f"{run_record.preview_experiment_id!r} != "
+            f"{preview.experiment_id!r}"
+        )
+    ranking = rank_experiment_run(run_record, args.output_root)
+    record = build_experiment_freeze_record(
+        run_record=run_record,
+        preview=preview,
+        ranking=ranking,
+        descriptor=selection.descriptor,
+        combination_ordinal=args.combination_ordinal,
+        selection_rationale=args.selection_rationale,
+    )
+    directory = publish_experiment_freeze_record(
+        record, args.experiment_root
+    )
+    _print_experiment_freeze(record, directory, readonly=False)
+    return 0
+
+
+def experiment_show_freeze_command(args: argparse.Namespace) -> int:
+    """执行 ``experiment show-freeze``：只读发现冻结记录并打印所选内容。"""
+    directory, payload = find_experiment_freeze(
+        args.experiment_root, args.freeze_id
+    )
+    record = parse_experiment_freeze_payload(payload)
+    if record.freeze_id != args.freeze_id:
+        raise ValueError(
+            "冻结记录标识与请求不一致："
+            f"{record.freeze_id!r} != {args.freeze_id!r}"
+        )
+    _print_experiment_freeze(record, directory, readonly=True)
     return 0
 
 

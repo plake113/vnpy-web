@@ -12,12 +12,16 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标、
 `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
 `python -m app.cli.backtest experiment preview`、样本内批量执行
-`python -m app.cli.backtest experiment run` 与样本内指标排序
-`python -m app.cli.backtest experiment rank`（独立实验根目录发布不可变预览与运行记录；
-预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；运行按预览顺序执行样本内
-有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；排序只读核对结果包行情快照 /
-固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，仅对已完成且有定义的指标按原精度
-稳定排序并保留排除原因；单标的日线首版，结果以文件为唯一事实来源，
+`python -m app.cli.backtest experiment run`、样本内指标排序
+`python -m app.cli.backtest experiment rank` 与候选参数显式选择冻结
+`python -m app.cli.backtest experiment freeze|show-freeze`（独立实验根目录发布不可变预览、
+运行与冻结记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
+运行按预览顺序执行样本内有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；
+排序只读核对结果包行情快照 / 固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，
+仅对已完成且有定义的指标按原精度稳定排序并保留排除原因；冻结只允许基于运行记录与排序结果
+显式选择一组合格候选并保存非空依据，固定策略版本、参数、条件、两个区间、样本内结果标识 /
+快照、指标与排序方向，拒绝失败 / 未执行 / 无定义 / 非当前实验候选且不自动回退，不读取
+样本外价格、不覆盖原记录；单标的日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
 不写数据库；页面与调度尚未交付）；
@@ -43,9 +47,11 @@ P0 策略研究与回测对比验收见
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
   `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
   `python -m app.cli.backtest experiment preview`、样本内批量执行
-  `python -m app.cli.backtest experiment run` 与样本内指标排序
-  `python -m app.cli.backtest experiment rank`（预览只核对配置与参考日历，运行按预览顺序执行样本内
-  有效组合并原子发布结果包与独立运行记录，排序只读核对快照 / 固定条件一致性并稳定排序），以及只读结果查询
+  `python -m app.cli.backtest experiment run`、样本内指标排序
+  `python -m app.cli.backtest experiment rank` 与候选参数显式选择冻结
+  `python -m app.cli.backtest experiment freeze|show-freeze`（预览只核对配置与参考日历，
+  运行按预览顺序执行样本内有效组合并原子发布结果包与独立运行记录，排序只读核对快照 /
+  固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -78,7 +84,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -510,6 +516,19 @@ python -m app.cli.backtest experiment rank \
     --experiment-run-id '<experiment_run_id>' \
     --experiment-root '<experiment_root>' \
     --output-root '<output_root>'
+
+# 候选参数选择与冻结：基于已发布样本内运行记录显式选择一组合格候选并保存依据
+python -m app.cli.backtest experiment freeze \
+    --experiment-run-id '<experiment_run_id>' \
+    --combination-ordinal '<positive_integer>' \
+    --selection-rationale '<non_empty_text>' \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
+
+# 只读查回已发布冻结记录（不访问行情库 / 数据库，不要求当前策略声明仍一致）
+python -m app.cli.backtest experiment show-freeze \
+    --freeze-id '<experiment_freeze_id>' \
+    --experiment-root '<experiment_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -620,6 +639,26 @@ python -m app.cli.backtest experiment rank \
   正常参与；同值按规范化参数顺序稳定展示；失败、未执行与指标无定义的组合保留原状态与排除原因。
   没有可选组合时明确说明且不自动选择备用参数并返回非零退出；排序前后已发布运行记录、结果包与
   实验记录均不改写。
+- `experiment freeze` 依据已发布样本内运行记录 `--experiment-run-id` 与显式候选序号
+  `--combination-ordinal`、非空选择依据 `--selection-rationale` 冻结一个合格候选，不预选、
+  不自动回退到排名首位或备用参数。执行前只读发现运行记录及其 `preview_experiment_id` 引用的
+  预览记录，按当前策略声明与固定 `lookback_bars` 重算核对预览、运行记录、排序结果（逐包核对
+  快照 / 固定条件 / 环境 / 指标一致性）与所选候选；只读取实验根与结果包，不访问行情库、
+  数据库或样本外价格。缺失选择依据、未知 / 不属于当前实验的候选序号、`failed`、`not_executed`、
+  目标指标无定义 / 未进入排名、排除后无合格候选或排序存在异常时明确拒绝、非零退出、不发布
+  记录，且绝不自动选择其他候选。成功时在 `--experiment-root` 下唯一新目录原子发布不可变
+  `experiment-freeze.json`（`schema = "backtest.experiment_freeze"`、`schema_version = 1`），
+  固定策略标识 / 版本、规范化参数、固定运行条件、样本内与样本外区间（样本外区间取自引用
+  预览记录）、目标指标与单位、排序方向、所选候选的样本内结果运行标识 / 行情快照 / 组合序号 /
+  名次 / 指标原值及选择依据；只追加不覆盖，原预览、运行记录与结果包字节不变，同一候选再次
+  显式冻结生成独立新记录。冻结记录严格解析并校验 schema / 版本与规范往返，后续阶段可只读
+  复核冻结记录与运行记录、预览、排序及当前策略声明的一致性，策略声明变更或参数被篡改时
+  明确拒绝而不会静默替换已冻结候选；发布失败清理临时目录并保留已有冻结记录与结果包。
+- `experiment show-freeze` 只读发现 `--experiment-root` 下与 `--freeze-id` 匹配的唯一冻结
+  记录并打印所选参数、依据、策略版本、固定条件、两个区间、目标指标 / 排序方向及样本内
+  结果标识 / 快照；不访问行情库或数据库、不要求当前策略登记表仍可用、不改写任何文件；
+  未知标识、重复标识、损坏记录或未知 schema 版本拒绝并返回非零退出。设计决策见
+  [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
 
 ### 结果包与指标
 
