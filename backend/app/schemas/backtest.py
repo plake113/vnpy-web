@@ -1,15 +1,16 @@
-"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85 / #86 / #87）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82–#88）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
 数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，以及逐日 / 持仓 / 执行
-事件明细，不返回平仓交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段
+事件 / 平仓交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段
 保持 ``null``，并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。
 列表项只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选
 条件（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。逐日
 净值与双曲线回撤明细（#85）按行保留原包字段与两条曲线各自的峰值 / 回撤，不重算；
 逐日持仓明细（#86）按会话与原始批次顺序保留 ``positions.jsonl`` 原记录字段；
 执行事件账本明细（#87）按 ``seq`` 升序保留 ``executions.jsonl`` 原记录字段，非成交
-事件缺失的成交字段保持 ``null``。
+事件缺失的成交字段保持 ``null``；平仓交易明细（#88）按原始平仓顺序保留
+``trades.jsonl`` 原记录字段，同一批次多次部分平仓逐笔返回、不合并。
 """
 
 from __future__ import annotations
@@ -288,6 +289,40 @@ class BacktestExecutionRecordRead(BaseModel):
     )
     realized_pnl: str | None = Field(
         description="适用时的已实现盈亏（规范十进制字符串）；非成交事件为 null"
+    )
+
+
+class BacktestTradeRecordRead(BaseModel):
+    """平仓交易明细的一条已发布记录（#88）。
+
+    字段与 ``trades.jsonl`` 原记录一一对应（不含每条记录的 ``schema`` /
+    ``schema_version`` 标记），十进制保持规范十进制字符串原样，不重新计算费用、
+    盈亏或分摊。每次策略平仓或保护性止损成交各占一行，同一批次多次部分平仓共享
+    ``lot_id`` 并逐笔返回、不按批次合并；仅开仓未平仓不产生记录。``outcome`` 为
+    稳定分类码（``WIN`` / ``LOSS`` / ``BREAKEVEN``），保本是真实结果而非缺失。
+    """
+
+    lot_id: int = Field(description="仓位批次标识")
+    instrument_key: str = Field(description="标的复合键")
+    direction: Direction = Field(description="批次方向（LONG / SHORT）")
+    entry_time: datetime = Field(description="入场时刻（带时区 UTC）")
+    entry_price: str = Field(description="入场价格（规范十进制字符串）")
+    exit_time: datetime = Field(description="出场时刻（带时区 UTC）")
+    exit_price: str = Field(description="出场价格（规范十进制字符串）")
+    qty: int = Field(description="本次平仓数量（正整数）")
+    allocated_open_fee: str = Field(
+        description="本次平仓分摊的原批次开仓费用（规范十进制字符串）"
+    )
+    close_fee: str = Field(description="本次平仓费用（规范十进制字符串）")
+    realized_pnl: str = Field(description="已实现净盈亏（规范十进制字符串）")
+    outcome: str = Field(
+        description="净盈亏分类（WIN / LOSS / BREAKEVEN）"
+    )
+    holding_sessions: int = Field(
+        description="持仓交易会话数（出场会话序号减入场会话序号，非负整数）"
+    )
+    holding_calendar_days: int = Field(
+        description="持仓自然日数（出场与入场时刻间隔整自然日，非负整数）"
     )
 
 

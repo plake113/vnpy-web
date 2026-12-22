@@ -1,5 +1,5 @@
-"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓 / 执行明细查询
-（#82 / #83 / #84 / #85 / #86 / #87）。
+"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓 / 执行 / 平仓交易明细查询
+（#82 / #83 / #84 / #85 / #86 / #87 / #88）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -26,6 +26,9 @@
 - 执行事件明细按 ``seq`` 严格升序分页返回 ``executions.jsonl`` 原记录字段，保留同
   会话内执行次序与整批拒绝、跳过、过期、结束、调止损等非成交事件，缺省成交字段
   保持 ``null``；十进制原样返回、不重算；
+- 平仓交易明细按原始平仓顺序分页返回 ``trades.jsonl`` 原记录字段，同一批次多次部分
+  平仓逐笔返回、不合并，保留分摊开仓费、平仓费、净盈亏、结果分类与持仓跨度；
+  十进制原样返回、不重算；
 - 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
 """
 
@@ -69,6 +72,7 @@ from app.schemas.backtest import (
     BacktestStrategyIdentityRead,
     BacktestStrategyRead,
     BacktestTradabilityRead,
+    BacktestTradeRecordRead,
 )
 from app.schemas.common import Page
 from app.services.backtest.metrics import SHORT_SAMPLE_KEY
@@ -78,6 +82,7 @@ from app.services.backtest.package import (
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     POSITION_FILENAME,
+    TRADE_FILENAME,
 )
 from app.services.backtest.view import (
     SUPPORTED_RESULT_SCHEMA_VERSIONS,
@@ -121,6 +126,9 @@ _EXECUTION_KINDS = frozenset(
         "rejected",
     }
 )
+
+#: 平仓交易记录的净盈亏结果分类（trades.jsonl 的 ``outcome`` 字段）。
+_TRADE_OUTCOMES = frozenset({"WIN", "LOSS", "BREAKEVEN"})
 
 logger = logging.getLogger(__name__)
 
@@ -1177,6 +1185,78 @@ def _build_execution_records(
     return records
 
 
+def _build_trade_record(
+    row: Mapping[str, Any],
+    *,
+    name: str,
+) -> BacktestTradeRecordRead:
+    """把一行已校验的 ``trades.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    outcome = _require_str(row, "outcome", name=name)
+    if outcome not in _TRADE_OUTCOMES:
+        raise ValueError(
+            f"{name}.outcome 必须是 WIN / LOSS / BREAKEVEN：{outcome!r}"
+        )
+    record = BacktestTradeRecordRead(
+        lot_id=_require_int(row, "lot_id", name=name, minimum=1),
+        instrument_key=_require_str(row, "instrument_key", name=name),
+        direction=_require_direction(row, "direction", name=name),
+        entry_time=_parse_utc_datetime(
+            _require_str(row, "entry_time", name=name),
+            name=f"{name}.entry_time",
+        ),
+        entry_price=_require_decimal(row, "entry_price", name=name),
+        exit_time=_parse_utc_datetime(
+            _require_str(row, "exit_time", name=name),
+            name=f"{name}.exit_time",
+        ),
+        exit_price=_require_decimal(row, "exit_price", name=name),
+        qty=_require_int(row, "qty", name=name, minimum=1),
+        allocated_open_fee=_require_decimal(
+            row, "allocated_open_fee", name=name
+        ),
+        close_fee=_require_decimal(row, "close_fee", name=name),
+        realized_pnl=_require_decimal(row, "realized_pnl", name=name),
+        outcome=outcome,
+        holding_sessions=_require_int(
+            row, "holding_sessions", name=name, minimum=0
+        ),
+        holding_calendar_days=_require_int(
+            row, "holding_calendar_days", name=name, minimum=0
+        ),
+    )
+    if record.exit_time < record.entry_time:
+        raise ValueError(
+            f"{name}.exit_time 不能早于 entry_time："
+            f"{record.exit_time.isoformat()} < {record.entry_time.isoformat()}"
+        )
+    return record
+
+
+def _build_trade_records(
+    view: ResultView,
+) -> list[BacktestTradeRecordRead]:
+    """按文件顺序投影平仓交易：保持原始平仓顺序，``exit_time`` 非递减。
+
+    同一批次多次部分平仓各占一行并共享 ``lot_id``，不按批次合并、不重排同会话
+    成交、不把开仓计作平仓，也不调整十进制精度；保本（``BREAKEVEN``）与真实零值
+    原样保留。
+    """
+    records: list[BacktestTradeRecordRead] = []
+    previous_exit: datetime | None = None
+    for index, row in enumerate(view.trades, start=1):
+        label = f"{TRADE_FILENAME} 第 {index} 条记录"
+        record = _build_trade_record(row, name=label)
+        if previous_exit is not None and record.exit_time < previous_exit:
+            raise ValueError(
+                f"{label} 的 exit_time 必须按平仓顺序非递减："
+                f"{record.exit_time.isoformat()} < "
+                f"{previous_exit.isoformat()}"
+            )
+        previous_exit = record.exit_time
+        records.append(record)
+    return records
+
+
 def _matches_list_filters(
     item: BacktestResultListItemRead,
     *,
@@ -1610,6 +1690,40 @@ class BacktestResultQueryService:
             records[offset : offset + page_size] if offset < total else []
         )
         return Page[BacktestExecutionRecordRead].create(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
+    def list_trade_records(
+        self,
+        run_id: str,
+        *,
+        page: int,
+        page_size: int,
+    ) -> Page[BacktestTradeRecordRead]:
+        """按运行标识分页返回平仓交易明细（保持原始平仓顺序）。
+
+        逐行内容直接取自结果包 ``trades.jsonl``，同一批次多次部分平仓各占一行、
+        不合并，保留结果分类与持仓交易会话数 / 自然日数，不重算费用或盈亏、不重排、
+        不调整十进制精度，也不修改任何结果文件。
+        """
+        root, directory, view, _ = self._load_located_package(run_id)
+        try:
+            records = _build_trade_records(view)
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc
+        total = len(records)
+        offset = (page - 1) * page_size
+        items = (
+            records[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestTradeRecordRead].create(
             items=items,
             total=total,
             page=page,
