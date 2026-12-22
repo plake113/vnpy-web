@@ -13,15 +13,19 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
 `python -m app.cli.backtest experiment preview`、样本内批量执行
 `python -m app.cli.backtest experiment run`、样本内指标排序
-`python -m app.cli.backtest experiment rank` 与候选参数显式选择冻结
-`python -m app.cli.backtest experiment freeze|show-freeze`（独立实验根目录发布不可变预览、
-运行与冻结记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
+`python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
+`python -m app.cli.backtest experiment freeze|show-freeze` 与独立样本外回测
+`python -m app.cli.backtest experiment run-out-of-sample`（独立实验根目录发布不可变预览、
+运行、冻结与样本外运行记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
 运行按预览顺序执行样本内有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；
 排序只读核对结果包行情快照 / 固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，
 仅对已完成且有定义的指标按原精度稳定排序并保留排除原因；冻结只允许基于运行记录与排序结果
 显式选择一组合格候选并保存非空依据，固定策略版本、参数、条件、两个区间、样本内结果标识 /
 快照、指标与排序方向，拒绝失败 / 未执行 / 无定义 / 非当前实验候选且不自动回退，不读取
-样本外价格、不覆盖原记录；单标的日线首版，结果以文件为唯一事实来源，
+样本外价格、不覆盖原记录；独立样本外回测仅从有效冻结记录启动，禁止临时覆盖版本 / 参数 /
+条件，新建账户与观察窗口且只用样本外区间日线重新预热，复用归属校验与日线执行规则独立发布
+结果包并追加不可变样本外运行记录，不改写样本内文件 / 未执行声明 / 排序 / 冻结内容；单标的
+日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
 不写数据库；页面与调度尚未交付）；
@@ -48,10 +52,12 @@ P0 策略研究与回测对比验收见
   `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
   `python -m app.cli.backtest experiment preview`、样本内批量执行
   `python -m app.cli.backtest experiment run`、样本内指标排序
-  `python -m app.cli.backtest experiment rank` 与候选参数显式选择冻结
-  `python -m app.cli.backtest experiment freeze|show-freeze`（预览只核对配置与参考日历，
+  `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
+  `python -m app.cli.backtest experiment freeze|show-freeze` 与独立样本外回测
+  `python -m app.cli.backtest experiment run-out-of-sample`（预览只核对配置与参考日历，
   运行按预览顺序执行样本内有效组合并原子发布结果包与独立运行记录，排序只读核对快照 /
-  固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回），以及只读结果查询
+  固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回，样本外仅从有效
+  冻结记录启动并独立发布结果包与不可变样本外运行记录），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -84,7 +90,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -98,7 +104,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行、样本内指标排序与留痕）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行、样本内指标排序、独立样本外回测与留痕）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -529,6 +535,12 @@ python -m app.cli.backtest experiment freeze \
 python -m app.cli.backtest experiment show-freeze \
     --freeze-id '<experiment_freeze_id>' \
     --experiment-root '<experiment_root>'
+
+# 独立样本外回测：仅从有效冻结记录启动，独立账户与观察窗口，追加不可变样本外运行记录
+python -m app.cli.backtest experiment run-out-of-sample \
+    --freeze-id '<experiment_freeze_id>' \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -659,6 +671,21 @@ python -m app.cli.backtest experiment show-freeze \
   结果标识 / 快照；不访问行情库或数据库、不要求当前策略登记表仍可用、不改写任何文件；
   未知标识、重复标识、损坏记录或未知 schema 版本拒绝并返回非零退出。设计决策见
   [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
+- `experiment run-out-of-sample` 只能按已发布 `--freeze-id` 启动，只接受冻结标识、
+  实验根、结果根与可选行情库根路径，禁止临时覆盖策略版本、参数、运行条件或区间。
+  启动前只读复核冻结记录、当前策略版本与描述符、冻结引用的样本内运行记录 / 预览记录、
+  样本内排序与结果包快照一致性；缺少对应策略版本、策略定义变化、来源或参数 / 条件 /
+  区间被篡改、排序存在异常或缺少行情库目录时停止且不自动换参、不产生样本外记录或结果包。
+  执行时按冻结样本外区间重新校验参考交易日历，每次新建独立账户（相同初始资金、空仓）、
+  策略实例、指标、滚动观察窗口与风险状态，只加载样本外区间日线并重新预热，不继承样本内
+  ATR14、仓位、执行反馈或观察历史；复用逐行行情归属校验、日线执行规则与六文件结果包
+  原子发布，独立生成样本外快照与结果包，与相同配置下单独运行后段的结果除 manifest 运行
+  标识 / 创建时间外逐文件一致。成功或运行期失败都在实验根唯一新目录原子发布不可变
+  `experiment-out-of-sample-run.json`（`schema = "backtest.experiment_out_of_sample_run"`、
+  `schema_version = 1`），记录冻结标识、来源运行 / 预览标识、策略与参数、固定条件、样本外
+  区间、目标指标 / 排序方向与成功运行标识 / 快照 / 指标或失败原因；失败不留半成品结果包，
+  既有样本内预览、运行、冻结记录、结果包、排序及单次运行未执行声明均不改写，重复运行
+  或只修改样本外价格只追加新记录与结果包。首次交付不提供实验 HTTP 接口。
 
 ### 结果包与指标
 
@@ -889,6 +916,8 @@ npm run build          # 生产构建
   数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
+- 实验后续阶段：样本内与样本外分段报告、失败重试与历史保留（已交付预览、样本内批量执行、
+  样本内排序、显式选择冻结与独立样本外回测，见上方“回测 V2”小节）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

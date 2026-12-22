@@ -22,6 +22,9 @@ from typing import Any, cast
 
 from app.services.backtest.experiment import ExperimentRecord
 from app.services.backtest.experiment_freeze import ExperimentFreezeRecord
+from app.services.backtest.experiment_out_of_sample import (
+    ExperimentOutOfSampleRunRecord,
+)
 from app.services.backtest.experiment_run import ExperimentRunRecord
 from app.services.backtest.publish import _rename_noreplace, _write_artifact
 
@@ -29,16 +32,21 @@ __all__ = [
     "EXPERIMENT_FILENAME",
     "EXPERIMENT_FREEZE_FILENAME",
     "EXPERIMENT_FREEZE_TEMP_DIR_PREFIX",
+    "EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME",
+    "EXPERIMENT_OUT_OF_SAMPLE_RUN_TEMP_DIR_PREFIX",
     "EXPERIMENT_RUN_FILENAME",
     "EXPERIMENT_RUN_TEMP_DIR_PREFIX",
     "EXPERIMENT_TEMP_DIR_PREFIX",
     "experiment_directory_name",
     "experiment_freeze_directory_name",
+    "experiment_out_of_sample_run_directory_name",
     "experiment_run_directory_name",
     "find_experiment_freeze",
+    "find_experiment_out_of_sample_run",
     "find_experiment_preview",
     "find_experiment_run",
     "publish_experiment_freeze_record",
+    "publish_experiment_out_of_sample_run_record",
     "publish_experiment_record",
     "publish_experiment_run_record",
 ]
@@ -52,6 +60,9 @@ EXPERIMENT_RUN_FILENAME = "experiment-run.json"
 #: 单个实验冻结目录内的唯一记录文件名；发布后不可改写。
 EXPERIMENT_FREEZE_FILENAME = "experiment-freeze.json"
 
+#: 单个样本外运行目录内的唯一记录文件名；发布后不可改写。
+EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME = "experiment-out-of-sample-run.json"
+
 #: 实验预览根下的隐藏临时目录前缀。
 EXPERIMENT_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-"
 
@@ -60,6 +71,11 @@ EXPERIMENT_RUN_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-run-"
 
 #: 实验冻结根下的隐藏临时目录前缀。
 EXPERIMENT_FREEZE_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-freeze-"
+
+#: 实验样本外运行根下的隐藏临时目录前缀。
+EXPERIMENT_OUT_OF_SAMPLE_RUN_TEMP_DIR_PREFIX = (
+    ".tmp-backtest-experiment-out-of-sample-run-"
+)
 
 _MAX_COLLISION_ATTEMPTS = 10_000
 _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
@@ -139,6 +155,23 @@ def experiment_freeze_directory_name(
     )
 
 
+def experiment_out_of_sample_run_directory_name(
+    record: ExperimentOutOfSampleRunRecord, *, attempt: int = 0
+) -> str:
+    """生成实验样本外运行目录名：UTC 时间戳 + 策略标识片段 + 运行标识短哈希。"""
+    if not isinstance(record, ExperimentOutOfSampleRunRecord):
+        raise ValueError(
+            f"record 必须是 ExperimentOutOfSampleRunRecord：{record!r}"
+        )
+    return _record_directory_name(
+        created_at=record.created_at,
+        strategy_id=record.strategy_id,
+        record_id=record.out_of_sample_run_id,
+        attempt=attempt,
+        fallback_slug="experiment-out-of-sample",
+    )
+
+
 def _prepare_experiment_root(experiment_root: Path | str) -> Path:
     root = _normalize_experiment_root(experiment_root)
     if root.exists():
@@ -215,6 +248,44 @@ def _publish_experiment_freeze_directory(
     raise FileExistsError(
         f"无法为实验冻结 {record.freeze_id!r} 生成不冲突的实验目录："
         f"已尝试 {_MAX_COLLISION_ATTEMPTS} 个目录名"
+    )
+
+
+def _publish_experiment_out_of_sample_run_directory(
+    temp_dir: Path,
+    root: Path,
+    record: ExperimentOutOfSampleRunRecord,
+) -> Path:
+    for attempt in range(_MAX_COLLISION_ATTEMPTS):
+        target = root / experiment_out_of_sample_run_directory_name(
+            record, attempt=attempt
+        )
+        try:
+            _rename_noreplace(temp_dir, target)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                continue
+            raise
+        return target
+    raise FileExistsError(
+        f"无法为实验样本外运行 {record.out_of_sample_run_id!r} 生成不冲突的"
+        f"实验目录：已尝试 {_MAX_COLLISION_ATTEMPTS} 个目录名"
+    )
+
+
+def _serialize_experiment_out_of_sample_run_record(
+    record: ExperimentOutOfSampleRunRecord,
+) -> str:
+    payload = record.to_payload()
+    return (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+            indent=2,
+        )
+        + "\n"
     )
 
 
@@ -332,6 +403,39 @@ def publish_experiment_freeze_record(
     try:
         _write_artifact(temp_dir / EXPERIMENT_FREEZE_FILENAME, content)
         return _publish_experiment_freeze_directory(temp_dir, root, record)
+    except BaseException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+def publish_experiment_out_of_sample_run_record(
+    record: ExperimentOutOfSampleRunRecord,
+    experiment_root: Path | str,
+) -> Path:
+    """把样本外运行记录原子发布到实验根下的唯一新目录并返回目录路径。
+
+    :raises ValueError: ``record`` 或根目录参数非法
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    :raises OSError: 写文件或发布失败（临时目录已清理）
+    """
+    if not isinstance(record, ExperimentOutOfSampleRunRecord):
+        raise ValueError(
+            f"record 必须是 ExperimentOutOfSampleRunRecord：{record!r}"
+        )
+    root = _prepare_experiment_root(experiment_root)
+    content = _serialize_experiment_out_of_sample_run_record(record)
+    temp_dir = Path(
+        tempfile.mkdtemp(
+            prefix=EXPERIMENT_OUT_OF_SAMPLE_RUN_TEMP_DIR_PREFIX, dir=root
+        )
+    )
+    try:
+        _write_artifact(
+            temp_dir / EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME, content
+        )
+        return _publish_experiment_out_of_sample_run_directory(
+            temp_dir, root, record
+        )
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
@@ -485,5 +589,53 @@ def find_experiment_freeze(
         raise ValueError(
             f"冻结标识冲突：{freeze_id} 对应 {len(matches)} 个冻结记录目录"
             f"（{names}），已停止"
+        )
+    return matches[0]
+
+
+def find_experiment_out_of_sample_run(
+    experiment_root: Path | str,
+    out_of_sample_run_id: str,
+) -> tuple[Path, Mapping[str, Any]]:
+    """按样本外运行标识在实验根下发现唯一的已发布样本外运行记录。
+
+    只扫描实验根的非隐藏直接子目录及其 ``experiment-out-of-sample-run.json``；
+    隐藏临时目录与损坏到无法解析的文件跳过。找不到是未知标识，多个匹配是标识
+    冲突，均拒绝。
+
+    :raises ValueError: 样本外运行标识非法、实验根不存在或未找到/冲突匹配记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    if (
+        not isinstance(out_of_sample_run_id, str)
+        or _EXPERIMENT_ID_PATTERN.fullmatch(out_of_sample_run_id) is None
+    ):
+        raise ValueError(
+            "out_of_sample_run_id 必须是 32 位小写十六进制 UUID："
+            f"{out_of_sample_run_id!r}"
+        )
+    root = _existing_experiment_root(experiment_root)
+    matches: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME
+        if not record_path.is_file():
+            continue
+        payload = _read_json_object(record_path)
+        if payload is None:
+            continue
+        if payload.get("out_of_sample_run_id") == out_of_sample_run_id:
+            matches.append((entry, payload))
+    if not matches:
+        raise ValueError(
+            f"未知样本外运行记录标识：{out_of_sample_run_id}；实验根 {root} 下"
+            f"未找到匹配的 {EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(directory.name for directory, _ in matches)
+        raise ValueError(
+            f"样本外运行记录标识冲突：{out_of_sample_run_id} 对应 {len(matches)} 个"
+            f"运行记录目录（{names}），已停止"
         )
     return matches[0]

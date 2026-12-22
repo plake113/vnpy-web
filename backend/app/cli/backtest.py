@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -72,6 +72,17 @@
 不读取样本外价格，不访问行情库或数据库，也不改写已有记录或结果包。
 ``experiment show-freeze`` 只读按冻结标识查回已发布冻结记录并打印所选内容。
 
+``experiment run-out-of-sample`` 子命令仅从有效冻结记录启动独立样本外回测：固定使用
+冻结的策略版本、规范化参数、固定运行条件与样本外区间，不提供任何临时覆盖入口；
+启动前只读复核冻结记录与其引用的样本内运行记录、预览记录和排序结果一致性，缺少
+对应策略版本或校验失败时停止且不自动换参。样本外运行从相同初始资金与空仓开始，
+新建账户、指标、滚动观察窗口、策略实例与风险状态，只加载样本外区间日线预热，
+不继承样本内 ATR14、仓位或执行反馈；复用行情归属校验、日线执行规则、六文件结果包
+构建与原子发布。成功或运行期失败都在实验根追加不可变
+``experiment-out-of-sample-run.json``，记录对冻结候选与来源记录的引用；成功记录
+运行标识、行情快照与指标，失败保留可读原因且不留下半成品结果包；不修改样本内
+文件、单次运行未执行声明、排序或冻结内容。
+
 用法::
 
     cd backend
@@ -128,6 +139,11 @@
     python -m app.cli.backtest experiment show-freeze \
         --freeze-id '<freeze_id>' \
         --experiment-root '<experiment_root>'
+
+    python -m app.cli.backtest experiment run-out-of-sample \
+        --freeze-id '<freeze_id>' \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
 
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
@@ -186,6 +202,7 @@ from app.services.backtest import (
     EXECUTION_FILENAME,
     EXPERIMENT_FILENAME,
     EXPERIMENT_FREEZE_FILENAME,
+    EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME,
     EXPERIMENT_RUN_FILENAME,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
@@ -208,6 +225,7 @@ from app.services.backtest import (
     ExecutionEventRecord,
     ExperimentConditions,
     ExperimentFreezeRecord,
+    ExperimentOutOfSampleRunRecord,
     ExperimentRanking,
     ExperimentRecord,
     ExperimentRunRecord,
@@ -228,6 +246,7 @@ from app.services.backtest import (
     build_result_package,
     compare_result_packages,
     execute_in_sample_combinations,
+    execute_out_of_sample_run,
     find_experiment_freeze,
     find_experiment_preview,
     find_experiment_run,
@@ -237,15 +256,18 @@ from app.services.backtest import (
     parse_experiment_preview_payload,
     parse_experiment_run_payload,
     publish_experiment_freeze_record,
+    publish_experiment_out_of_sample_run_record,
     publish_experiment_record,
     publish_experiment_run_record,
     publish_result_package,
     rank_experiment_run,
     run_daily_backtest,
     serialize_parameter_value,
+    validate_experiment_freeze_descriptor,
     validate_experiment_interval_dates,
     validate_experiment_intervals,
     validate_experiment_ranking,
+    verify_experiment_freeze_against_sources,
 )
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 from app.services.market_store import MarketStore
@@ -257,6 +279,7 @@ __all__ = [
     "experiment_preview_command",
     "experiment_rank_command",
     "experiment_run_command",
+    "experiment_run_out_of_sample_command",
     "experiment_show_freeze_command",
     "list_strategies_command",
     "main",
@@ -489,7 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
         "experiment",
         help=(
             "策略研究实验（执行前参数组合与区间预览、样本内批量执行、"
-            "指标排序与候选选择冻结）"
+            "指标排序、候选选择冻结与独立样本外回测）"
         ),
     )
     experiment_subparsers = experiment.add_subparsers(
@@ -723,6 +746,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="实验根目录（按冻结标识只读发现已发布冻结记录）",
     )
+    run_out_of_sample = experiment_subparsers.add_parser(
+        "run-out-of-sample",
+        help=(
+            "仅从有效冻结记录启动独立样本外回测：独立账户与观察窗口、"
+            "复用归属校验与结果包原子发布，并追加不可变样本外运行记录"
+        ),
+    )
+    run_out_of_sample.add_argument(
+        "--freeze-id",
+        required=True,
+        help="已发布冻结记录的 32 位小写十六进制冻结标识",
+    )
+    run_out_of_sample.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（读取冻结与来源记录，并原子发布唯一新样本外运行记录目录）",
+    )
+    run_out_of_sample.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（样本外结果包独立原子发布，不覆盖已有结果）",
+    )
+    run_out_of_sample.add_argument(
+        "--market-root",
+        default=None,
+        type=_parse_path,
+        help="行情库根目录（默认取 Settings.market_root）",
+    )
     return parser
 
 
@@ -753,6 +806,8 @@ async def _run(args: argparse.Namespace) -> int:
                 return experiment_freeze_command(args)
             if args.experiment_command == "show-freeze":
                 return experiment_show_freeze_command(args)
+            if args.experiment_command == "run-out-of-sample":
+                return experiment_run_out_of_sample_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -1678,6 +1733,165 @@ def experiment_show_freeze_command(args: argparse.Namespace) -> int:
             f"{record.freeze_id!r} != {args.freeze_id!r}"
         )
     _print_experiment_freeze(record, directory, readonly=True)
+    return 0
+
+
+_OUT_OF_SAMPLE_STATUS_LABELS: dict[str, str] = {
+    RUN_STATUS_COMPLETED: "已完成",
+    RUN_STATUS_FAILED: "失败",
+}
+
+
+def _print_experiment_out_of_sample_run(
+    freeze: ExperimentFreezeRecord,
+    freeze_directory: Path,
+    record: ExperimentOutOfSampleRunRecord,
+    directory: Path,
+) -> None:
+    """打印独立样本外回测的稳定中文摘要。"""
+    conditions = record.conditions
+    interval = record.interval
+    print(
+        "独立样本外回测（仅从有效冻结记录启动；独立账户与观察窗口，"
+        "仅加载样本外区间日线预热）"
+    )
+    print(f"样本外运行记录标识：{record.out_of_sample_run_id}")
+    print(f"冻结标识：{record.freeze_id}")
+    print(f"冻结记录：{freeze_directory / EXPERIMENT_FREEZE_FILENAME}")
+    print(f"样本内运行记录标识：{record.experiment_run_id}")
+    print(f"预览实验标识：{record.preview_experiment_id}")
+    print(f"创建时间：{format_utc_datetime(record.created_at)}")
+    print(f"策略：{record.strategy_id}（版本 {record.strategy_version}）")
+    print(f"所选参数：{_format_experiment_parameters(record.parameters)}")
+    print("固定运行条件：")
+    print(f"  标的：{conditions.instrument_key}")
+    print(
+        "  初始资金："
+        + canonical_decimal(conditions.initial_capital, name="initial_capital")
+    )
+    print(f"  回看窗口 lookback_bars：{conditions.lookback_bars}")
+    print(
+        "  年化无风险利率："
+        + canonical_decimal(
+            conditions.risk_free_rate_annual,
+            name="risk_free_rate_annual",
+        )
+    )
+    print(
+        "样本外区间：请求 "
+        f"{interval.start_date.isoformat()} → {interval.end_date.isoformat()}；"
+        f"实际 {format_utc_datetime(interval.first_session)} → "
+        f"{format_utc_datetime(interval.last_session)}"
+        f"（{interval.session_count} 个交易日）"
+    )
+    print(f"目标指标：{record.target_metric}")
+    print(f"排序方向：{record.sort_direction}")
+    print(f"状态：{_OUT_OF_SAMPLE_STATUS_LABELS[record.status]}")
+    if record.status == RUN_STATUS_COMPLETED:
+        print(f"运行标识：{record.run_id}")
+        print(f"行情快照：{record.data_snapshot_id}")
+        metrics = record.metrics or {}
+        rendered = "；".join(
+            f"{key}={_format_run_metric_value(metrics, key)}"
+            for key in _RUN_METRIC_KEYS
+        )
+        print(f"指标：{rendered}")
+        print(
+            f"目标指标 {record.target_metric}："
+            f"{_format_run_metric_value(metrics, record.target_metric)}"
+        )
+    else:
+        print(f"失败原因：{record.failure_reason}")
+    print(
+        "样本外运行记录："
+        f"{directory / EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME}"
+    )
+
+
+def experiment_run_out_of_sample_command(
+    args: argparse.Namespace,
+    *,
+    market_store: MarketStore | None = None,
+    registry: StrategyRegistry | None = None,
+) -> int:
+    """执行 ``experiment run-out-of-sample``：复核冻结来源 → 独立样本外执行 → 发布。"""
+    freeze_directory, freeze_payload = find_experiment_freeze(
+        args.experiment_root, args.freeze_id
+    )
+    freeze = parse_experiment_freeze_payload(freeze_payload)
+    if freeze.freeze_id != args.freeze_id:
+        raise ValueError(
+            "冻结记录标识与请求不一致："
+            f"{freeze.freeze_id!r} != {args.freeze_id!r}"
+        )
+    active_registry = (
+        builtin_strategy_registry() if registry is None else registry
+    )
+    selection = active_registry.select(
+        freeze.strategy_id, freeze.strategy_version
+    )
+    if selection.descriptor.interval is not Interval.DAILY:
+        raise ValueError(
+            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+            f"{selection.descriptor.interval.value}，独立样本外回测仅支持 "
+            f"{Interval.DAILY.value}"
+        )
+    validate_experiment_freeze_descriptor(freeze, selection.descriptor)
+    _, run_payload = find_experiment_run(
+        args.experiment_root, freeze.experiment_run_id
+    )
+    run_record = parse_experiment_run_payload(run_payload)
+    if run_record.experiment_run_id != freeze.experiment_run_id:
+        raise ValueError(
+            "冻结记录引用的样本内运行记录标识不一致："
+            f"{run_record.experiment_run_id!r} != "
+            f"{freeze.experiment_run_id!r}"
+        )
+    _, preview_payload = find_experiment_preview(
+        args.experiment_root, freeze.preview_experiment_id
+    )
+    preview = parse_experiment_preview_payload(
+        preview_payload, descriptor=selection.descriptor
+    )
+    if preview.experiment_id != freeze.preview_experiment_id:
+        raise ValueError(
+            "冻结记录引用的预览实验标识不一致："
+            f"{preview.experiment_id!r} != "
+            f"{freeze.preview_experiment_id!r}"
+        )
+    ranking = rank_experiment_run(run_record, args.output_root)
+    verify_experiment_freeze_against_sources(
+        freeze,
+        run_record=run_record,
+        preview=preview,
+        ranking=ranking,
+        descriptor=selection.descriptor,
+    )
+    settings = get_settings()
+    market_root = (
+        Path(args.market_root)
+        if args.market_root is not None
+        else settings.market_root
+    )
+    if not market_root.is_dir():
+        raise ValueError(f"行情库目录不存在：{market_root}")
+    owns_store = market_store is None
+    store = market_store or MarketStore(market_root)
+    try:
+        record = execute_out_of_sample_run(
+            store, selection, freeze, args.output_root
+        )
+    finally:
+        if owns_store:
+            store.close()
+    directory = publish_experiment_out_of_sample_run_record(
+        record, args.experiment_root
+    )
+    _print_experiment_out_of_sample_run(
+        freeze, freeze_directory, record, directory
+    )
+    if record.status == RUN_STATUS_FAILED:
+        return 1
     return 0
 
 
