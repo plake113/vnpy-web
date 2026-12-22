@@ -55,6 +55,7 @@ from app.services.backtest.package import (
 __all__ = [
     "SUPPORTED_RESULT_SCHEMA_VERSIONS",
     "ResultView",
+    "UnsupportedResultSchemaVersionError",
     "load_result_view",
 ]
 
@@ -78,6 +79,14 @@ _RECORD_FILES: tuple[tuple[str, str], ...] = (
 )
 
 _MONTH_LABEL_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class UnsupportedResultSchemaVersionError(ValueError):
+    """结果 schema 版本不在当前只读查看支持范围内。"""
+
+    def __init__(self, message: str, *, schema_version: int | None = None) -> None:
+        super().__init__(message)
+        self.schema_version = schema_version
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,9 +225,10 @@ def _check_version(
         )
     if version not in SUPPORTED_RESULT_SCHEMA_VERSIONS:
         supported = ", ".join(str(item) for item in SUPPORTED_RESULT_SCHEMA_VERSIONS)
-        raise ValueError(
+        raise UnsupportedResultSchemaVersionError(
             f"不支持的结果 schema 版本：{name} 为 {version}，"
-            f"当前仅支持 {supported}"
+            f"当前仅支持 {supported}",
+            schema_version=version,
         )
     if expected is not None and version != expected:
         raise ValueError(

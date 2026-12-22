@@ -31,8 +31,11 @@ services:
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080
       # 行情库（Parquet + DuckDB）在容器外：宿主机目录挂进来，只读
       MARKET_ROOT: /data/market
+      # 已发布回测结果包：按 run_id 只读查询，容器内不写入
+      BACKTEST_RESULT_ROOT: /data/backtest-results
     volumes:
       - ${MARKET_HOST_DIR:-D:/data/market}:/data/market:ro
+      - ${BACKTEST_RESULTS_HOST_DIR:-D:/data/backtest-results}:/data/backtest-results:ro
     ports:
       - "8000:8000"
     depends_on:

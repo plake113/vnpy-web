@@ -35,13 +35,15 @@
 - 前端只有空白模板与最小数据层，等待重新设计；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
-  版本化六文件结果包（原子发布、不覆盖，schema v2）与 A–E 指标，入口为
-  `python -m app.cli.backtest run|show`；口径见
-  `docs/design/2026-12-21-回测V2设计与指标口径.md`。行情库 schema v3 带行级
+  版本化六文件结果包（原子发布、不覆盖，schema v3，记录生效策略参数；旧 v1 / v2 只读兼容）
+  与 A–E 指标，入口为 `python -m app.cli.backtest run|show|strategies|compare`；口径见
+  `docs/design/2026-12-21-回测V2设计与指标口径.md`。结果包只读查询 API
+  `GET /api/v1/backtests/{run_id}` 从 `BACKTEST_RESULT_ROOT` 按运行标识发现并返回单次详情
+  （不把标识拼入路径、不访问行情库或数据库、不重算指标、无写接口；详见 ADR-0008）。行情库 schema v3 带行级
   `ingest_batch_id` 无复权归属与 `_meta` 批次账本，回测在策略调用 / 发布前严格校验归属
   （旧 `NULL` 行拒绝）；真实库迁移与切换待 #69 盘点方案及维护者明确批准。
-  首版只交付单标的日线文件结果包与 CLI，尚未接入结果 API、数据库、前端页面或任务调度，
-  纸面 / 回放网关与 OMS 交易链路尚未开始；
+  首版只交付单标的日线文件结果包、CLI 与单次只读详情 API，尚未接入结果列表 / 明细 /
+  对比 / 写接口、数据库结果表、前端页面或任务调度，纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
@@ -78,7 +80,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0006）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0008）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
 新的重大取舍先写一条 `docs/adr/` 决策记录并同步相关设计与术语。
 
 ## 3. 后端约定

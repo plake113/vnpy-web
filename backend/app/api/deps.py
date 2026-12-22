@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ServiceUnavailableError
+from app.services.backtest.query import BacktestResultQueryService
 from app.services.item import ItemService
 from app.services.market_store import MarketStore
 from app.services.trading.market_data import MarketDataService
@@ -142,4 +143,18 @@ def get_market_data_service(runtime: RuntimeDep) -> MarketDataService:
 MarketDataServiceDep = Annotated[
     MarketDataService,
     Depends(get_market_data_service),
+]
+
+
+# ---------------------------------------------------------------- 回测结果依赖
+def get_backtest_result_query_service(
+    settings: SettingsDep,
+) -> BacktestResultQueryService:
+    """按配置的结果根目录构造只读结果查询服务；未配置时由 service 返回 503。"""
+    return BacktestResultQueryService(settings.backtest_result_root)
+
+
+BacktestResultQueryServiceDep = Annotated[
+    BacktestResultQueryService,
+    Depends(get_backtest_result_query_service),
 ]

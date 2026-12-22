@@ -10,8 +10,9 @@
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
-`python -m app.cli.backtest run|show|strategies|compare`（单标的日线首版，结果只落文件，不接 API / 数据库 /
-页面 / 调度）；行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
+`python -m app.cli.backtest run|show|strategies|compare`（单标的日线首版，结果以文件为唯一事实来源，
+提供按运行标识的单次只读查询 API，不写数据库；列表 / 明细 / 对比 API、页面与调度尚未交付）；
+行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
 批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；前端只有空白模板；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
 [归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
@@ -31,7 +32,9 @@ P0 策略研究与回测对比验收见
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
-  `python -m app.cli.backtest run|show|strategies|compare`；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
+  `python -m app.cli.backtest run|show|strategies|compare`，以及只读结果查询
+  `GET /api/v1/backtests/{run_id}`（按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、
+  不重算指标）；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -153,6 +156,7 @@ docker compose up --build
 | `DATABASE_ECHO` | `false` | 是否打印 SQL |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
+| `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -555,8 +559,37 @@ metrics.json       A–E 指标、单位、无定义原因、不适用/未执行
 并在 `unavailable` 记原因，不适用或未执行项列在 `inapplicable`；**只给值与口径，不做自动合格
 或淘汰判断**。`show` 只做 schema/一致性校验并打印摘要。
 
-范围边界：结果不写数据库、无 HTTP API、无前端页面、无任务队列或调度；纸面 / 回放、OMS、
-真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
+### 只读结果查询 API
+
+结果包是唯一事实来源；设置 `BACKTEST_RESULT_ROOT` 后，后端提供按运行标识的发现与单次
+详情查询（实现票 #82，取舍见 [ADR-0008](docs/adr/0008-结果包只读查询API.md)）：
+
+```http
+GET /api/v1/backtests/{run_id}
+```
+
+- 服务端只扫描配置根目录的直接子目录，精确匹配 `manifest.json` 的 `run_id`；`run_id`
+  只作为匹配键，绝不拼接为客户端可控路径，也不接受客户端传入目录或文件路径。点号开头的
+  隐藏临时目录、符号链接目录与越界目录不可见；未知运行返回 `404`
+  （`BACKTEST_RESULT_NOT_FOUND`），响应不回显任何本机绝对路径。
+- 同一 `run_id` 命中多个可见结果包时返回 `409`（`BACKTEST_RESULT_DUPLICATE`）并报告
+  候选数量，不任意选取；已定位但缺文件 / 损坏 / 版本不一致返回 `409`
+  （`BACKTEST_RESULT_CORRUPT`）；未知 schema 版本返回 `409`
+  （`BACKTEST_RESULT_SCHEMA_UNSUPPORTED`）；根目录未配置或不可用返回 `503`
+  （`BACKTEST_RESULT_ROOT_NOT_CONFIGURED` / `BACKTEST_RESULT_ROOT_UNAVAILABLE`）。
+  错误统一使用 `{ "error": { "code", "message", "details" }, "request_id": "..." }` 与
+  `X-Request-ID`，原因中的绝对路径已脱敏。
+- 详情返回运行身份（`run_id`、`created_at` UTC、schema / 口径 / 引擎版本）、策略标识 /
+  版本与实际生效参数、请求区间与实际会话（UTC aware）、交易规格及各项来源、假设与未执行
+  验证、风险常量、行情数据 schema 版本与快照标识、归属校验摘要、指标原值 / 单位 / 无定义
+  原因 / 不适用项 / 取整与短样本标记。十进制金额保持字符串，不重算指标、不重跑策略、不访问
+  行情库或数据库，也没有任何写接口；只读查询前后原结果包字节与修改时间不变。
+- 旧 v1 / v2 结果包未记录的内容保持 `null` 并在对应原因字段或 `unrecorded_fields` 中说明，
+  不猜测、不回填、不改写。本接口只覆盖单次详情；列表 / 筛选、逐日 / 持仓 / 执行 / 交易明细、
+  对比 API、前端页面与任务调度不在 #82 内。
+
+范围边界：结果不写数据库、无结果写接口或列表 / 对比 / 明细 API、无前端页面、无任务队列或调度；
+纸面 / 回放、OMS、真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
 
 ## API 约定
 
@@ -624,8 +657,8 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果 API、数据库表、前端页面与任务调度
-  （当前已交付真实日线、文件结果包与 CLI）；
+- 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果列表 / 明细 / 对比 API、结果写接口、
+  数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与单次只读详情 API）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

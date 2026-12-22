@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     #: 布局见 README：1m 有 ts_major / symbol_year 双布局，日线单文件；ts 为 UTC 收盘时刻（v2）。
     market_root: Path = Path("D:/data/market")
 
+    #: 回测结果根目录（只读查询已发布的结果包；不配置时相关 API 返回 503）。
+    #: 运行 ``python -m app.cli.backtest run --output-root`` 时结果发布到该根目录的
+    #: 直接子目录；API 不按路径查找，只按运行标识发现，且不写回结果包。
+    backtest_result_root: Path | None = None
+
     #: 交易事件持久化失败记录文件（与主库独立的本地 JSON，主库不可用时仍可写）。
     #: 相对路径按进程当前工作目录解析；查看 / 重放步骤见 README。
     persistence_failure_file: Path = Path("data/trading_persistence_failures.json")
@@ -87,6 +92,13 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_log_level(cls, value: object) -> str:
         return str(value).upper()
+
+    @field_validator("backtest_result_root", mode="before")
+    @classmethod
+    def _normalize_backtest_result_root(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("database_url", mode="after")
     @classmethod

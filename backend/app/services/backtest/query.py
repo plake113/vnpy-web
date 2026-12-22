@@ -1,0 +1,985 @@
+"""已发布回测结果包的只读发现与单次详情查询（issue #82）。
+
+本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
+:func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
+
+- 根目录未配置、不存在、不是目录或不可读取时返回 503，且不暴露本机绝对路径；
+- 只扫描根目录的直接子目录，隐藏临时目录（点号开头）、符号链接与越出根目录的目录
+  一律不可见；运行标识仅作为 manifest 的匹配键，绝不拼接进文件系统路径；
+- 按运行标识精确匹配 ``manifest.json`` 的 ``run_id``，找不到返回 404；同一标识命中
+  多个可见结果包时返回 409 并拒绝任意选取；
+- 已定位但包内文件符号链接、越界、缺失、损坏、版本不一致返回可区分的 409 原因；
+  不支持的 schema 版本返回独立的 409 错误码；
+- 详情只返回运行身份、策略与生效参数、请求与实际区间、交易规格及来源、假设、
+  数据快照、归属摘要、指标值与单位 / 无定义原因 / 短样本标记；旧 v1 / v2 结果包
+  未记录的字段保持未知并在原因字段或 ``unrecorded_fields`` 中说明；
+- 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
+from app.schemas.backtest import (
+    BacktestActualSessionsRead,
+    BacktestAssumptionsRead,
+    BacktestAttributionRead,
+    BacktestEngineRead,
+    BacktestInstrumentSpecRead,
+    BacktestInstrumentSpecSourcesRead,
+    BacktestMarketDataRead,
+    BacktestMetricsRead,
+    BacktestPriceAdjustmentRead,
+    BacktestRequestedDateRangeRead,
+    BacktestResultDetailRead,
+    BacktestRiskConstantsRead,
+    BacktestRoundingRead,
+    BacktestShortSampleRead,
+    BacktestStrategyRead,
+    BacktestTradabilityRead,
+)
+from app.services.backtest.metrics import SHORT_SAMPLE_KEY
+from app.services.backtest.package import ARTIFACT_FILENAMES, MANIFEST_FILENAME
+from app.services.backtest.view import (
+    SUPPORTED_RESULT_SCHEMA_VERSIONS,
+    ResultView,
+    UnsupportedResultSchemaVersionError,
+    load_result_view,
+)
+
+__all__ = [
+    "BACKTEST_RESULT_CORRUPT",
+    "BACKTEST_RESULT_DUPLICATE",
+    "BACKTEST_RESULT_NOT_FOUND",
+    "BACKTEST_RESULT_ROOT_NOT_CONFIGURED",
+    "BACKTEST_RESULT_ROOT_UNAVAILABLE",
+    "BACKTEST_RESULT_SCHEMA_UNSUPPORTED",
+    "BacktestResultQueryService",
+]
+
+BACKTEST_RESULT_ROOT_NOT_CONFIGURED = "BACKTEST_RESULT_ROOT_NOT_CONFIGURED"
+BACKTEST_RESULT_ROOT_UNAVAILABLE = "BACKTEST_RESULT_ROOT_UNAVAILABLE"
+BACKTEST_RESULT_NOT_FOUND = "BACKTEST_RESULT_NOT_FOUND"
+BACKTEST_RESULT_DUPLICATE = "BACKTEST_RESULT_DUPLICATE"
+BACKTEST_RESULT_CORRUPT = "BACKTEST_RESULT_CORRUPT"
+BACKTEST_RESULT_SCHEMA_UNSUPPORTED = "BACKTEST_RESULT_SCHEMA_UNSUPPORTED"
+
+_SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+@dataclass(frozen=True, slots=True)
+class _LocatedCandidate:
+    """发现阶段命中的一个可见结果目录。"""
+
+    directory: Path
+    manifest: Mapping[str, Any] | None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"不允许的 JSON 常量：{token}")
+
+
+def _redact_paths(text: str, *paths: Path) -> str:
+    """从错误原因中移除结果根目录 / 结果目录的绝对路径。"""
+    redacted = text
+    for value in sorted(
+        {str(path) for path in paths if path is not None},
+        key=len,
+        reverse=True,
+    ):
+        if value:
+            redacted = redacted.replace(value, "<result-path>")
+    return redacted
+
+
+def _corrupt_error(
+    reason: str,
+    *,
+    root: Path,
+    directory: Path | None = None,
+) -> ConflictError:
+    paths = (root,) if directory is None else (root, directory)
+    safe_reason = _redact_paths(reason.strip() or "未知原因", *paths)
+    return ConflictError(
+        f"已定位到结果包，但结果包损坏或无法读取：{safe_reason}",
+        code=BACKTEST_RESULT_CORRUPT,
+        details={"reason": safe_reason},
+    )
+
+
+def _unsupported_error(schema_version: int | None) -> ConflictError:
+    supported = ", ".join(str(item) for item in SUPPORTED_RESULT_SCHEMA_VERSIONS)
+    message = (
+        "结果包 schema 版本不受支持"
+        if schema_version is None
+        else f"结果包 schema 版本 {schema_version} 不受支持"
+    )
+    details: dict[str, Any] = {
+        "supported_schema_versions": list(SUPPORTED_RESULT_SCHEMA_VERSIONS),
+    }
+    if schema_version is not None:
+        details["schema_version"] = schema_version
+    return ConflictError(
+        f"{message}（当前仅支持 {supported}）",
+        code=BACKTEST_RESULT_SCHEMA_UNSUPPORTED,
+        details=details,
+    )
+
+
+def _directory_name_matches_run_id(name: str, run_id: str) -> bool:
+    """仅用于 manifest 损坏时的目录名兜底定位，规则与 ``publish`` 的命名一致。
+
+    正常发现始终以 manifest 中的 ``run_id`` 为准；manifest 无法解析时，只有目录名
+    精确匹配发布命名中的 slug 与短哈希（含可选碰撞序号）才视为“已定位但损坏”，
+    避免把一个未知的损坏目录误报给其他运行标识。
+    """
+    slug = _SLUG_PATTERN.sub("-", run_id).strip("-._")[:40] or "run"
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:8]
+    pattern = (
+        rf"^\d{{8}}T\d{{6}}Z-{re.escape(slug)}-{re.escape(digest)}"
+        r"(?:-\d+)?$"
+    )
+    return re.match(pattern, name) is not None
+
+
+def _peek_manifest(directory: Path) -> Mapping[str, Any] | None:
+    """安全读取 manifest 供发现使用；任何读取 / 解析失败都返回 ``None``。"""
+    path = directory / MANIFEST_FILENAME
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(directory)
+        text = resolved.read_text(encoding="utf-8")
+        payload = json.loads(text, parse_constant=_reject_json_constant)
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def _validate_safe_package_directory(directory: Path, root: Path) -> None:
+    """确认结果目录及其六个产物都是根目录内的普通文件，拒绝链接与越界。"""
+    try:
+        if directory.is_symlink():
+            raise ValueError("结果目录不允许符号链接")
+        resolved_directory = directory.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError("结果目录不存在") from exc
+    except OSError as exc:
+        raise ValueError("结果目录无法访问") from exc
+    try:
+        resolved_directory.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("结果目录越出结果根目录") from exc
+    if resolved_directory != directory:
+        # 发现阶段已解析并校验过；这里再确认目录没有被替换为链接。
+        raise ValueError("结果目录不允许符号链接")
+
+    for filename in ARTIFACT_FILENAMES:
+        path = directory / filename
+        try:
+            if path.is_symlink():
+                raise ValueError(f"结果文件 {filename} 不允许符号链接")
+            if not path.exists():
+                # 缺失文件由 load_result_view 统一报告，保证错误原因一致。
+                continue
+            if not path.is_file():
+                raise ValueError(f"结果文件 {filename} 不是普通文件")
+            resolved_file = path.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"结果文件 {filename} 无法访问") from exc
+        try:
+            resolved_file.relative_to(resolved_directory)
+        except ValueError as exc:
+            raise ValueError(f"结果文件 {filename} 越出结果目录") from exc
+
+
+def _require_str(payload: Mapping[str, Any], key: str, *, name: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} 缺少非空字符串字段 {key!r}")
+    return value
+
+
+def _optional_str(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> str | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}.{key} 必须是非空字符串或 null")
+    return value
+
+
+def _optional_text(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> str | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{name}.{key} 必须是字符串或 null")
+    return value
+
+
+def _require_int(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+    minimum: int | None = None,
+) -> int:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 缺少整数字段 {key!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name}.{key} 不能小于 {minimum}：{value}")
+    return value
+
+
+def _optional_int(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+    minimum: int | None = None,
+) -> int | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name}.{key} 必须是整数或 null：{value!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name}.{key} 不能小于 {minimum}：{value}")
+    return value
+
+
+def _require_mapping(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> Mapping[str, Any]:
+    value = payload.get(key)
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} 缺少对象字段 {key!r}")
+    return value
+
+
+def _optional_mapping(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> Mapping[str, Any] | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name}.{key} 必须是对象或 null")
+    return value
+
+
+def _decimal_text(value: str, *, name: str) -> str:
+    try:
+        parsed = Decimal(value)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"{name} 不是合法十进制字符串：{value!r}") from exc
+    if not parsed.is_finite():
+        raise ValueError(f"{name} 必须是有限十进制字符串：{value!r}")
+    return value
+
+
+def _require_decimal(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> str:
+    return _decimal_text(
+        _require_str(payload, key, name=name),
+        name=f"{name}.{key}",
+    )
+
+
+def _optional_decimal(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> str | None:
+    value = _optional_str(payload, key, name=name)
+    if value is None:
+        return None
+    return _decimal_text(value, name=f"{name}.{key}")
+
+
+def _date_text(payload: Mapping[str, Any], key: str, *, name: str) -> str:
+    value = _require_str(payload, key, name=name)
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name}.{key} 必须是 YYYY-MM-DD 日期：{value!r}"
+        ) from exc
+    return parsed.isoformat()
+
+
+def _parse_utc_datetime(value: str, *, name: str) -> datetime:
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} 不是合法 ISO 时间：{value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{name} 必须带时区：{value!r}")
+    return parsed.astimezone(UTC)
+
+
+def _optional_str_list(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> list[str] | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, list):
+        raise ValueError(f"{name}.{key} 必须是列表或 null")
+    result: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"{name}.{key}[{index}] 必须是非空字符串"
+            )
+        result.append(item)
+    return result
+
+
+def _optional_str_mapping(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> dict[str, str] | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name}.{key} 必须是对象或 null")
+    result: dict[str, str] = {}
+    for map_key, map_value in value.items():
+        if not isinstance(map_key, str) or not map_key.strip():
+            raise ValueError(f"{name}.{key} 的键必须是非空字符串")
+        if not isinstance(map_value, str) or not map_value.strip():
+            raise ValueError(
+                f"{name}.{key}.{map_key} 必须是非空字符串"
+            )
+        result[map_key] = map_value
+    return result
+
+
+def _build_strategy(
+    manifest: Mapping[str, Any],
+    *,
+    schema_version: int,
+) -> BacktestStrategyRead:
+    strategy = _require_mapping(manifest, "strategy", name="manifest")
+    strategy_id = _require_str(strategy, "id", name="manifest.strategy")
+    strategy_version = _require_str(
+        strategy, "version", name="manifest.strategy"
+    )
+    if schema_version >= 3:
+        raw_parameters = strategy.get("parameters")
+        if not isinstance(raw_parameters, Mapping):
+            raise ValueError("manifest.strategy.parameters 必须是对象")
+        parameters = dict(sorted(raw_parameters.items()))
+        return BacktestStrategyRead(
+            id=strategy_id,
+            version=strategy_version,
+            parameters=parameters,
+            parameters_unavailable_reason=None,
+        )
+    return BacktestStrategyRead(
+        id=strategy_id,
+        version=strategy_version,
+        parameters=None,
+        parameters_unavailable_reason=(
+            f"schema v{schema_version} 结果包当时未记录生效策略参数"
+        ),
+    )
+
+
+def _build_instrument_spec(
+    manifest: Mapping[str, Any],
+) -> BacktestInstrumentSpecRead | None:
+    raw = _optional_mapping(manifest, "instrument_spec", name="manifest")
+    if raw is None:
+        return None
+    name = "manifest.instrument_spec"
+    sources_raw = _optional_mapping(raw, "sources", name=name)
+    sources: BacktestInstrumentSpecSourcesRead | None = None
+    if sources_raw is not None:
+        sources_name = f"{name}.sources"
+        sources = BacktestInstrumentSpecSourcesRead(
+            price_tick=_optional_str(
+                sources_raw, "price_tick", name=sources_name
+            ),
+            min_trade_unit=_optional_str(
+                sources_raw, "min_trade_unit", name=sources_name
+            ),
+            slippage=_optional_str(
+                sources_raw, "slippage", name=sources_name
+            ),
+            fee_per_unit=_optional_str(
+                sources_raw, "fee_per_unit", name=sources_name
+            ),
+        )
+    return BacktestInstrumentSpecRead(
+        instrument_key=_optional_str(raw, "instrument_key", name=name),
+        price_tick=_optional_decimal(raw, "price_tick", name=name),
+        min_trade_unit=_optional_int(
+            raw, "min_trade_unit", name=name, minimum=1
+        ),
+        slippage=_optional_decimal(raw, "slippage", name=name),
+        fee_per_unit=_optional_decimal(raw, "fee_per_unit", name=name),
+        sources=sources,
+    )
+
+
+def _build_assumptions(manifest: Mapping[str, Any]) -> BacktestAssumptionsRead:
+    tradability_raw = _optional_mapping(
+        manifest, "tradability", name="manifest"
+    )
+    tradability: BacktestTradabilityRead | None = None
+    if tradability_raw is not None:
+        name = "manifest.tradability"
+        tradability = BacktestTradabilityRead(
+            name=_optional_str(tradability_raw, "name", name=name),
+            version=_optional_str(tradability_raw, "version", name=name),
+            note=_optional_text(tradability_raw, "note", name=name),
+        )
+
+    price_adjustment_raw = _optional_mapping(
+        manifest, "price_adjustment", name="manifest"
+    )
+    price_adjustment: BacktestPriceAdjustmentRead | None = None
+    if price_adjustment_raw is not None:
+        name = "manifest.price_adjustment"
+        price_adjustment = BacktestPriceAdjustmentRead(
+            mode=_optional_str(price_adjustment_raw, "mode", name=name),
+            description=_optional_text(
+                price_adjustment_raw, "description", name=name
+            ),
+        )
+
+    unexecuted_raw = _optional_mapping(
+        manifest, "unexecuted_validations", name="manifest"
+    )
+    unexecuted: dict[str, Any] | None = None
+    if unexecuted_raw is not None:
+        unexecuted = {}
+        for key, value in unexecuted_raw.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    "manifest.unexecuted_validations 的键必须是非空字符串"
+                )
+            if not isinstance(value, Mapping):
+                raise ValueError(
+                    f"manifest.unexecuted_validations.{key} 必须是对象"
+                )
+            unexecuted[key] = dict(value)
+
+    return BacktestAssumptionsRead(
+        tradability=tradability,
+        price_adjustment=price_adjustment,
+        unexecuted_validations=unexecuted,
+    )
+
+
+def _build_risk_constants(
+    manifest: Mapping[str, Any],
+) -> BacktestRiskConstantsRead | None:
+    raw = _optional_mapping(manifest, "risk_constants", name="manifest")
+    if raw is None:
+        return None
+    name = "manifest.risk_constants"
+    return BacktestRiskConstantsRead(
+        per_trade_risk_ratio=_optional_decimal(
+            raw, "per_trade_risk_ratio", name=name
+        ),
+        monthly_risk_limit_ratio=_optional_decimal(
+            raw, "monthly_risk_limit_ratio", name=name
+        ),
+    )
+
+
+def _build_market_data(
+    manifest: Mapping[str, Any],
+) -> BacktestMarketDataRead | None:
+    raw = _optional_mapping(manifest, "market_data", name="manifest")
+    if raw is None:
+        return None
+    name = "manifest.market_data"
+    return BacktestMarketDataRead(
+        schema_version=_optional_int(
+            raw, "schema_version", name=name, minimum=1
+        ),
+        snapshot_id=_optional_str(raw, "snapshot_id", name=name),
+        snapshot_id_algorithm=_optional_str(
+            raw, "snapshot_id_algorithm", name=name
+        ),
+        snapshot_id_basis=_optional_str(raw, "snapshot_id_basis", name=name),
+    )
+
+
+def _build_attribution(
+    manifest: Mapping[str, Any],
+    *,
+    schema_version: int,
+) -> BacktestAttributionRead:
+    if "validation" not in manifest or manifest["validation"] is None:
+        reason = (
+            f"schema v{schema_version} 结果包当时未记录归属校验摘要"
+            if schema_version < 2
+            else "manifest 未记录归属校验摘要"
+        )
+        return BacktestAttributionRead(
+            recorded=False,
+            unavailable_reason=reason,
+        )
+    raw = manifest["validation"]
+    if not isinstance(raw, Mapping):
+        raise ValueError("manifest.validation 必须是对象")
+    name = "manifest.validation"
+    rule_version = _require_str(raw, "rule_version", name=name)
+    checked_rows = _require_int(raw, "checked_rows", name=name, minimum=0)
+    batches_raw = raw.get("batches")
+    if not isinstance(batches_raw, list):
+        raise ValueError(f"{name}.batches 必须是列表")
+    batches: list[dict[str, Any]] = []
+    for index, batch in enumerate(batches_raw):
+        label = f"{name}.batches[{index}]"
+        if not isinstance(batch, Mapping):
+            raise ValueError(f"{label} 必须是对象")
+        for key in ("batch_id", "source", "evidence_type"):
+            _require_str(batch, key, name=label)
+        batches.append(dict(batch))
+    sources = _optional_str_list(raw, "sources", name=name)
+    evidence_types = _optional_str_list(raw, "evidence_types", name=name)
+    return BacktestAttributionRead(
+        recorded=True,
+        rule_version=rule_version,
+        checked_rows=checked_rows,
+        sources=sources,
+        evidence_types=evidence_types,
+        batch_count=len(batches),
+        batches=batches,
+        unavailable_reason=None,
+    )
+
+
+def _build_rounding(
+    metrics: Mapping[str, Any],
+) -> BacktestRoundingRead | None:
+    raw = _optional_mapping(metrics, "rounding", name="metrics.json")
+    if raw is None:
+        return None
+    name = "metrics.json.rounding"
+    return BacktestRoundingRead(
+        mode=_require_str(raw, "mode", name=name),
+        decimal_places=_require_int(
+            raw, "decimal_places", name=name, minimum=0
+        ),
+        note=_optional_text(raw, "note", name=name),
+    )
+
+
+def _build_short_sample(
+    metrics: Mapping[str, Any],
+) -> BacktestShortSampleRead | None:
+    if SHORT_SAMPLE_KEY not in metrics or metrics[SHORT_SAMPLE_KEY] is None:
+        return None
+    raw = metrics[SHORT_SAMPLE_KEY]
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"metrics.json.{SHORT_SAMPLE_KEY} 必须是对象")
+    name = f"metrics.json.{SHORT_SAMPLE_KEY}"
+    is_short_sample = raw.get("is_short_sample")
+    if not isinstance(is_short_sample, bool):
+        raise ValueError(f"{name}.is_short_sample 必须是布尔值")
+    return BacktestShortSampleRead(
+        is_short_sample=is_short_sample,
+        elapsed_days=_require_str(raw, "elapsed_days", name=name),
+        threshold_days=_require_int(
+            raw, "threshold_days", name=name, minimum=1
+        ),
+        reason=_require_str(raw, "reason", name=name),
+    )
+
+
+def _build_metrics(
+    view: ResultView,
+    *,
+    manifest_formula_version: str,
+) -> BacktestMetricsRead:
+    metrics = view.metrics
+    name = "metrics.json"
+    formula_version = _require_str(metrics, "formula_version", name=name)
+    if formula_version != manifest_formula_version:
+        raise ValueError(
+            "口径/公式版本不一致："
+            f"manifest 为 {manifest_formula_version!r}，"
+            f"metrics.json 为 {formula_version!r}"
+        )
+    values = _require_mapping(metrics, "metrics", name=name)
+    unavailable = _optional_str_mapping(metrics, "unavailable", name=name)
+    if unavailable is None:
+        # load_result_view 已要求 unavailable 必为对象；这里防御性确认。
+        raise ValueError("metrics.json 缺少对象字段 'unavailable'")
+    inapplicable = metrics.get("inapplicable")
+    if not isinstance(inapplicable, list):
+        raise ValueError("metrics.json 缺少列表字段 'inapplicable'")
+
+    return BacktestMetricsRead(
+        formula_version=formula_version,
+        values=dict(values),
+        unavailable=dict(unavailable),
+        inapplicable=list(inapplicable),
+        units=_optional_str_mapping(metrics, "units", name=name),
+        metric_units=_optional_str_mapping(
+            metrics, "metric_units", name=name
+        ),
+        notes=_optional_str_mapping(metrics, "notes", name=name),
+        rounding=_build_rounding(metrics),
+        short_sample=_build_short_sample(metrics),
+        note=_optional_text(metrics, "note", name=name),
+    )
+
+
+def _collect_unrecorded_fields(
+    result: BacktestResultDetailRead,
+) -> list[str]:
+    fields: list[str] = []
+    if result.strategy.parameters is None:
+        fields.append("strategy.parameters")
+    if result.requested_date_range.timezone is None:
+        fields.append("requested_date_range.timezone")
+    if result.lookback_bars is None:
+        fields.append("lookback_bars")
+    if result.risk_free_rate_annual is None:
+        fields.append("risk_free_rate_annual")
+    if result.instrument_spec is None:
+        fields.append("instrument_spec")
+    elif result.instrument_spec.sources is None:
+        fields.append("instrument_spec.sources")
+    if result.assumptions.tradability is None:
+        fields.append("tradability")
+    if result.risk_constants is None:
+        fields.append("risk_constants")
+    if result.market_data is None:
+        fields.append("market_data")
+    if result.currency is None:
+        fields.append("currency")
+    if result.assumptions.price_adjustment is None:
+        fields.append("price_adjustment")
+    if not result.attribution.recorded:
+        fields.append("validation")
+    if result.assumptions.unexecuted_validations is None:
+        fields.append("unexecuted_validations")
+    for key, built in (
+        ("units", result.metrics.units),
+        ("metric_units", result.metrics.metric_units),
+        ("notes", result.metrics.notes),
+        ("rounding", result.metrics.rounding),
+        (SHORT_SAMPLE_KEY, result.metrics.short_sample),
+    ):
+        if built is None:
+            fields.append(f"metrics.{key}")
+    return fields
+
+
+def _build_detail(
+    view: ResultView,
+    *,
+    expected_run_id: str,
+) -> BacktestResultDetailRead:
+    manifest = view.manifest
+
+    schema_version = _require_int(
+        manifest, "schema_version", name="manifest"
+    )
+    if schema_version not in SUPPORTED_RESULT_SCHEMA_VERSIONS:
+        raise UnsupportedResultSchemaVersionError(
+            f"不支持的结果 schema 版本：{schema_version}",
+            schema_version=schema_version,
+        )
+    run_id = _require_str(manifest, "run_id", name="manifest")
+    if run_id != expected_run_id:
+        raise ValueError("manifest.run_id 与查询标识不一致")
+    formula_version = _require_str(manifest, "formula_version", name="manifest")
+    created_at = _parse_utc_datetime(
+        _require_str(manifest, "created_at", name="manifest"),
+        name="manifest.created_at",
+    )
+
+    engine_raw = _require_mapping(manifest, "engine", name="manifest")
+    engine = BacktestEngineRead(
+        id=_require_str(engine_raw, "id", name="manifest.engine"),
+        version=_require_str(engine_raw, "version", name="manifest.engine"),
+    )
+    strategy = _build_strategy(manifest, schema_version=schema_version)
+    instrument_key = _require_str(manifest, "instrument_key", name="manifest")
+
+    requested_raw = _require_mapping(
+        manifest, "requested_date_range", name="manifest"
+    )
+    requested = BacktestRequestedDateRangeRead(
+        start_date=_date_text(
+            requested_raw, "start_date", name="manifest.requested_date_range"
+        ),
+        end_date=_date_text(
+            requested_raw, "end_date", name="manifest.requested_date_range"
+        ),
+        timezone=_optional_str(
+            requested_raw, "timezone", name="manifest.requested_date_range"
+        ),
+    )
+
+    actual_raw = _require_mapping(
+        manifest, "actual_sessions", name="manifest"
+    )
+    actual_sessions = BacktestActualSessionsRead(
+        first_session=_parse_utc_datetime(
+            _require_str(
+                actual_raw, "first_session", name="manifest.actual_sessions"
+            ),
+            name="manifest.actual_sessions.first_session",
+        ),
+        last_session=_parse_utc_datetime(
+            _require_str(
+                actual_raw, "last_session", name="manifest.actual_sessions"
+            ),
+            name="manifest.actual_sessions.last_session",
+        ),
+        session_count=_require_int(
+            actual_raw, "session_count", name="manifest.actual_sessions"
+        ),
+    )
+    initial_capital = _require_decimal(
+        manifest, "initial_capital", name="manifest"
+    )
+    instrument_spec = _build_instrument_spec(manifest)
+    assumptions = _build_assumptions(manifest)
+    risk_constants = _build_risk_constants(manifest)
+    market_data = _build_market_data(manifest)
+    attribution = _build_attribution(
+        manifest, schema_version=schema_version
+    )
+    metrics = _build_metrics(
+        view, manifest_formula_version=formula_version
+    )
+
+    result = BacktestResultDetailRead(
+        run_id=run_id,
+        created_at=created_at,
+        schema_version=schema_version,
+        formula_version=formula_version,
+        engine=engine,
+        strategy=strategy,
+        instrument_key=instrument_key,
+        requested_date_range=requested,
+        actual_sessions=actual_sessions,
+        initial_capital=initial_capital,
+        lookback_bars=_optional_int(
+            manifest, "lookback_bars", name="manifest", minimum=1
+        ),
+        risk_free_rate_annual=_optional_decimal(
+            manifest, "risk_free_rate_annual", name="manifest"
+        ),
+        currency=_optional_str(manifest, "currency", name="manifest"),
+        currency_unavailable_reason=_optional_str(
+            manifest, "currency_unavailable_reason", name="manifest"
+        ),
+        instrument_spec=instrument_spec,
+        assumptions=assumptions,
+        risk_constants=risk_constants,
+        market_data=market_data,
+        attribution=attribution,
+        unrecorded_fields=[],
+        metrics=metrics,
+    )
+    result.unrecorded_fields = _collect_unrecorded_fields(result)
+    return result
+
+
+class BacktestResultQueryService:
+    """结果根目录上的只读发现与单次详情查询服务。"""
+
+    def __init__(self, result_root: Path | str | None) -> None:
+        self._result_root = result_root
+
+    def _available_root(self) -> Path:
+        raw = self._result_root
+        if raw is None:
+            raise ServiceUnavailableError(
+                "回测结果根目录未配置（请设置 BACKTEST_RESULT_ROOT）",
+                code=BACKTEST_RESULT_ROOT_NOT_CONFIGURED,
+            )
+        if isinstance(raw, str):
+            if not raw.strip():
+                raise ServiceUnavailableError(
+                    "回测结果根目录未配置（请设置 BACKTEST_RESULT_ROOT）",
+                    code=BACKTEST_RESULT_ROOT_NOT_CONFIGURED,
+                )
+            path = Path(raw)
+        elif isinstance(raw, Path):
+            path = raw
+        else:
+            raise ServiceUnavailableError(
+                "回测结果根目录配置非法",
+                code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+            )
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ServiceUnavailableError(
+                "回测结果根目录不可用：目录不存在或无法访问",
+                code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+            ) from exc
+        try:
+            if not resolved.is_dir():
+                raise ServiceUnavailableError(
+                    "回测结果根目录不可用：路径不是目录",
+                    code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+                )
+            if not os.access(resolved, os.R_OK | os.X_OK):
+                raise ServiceUnavailableError(
+                    "回测结果根目录不可用：目录不可读取",
+                    code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+                )
+        except OSError as exc:
+            raise ServiceUnavailableError(
+                "回测结果根目录不可用：目录无法访问",
+                code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+            ) from exc
+        return resolved
+
+    def _visible_directories(self, root: Path) -> list[Path]:
+        try:
+            entries = sorted(root.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            raise ServiceUnavailableError(
+                "回测结果根目录不可用：无法读取目录",
+                code=BACKTEST_RESULT_ROOT_UNAVAILABLE,
+            ) from exc
+        visible: list[Path] = []
+        for entry in entries:
+            # 隐藏临时 / 隐藏目录不参与发现；符号链接与越界目录一律忽略。
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                resolved = entry.resolve(strict=True)
+                resolved.relative_to(root)
+                if resolved.parent != root:
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            visible.append(resolved)
+        return visible
+
+    def _discover(
+        self, root: Path, run_id: str
+    ) -> list[_LocatedCandidate]:
+        candidates: list[_LocatedCandidate] = []
+        for directory in self._visible_directories(root):
+            payload = _peek_manifest(directory)
+            if payload is not None:
+                manifest_run_id = payload.get("run_id")
+                if isinstance(manifest_run_id, str) and manifest_run_id.strip():
+                    if manifest_run_id == run_id:
+                        candidates.append(
+                            _LocatedCandidate(
+                                directory=directory,
+                                manifest=payload,
+                            )
+                        )
+                    continue
+            if _directory_name_matches_run_id(directory.name, run_id):
+                candidates.append(
+                    _LocatedCandidate(directory=directory, manifest=None)
+                )
+        return candidates
+
+    def _locate(self, root: Path, run_id: str) -> _LocatedCandidate:
+        candidates = self._discover(root, run_id)
+        if not candidates:
+            raise NotFoundError(
+                "未找到指定运行标识的已发布回测结果",
+                code=BACKTEST_RESULT_NOT_FOUND,
+            )
+        if len(candidates) > 1:
+            raise ConflictError(
+                f"同一运行标识对应 {len(candidates)} 个已发布结果包，"
+                "拒绝任意选取",
+                code=BACKTEST_RESULT_DUPLICATE,
+                details={"candidate_count": len(candidates)},
+            )
+        return candidates[0]
+
+    def get_result_detail(self, run_id: str) -> BacktestResultDetailRead:
+        """按运行标识只读返回一个已发布回测结果包的详情。"""
+        root = self._available_root()
+        candidate = self._locate(root, run_id)
+        directory = candidate.directory
+        if candidate.manifest is None:
+            raise _corrupt_error(
+                "manifest.json 无法读取或缺少有效运行标识",
+                root=root,
+                directory=directory,
+            )
+        manifest = candidate.manifest
+        schema_version = manifest.get("schema_version")
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+            raise _corrupt_error(
+                "manifest.json 的 schema_version 非法",
+                root=root,
+                directory=directory,
+            )
+        if schema_version not in SUPPORTED_RESULT_SCHEMA_VERSIONS:
+            raise _unsupported_error(schema_version)
+        try:
+            _validate_safe_package_directory(directory, root)
+            view = load_result_view(directory)
+            return _build_detail(view, expected_run_id=run_id)
+        except UnsupportedResultSchemaVersionError as exc:
+            raise _unsupported_error(exc.schema_version) from exc
+        except (FileNotFoundError, NotADirectoryError, OSError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc

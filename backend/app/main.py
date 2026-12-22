@@ -45,6 +45,13 @@ TAGS_METADATA = [
         "name": "market",
         "description": "行情：K 线区间查询与行情库概览（Parquet + DuckDB，价格区间左闭右开）",
     },
+    {
+        "name": "backtests",
+        "description": (
+            "回测结果只读查询：按运行标识发现已发布结果包并返回单次详情"
+            "（不写数据库、不重算指标、无写入入口）"
+        ),
+    },
     {"name": "trading", "description": "交易数据：委托、成交、持仓、账户、合约、报价"},
     {"name": "ws", "description": "实时推送：控制事件（委托 / 成交 / 持仓 / 账户 / 合约 / 报价）"},
 ]
@@ -87,6 +94,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     else:
         logger.info("行情库：%s", settings.market_root)
+    if settings.backtest_result_root is not None:
+        if not settings.backtest_result_root.is_dir():
+            logger.warning(
+                "回测结果根目录不存在：%s —— /api/v1/backtests/* 将返回 503；"
+                "请检查 BACKTEST_RESULT_ROOT 与只读挂卷",
+                settings.backtest_result_root,
+            )
+        else:
+            logger.info("回测结果根目录：%s", settings.backtest_result_root)
     try:
         yield
     finally:
