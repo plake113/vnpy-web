@@ -36,9 +36,7 @@ from app.services.backtest.experiment_freeze import (
     parse_experiment_freeze_payload,
 )
 from app.services.backtest.experiment_out_of_sample import (
-    STAGE_OUT_OF_SAMPLE,
     ExperimentOutOfSampleRunRecord,
-    parse_experiment_out_of_sample_run_payload,
 )
 from app.services.backtest.experiment_retry import (
     PREVIOUS_ATTEMPT_KIND_EXPERIMENT_RETRY,
@@ -47,18 +45,16 @@ from app.services.backtest.experiment_retry import (
 )
 from app.services.backtest.experiment_retry_flow import (
     _load_retry_graph,
-    _validate_retry_against_freeze,
-    _validate_retry_against_out_of_sample,
+    _out_of_sample_chains,
     _verify_out_of_sample_matches_freeze,
 )
 from app.services.backtest.experiment_run import (
     RUN_STATUS_COMPLETED,
-    RUN_STATUS_FAILED,
 )
 from app.services.backtest.experiment_store import (
     EXPERIMENT_FREEZE_FILENAME,
     discover_experiment_freeze_records,
-    discover_experiment_out_of_sample_run_records,
+    load_out_of_sample_records,
 )
 
 __all__ = [
@@ -296,38 +292,6 @@ def _parse_freeze_records(
     return tuple(records)
 
 
-def _parse_out_of_sample_records(
-    root: Path,
-) -> tuple[ExperimentOutOfSampleRunRecord, ...]:
-    records: list[ExperimentOutOfSampleRunRecord] = []
-    paths: dict[str, Path] = {}
-    for directory, payload in discover_experiment_out_of_sample_run_records(
-        root
-    ):
-        try:
-            record = parse_experiment_out_of_sample_run_payload(payload)
-        except ValueError as exc:
-            raise ValueError(
-                f"样本外运行记录 {directory.name} 校验失败：{exc}"
-            ) from exc
-        existing = paths.get(record.out_of_sample_run_id)
-        if existing is not None:
-            raise ValueError(
-                "样本外运行记录标识冲突："
-                f"{record.out_of_sample_run_id} 对应多个已发布样本外运行记录"
-                f"目录（{existing.name}、{directory.name}），已停止"
-            )
-        paths[record.out_of_sample_run_id] = directory
-        records.append(record)
-    records.sort(
-        key=lambda item: (
-            item.created_at,
-            item.out_of_sample_run_id,
-        )
-    )
-    return tuple(records)
-
-
 def _validate_relationships(
     root: Path,
     freezes: tuple[ExperimentFreezeRecord, ...],
@@ -357,55 +321,10 @@ def _validate_relationships(
                 f"{freeze.freeze_id} 不一致：{exc}"
             ) from exc
 
-    graph = _load_retry_graph(root)
-    retries_by_freeze: dict[str, list[ExperimentRetryRecord]] = defaultdict(
-        list
-    )
-    for _directory, retry in graph.records:
-        if retry.stage != STAGE_OUT_OF_SAMPLE:
-            continue
-        root_key = graph.root_by_retry[retry.retry_id]
-        if (
-            root_key[0] != STAGE_OUT_OF_SAMPLE
-            or root_key[1] != PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN
-        ):
-            raise ValueError(
-                f"样本外重试记录 {retry.retry_id} 的前次引用根节点不是"
-                "样本外运行记录或已损坏"
-            )
-        original_id = root_key[2]
-        original = oos_by_id.get(original_id)
-        if original is None:
-            raise ValueError(
-                f"样本外重试记录 {retry.retry_id} 引用了未知的样本外运行"
-                f"记录：{original_id}"
-            )
-        chain = graph.chain_for_root(root_key)
-        if chain:
-            first = chain[0]
-            if original.status != RUN_STATUS_FAILED:
-                raise ValueError(
-                    f"原样本外运行 {original_id} 状态为 {original.status}，"
-                    "不是失败尝试，不能存在重试记录"
-                )
-            if (
-                first.previous_attempt_kind
-                != PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN
-                or first.previous_attempt_id != original_id
-            ):
-                raise ValueError(
-                    "首个样本外重试记录未正确关联原样本外运行或被损坏"
-                )
-            if first.previous_failure_reason != original.failure_reason:
-                raise ValueError(
-                    "首个样本外重试记录保留的前次失败原因与原样本外运行"
-                    "不一致或记录已损坏"
-                )
-        _validate_retry_against_out_of_sample(retry, original)
-        freeze = freeze_by_id.get(original.freeze_id)
-        assert freeze is not None
-        _validate_retry_against_freeze(retry, freeze)
-        retries_by_freeze[freeze.freeze_id].append(retry)
+    chains = _out_of_sample_chains(_load_retry_graph(root), oos_by_id, freeze_by_id)
+    retries_by_freeze: dict[str, list[ExperimentRetryRecord]] = defaultdict(list)
+    for original_id, chain in chains.items():
+        retries_by_freeze[oos_by_id[original_id].freeze_id].extend(chain)
 
     oos_by_freeze: dict[str, list[ExperimentOutOfSampleRunRecord]] = (
         defaultdict(list)
@@ -794,7 +713,7 @@ def load_validation_interval_history(
     if not root.is_dir():
         raise NotADirectoryError(f"实验根路径不是目录：{root}")
     freezes = _parse_freeze_records(root)
-    oos_records = _parse_out_of_sample_records(root)
+    oos_records = load_out_of_sample_records(root)
     oos_by_freeze, retries_by_freeze = _validate_relationships(
         root, freezes, oos_records
     )

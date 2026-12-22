@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -86,6 +86,7 @@ __all__ = [
     "RetryHistoryAttempt",
     "execute_in_sample_retry",
     "execute_out_of_sample_retry",
+    "load_in_sample_results",
     "load_retry_history",
     "prepare_in_sample_retry",
     "prepare_out_of_sample_retry",
@@ -581,6 +582,75 @@ def _verify_out_of_sample_matches_freeze(
         )
 
 
+def _validate_in_sample_chain(
+    run_record: ExperimentRunRecord,
+    combination: ExperimentRunCombination,
+    chain: tuple[ExperimentRetryRecord, ...],
+) -> None:
+    if not chain:
+        return
+    if combination.status != RUN_STATUS_FAILED:
+        raise ValueError(
+            f"原样本内组合序号 {combination.ordinal} 状态为 {combination.status}，"
+            "不是失败尝试，不能存在重试记录"
+        )
+    if chain[0].previous_failure_reason != combination.failure_reason:
+        raise ValueError("首个样本内重试记录保留的前次失败原因与原组合不一致或记录已损坏")
+    for record in chain:
+        _validate_retry_against_in_sample(record, run_record, combination)
+
+
+def _in_sample_results(
+    run_record: ExperimentRunRecord,
+    graph: _RetryGraph,
+    *,
+    as_of: datetime | None = None,
+) -> ExperimentRunRecord:
+    """每个组合只取一次有效尝试。复核冻结时只计入当时已有的重试。"""
+    combinations = list(run_record.combinations)
+    for root in graph.children:
+        stage, kind, run_id, ordinal = root
+        if (
+            stage != STAGE_IN_SAMPLE
+            or kind != PREVIOUS_ATTEMPT_KIND_IN_SAMPLE_COMBINATION
+            or run_id != run_record.experiment_run_id
+        ):
+            continue
+        if not 1 <= ordinal <= len(combinations):
+            raise ValueError(f"重试组合序号 {ordinal} 不属于当前实验运行记录 {run_id}")
+        original = combinations[ordinal - 1]
+        chain = graph.chain_for_root(root)
+        _validate_in_sample_chain(run_record, original, chain)
+        latest = next(
+            (item for item in reversed(chain) if as_of is None or item.created_at <= as_of),
+            None,
+        )
+        if latest is not None:
+            combinations[ordinal - 1] = replace(
+                original,
+                status=latest.status,
+                run_id=latest.run_id,
+                data_snapshot_id=latest.data_snapshot_id,
+                metrics=latest.metrics,
+                failure_reason=latest.failure_reason,
+            )
+    return replace(run_record, combinations=tuple(combinations))
+
+
+def load_in_sample_results(
+    experiment_root: Path | str,
+    experiment_run_id: str,
+    *,
+    as_of: datetime | None = None,
+) -> ExperimentRunRecord:
+    """只读合并原始批量运行与已校验的重试链，供排序、冻结及其来源复核使用。"""
+    _, payload = find_experiment_run(experiment_root, experiment_run_id)
+    record = parse_experiment_run_payload(payload)
+    if record.experiment_run_id != experiment_run_id:
+        raise ValueError("实验运行记录标识与请求不一致")
+    return _in_sample_results(record, _load_retry_graph(experiment_root), as_of=as_of)
+
+
 def _resolve_in_sample_root(
     experiment_root: Path,
     *,
@@ -621,29 +691,70 @@ def _resolve_in_sample_root(
         out_of_sample_run_id=None,
     )
     chain = graph.chain_for_root(root_key)
+    _validate_in_sample_chain(run_record, combination, chain)
+    return run_record, combination, root_key, chain, graph
+
+
+def _validate_out_of_sample_chain(
+    original: ExperimentOutOfSampleRunRecord,
+    chain: tuple[ExperimentRetryRecord, ...],
+) -> None:
+    original_id = original.out_of_sample_run_id
     if chain:
-        if combination.status != RUN_STATUS_FAILED:
+        if original.status != RUN_STATUS_FAILED:
             raise ValueError(
-                f"原样本内组合序号 {ordinal} 状态为 {combination.status}，"
+                f"原样本外运行 {original_id} 状态为 {original.status}，"
                 "不是失败尝试，不能存在重试记录"
             )
         first = chain[0]
         if (
             first.previous_attempt_kind
-            != PREVIOUS_ATTEMPT_KIND_IN_SAMPLE_COMBINATION
-            or first.previous_attempt_id != run_id
+            != PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN
+            or first.previous_attempt_id != original_id
         ):
             raise ValueError(
-                "首个样本内重试记录未正确关联原运行组合或被损坏"
+                "首个样本外重试记录未正确关联原样本外运行或被损坏"
             )
-        if first.previous_failure_reason != combination.failure_reason:
+        if first.previous_failure_reason != original.failure_reason:
             raise ValueError(
-                "首个样本内重试记录保留的前次失败原因与原组合不一致"
-                "或记录已损坏"
+                "首个样本外重试记录保留的前次失败原因与原样本外运行"
+                "不一致或记录已损坏"
             )
         for record in chain:
-            _validate_retry_against_in_sample(record, run_record, combination)
-    return run_record, combination, root_key, chain, graph
+            _validate_retry_against_out_of_sample(record, original)
+
+
+def _out_of_sample_chains(
+    graph: _RetryGraph,
+    originals: Mapping[str, ExperimentOutOfSampleRunRecord],
+    freezes: Mapping[str, ExperimentFreezeRecord],
+    *,
+    only_freeze: str | None = None,
+) -> dict[str, tuple[ExperimentRetryRecord, ...]]:
+    """区间历史与分段报告共用原尝试、冻结选择和重试链校验。"""
+    chains: dict[str, tuple[ExperimentRetryRecord, ...]] = {}
+    for root, first in graph.children.items():
+        stage, kind, original_id, _ = root
+        if stage != STAGE_OUT_OF_SAMPLE or kind != PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN:
+            continue
+        original = originals.get(original_id)
+        # 两端任一方指向本次冻结，都必须核对，防止错挂重试被静默丢弃。
+        if (
+            only_freeze is not None
+            and first.freeze_id != only_freeze
+            and (original is None or original.freeze_id != only_freeze)
+        ):
+            continue
+        if original is None:
+            raise ValueError(
+                f"样本外重试记录 {first.retry_id} 引用了未知的样本外运行记录：{original_id}"
+            )
+        chain = graph.chain_for_root(root)
+        _validate_out_of_sample_chain(original, chain)
+        for retry in chain:
+            _validate_retry_against_freeze(retry, freezes[original.freeze_id])
+        chains[original_id] = chain
+    return chains
 
 
 def _resolve_out_of_sample_root(
@@ -673,28 +784,7 @@ def _resolve_out_of_sample_root(
         out_of_sample_run_id=original_id,
     )
     chain = graph.chain_for_root(root_key)
-    if chain:
-        if original.status != RUN_STATUS_FAILED:
-            raise ValueError(
-                f"原样本外运行 {original_id} 状态为 {original.status}，"
-                "不是失败尝试，不能存在重试记录"
-            )
-        first = chain[0]
-        if (
-            first.previous_attempt_kind
-            != PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN
-            or first.previous_attempt_id != original_id
-        ):
-            raise ValueError(
-                "首个样本外重试记录未正确关联原样本外运行或被损坏"
-            )
-        if first.previous_failure_reason != original.failure_reason:
-            raise ValueError(
-                "首个样本外重试记录保留的前次失败原因与原样本外运行"
-                "不一致或记录已损坏"
-            )
-        for record in chain:
-            _validate_retry_against_out_of_sample(record, original)
+    _validate_out_of_sample_chain(original, chain)
     return original, root_key, chain, graph
 
 
@@ -987,6 +1077,8 @@ def prepare_in_sample_retry(
             f"{preview.experiment_id!r}"
         )
     _validate_run_matches_preview(run_record, preview)
+    # 计入其他组合已完成的重试；原组合仍用于核对本次重试的失败来源。
+    run_record = _in_sample_results(run_record, _load_retry_graph(target.experiment_root))
     ranking = rank_experiment_run(run_record, root)
     _validate_ranking_matches_run(ranking, run_record)
     if ranking.anomalies:
@@ -1173,16 +1265,9 @@ def prepare_out_of_sample_retry(
         validate_experiment_freeze_descriptor(
             freeze, selection.descriptor
         )
-        _, run_payload = find_experiment_run(
-            target.experiment_root, freeze.experiment_run_id
+        run_record = load_in_sample_results(
+            target.experiment_root, freeze.experiment_run_id, as_of=freeze.created_at
         )
-        run_record = parse_experiment_run_payload(run_payload)
-        if run_record.experiment_run_id != freeze.experiment_run_id:
-            raise ValueError(
-                "冻结记录引用的样本内运行记录标识不一致："
-                f"{run_record.experiment_run_id!r} != "
-                f"{freeze.experiment_run_id!r}"
-            )
         _, preview_payload = find_experiment_preview(
             target.experiment_root, freeze.preview_experiment_id
         )

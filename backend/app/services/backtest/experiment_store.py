@@ -26,6 +26,7 @@ from app.services.backtest.experiment import ExperimentRecord
 from app.services.backtest.experiment_freeze import ExperimentFreezeRecord
 from app.services.backtest.experiment_out_of_sample import (
     ExperimentOutOfSampleRunRecord,
+    parse_experiment_out_of_sample_run_payload,
 )
 from app.services.backtest.experiment_retry import ExperimentRetryRecord
 from app.services.backtest.experiment_run import ExperimentRunRecord
@@ -55,6 +56,7 @@ __all__ = [
     "find_experiment_preview",
     "find_experiment_retry",
     "find_experiment_run",
+    "load_out_of_sample_records",
     "publish_experiment_freeze_record",
     "publish_experiment_out_of_sample_run_record",
     "publish_experiment_record",
@@ -753,11 +755,13 @@ def _discover_strict_record_entries(
         if entry.name.startswith(".") or not entry.is_dir():
             continue
         record_path = entry / filename
-        if not record_path.exists():
+        try:
+            record_path.lstat()
+        except FileNotFoundError:
             continue
         payload = (
             _read_json_object(record_path)
-            if record_path.is_file()
+            if record_path.is_file() and not record_path.is_symlink()
             else None
         )
         if payload is None:
@@ -807,6 +811,39 @@ def discover_experiment_out_of_sample_run_records(
     )
 
 
+def load_out_of_sample_records(
+    root: Path,
+) -> tuple[ExperimentOutOfSampleRunRecord, ...]:
+    """严格解析已发布的样本外记录并核对标识唯一性，供报告与区间历史共用。"""
+    records: list[ExperimentOutOfSampleRunRecord] = []
+    paths: dict[str, Path] = {}
+    for directory, payload in discover_experiment_out_of_sample_run_records(
+        root
+    ):
+        try:
+            record = parse_experiment_out_of_sample_run_payload(payload)
+        except ValueError as exc:
+            raise ValueError(
+                f"样本外运行记录 {directory.name} 校验失败：{exc}"
+            ) from exc
+        existing = paths.get(record.out_of_sample_run_id)
+        if existing is not None:
+            raise ValueError(
+                "样本外运行记录标识冲突："
+                f"{record.out_of_sample_run_id} 对应多个已发布样本外运行记录"
+                f"目录（{existing.name}、{directory.name}），已停止"
+            )
+        paths[record.out_of_sample_run_id] = directory
+        records.append(record)
+    records.sort(
+        key=lambda item: (
+            item.created_at,
+            item.out_of_sample_run_id,
+        )
+    )
+    return tuple(records)
+
+
 def discover_experiment_retry_records(
     experiment_root: Path | str,
 ) -> list[tuple[Path, Mapping[str, Any]]]:
@@ -819,26 +856,9 @@ def discover_experiment_retry_records(
     :raises ValueError: 实验根不存在或发现损坏的重试记录
     :raises NotADirectoryError: 实验根路径存在但不是目录
     """
-    root = _existing_experiment_root(experiment_root)
-    results: list[tuple[Path, Mapping[str, Any]]] = []
-    for entry in sorted(root.iterdir(), key=lambda item: item.name):
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        record_path = entry / EXPERIMENT_RETRY_FILENAME
-        if not record_path.exists():
-            continue
-        payload = (
-            _read_json_object(record_path)
-            if record_path.is_file()
-            else None
-        )
-        if payload is None:
-            raise ValueError(
-                f"已发布重试记录 {entry.name}/{EXPERIMENT_RETRY_FILENAME} "
-                "无法解析为 JSON 对象或已损坏，已停止"
-            )
-        results.append((entry, payload))
-    return results
+    return _discover_strict_record_entries(
+        experiment_root, filename=EXPERIMENT_RETRY_FILENAME, label="重试记录"
+    )
 
 
 def find_experiment_retry(

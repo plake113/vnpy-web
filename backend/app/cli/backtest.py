@@ -330,15 +330,14 @@ from app.services.backtest import (
     execute_out_of_sample_run,
     find_experiment_freeze,
     find_experiment_preview,
-    find_experiment_run,
     load_experiment_report,
+    load_in_sample_results,
     load_instrument_metadata,
     load_result_view,
     load_retry_history,
     load_validation_interval_history,
     parse_experiment_freeze_payload,
     parse_experiment_preview_payload,
-    parse_experiment_run_payload,
     prepare_in_sample_retry,
     prepare_out_of_sample_retry,
     publish_experiment_freeze_record,
@@ -1809,15 +1808,9 @@ def _print_experiment_ranking(ranking: ExperimentRanking) -> None:
 
 def experiment_rank_command(args: argparse.Namespace) -> int:
     """执行 ``experiment rank``：发现运行记录 → 只读一致性核对 → 排序展示。"""
-    _, payload = find_experiment_run(
+    record = load_in_sample_results(
         args.experiment_root, args.experiment_run_id
     )
-    record = parse_experiment_run_payload(payload)
-    if record.experiment_run_id != args.experiment_run_id:
-        raise ValueError(
-            "实验运行记录标识与请求不一致："
-            f"{record.experiment_run_id!r} != {args.experiment_run_id!r}"
-        )
     ranking = rank_experiment_run(record, args.output_root)
     _print_experiment_ranking(ranking)
     if ranking.anomalies or not ranking.ranked:
@@ -1917,15 +1910,9 @@ def experiment_freeze_command(
     registry: StrategyRegistry | None = None,
 ) -> int:
     """执行 ``experiment freeze``：发现运行记录与预览 → 显式选择 → 冻结发布。"""
-    _, run_payload = find_experiment_run(
+    run_record = load_in_sample_results(
         args.experiment_root, args.experiment_run_id
     )
-    run_record = parse_experiment_run_payload(run_payload)
-    if run_record.experiment_run_id != args.experiment_run_id:
-        raise ValueError(
-            "实验运行记录标识与请求不一致："
-            f"{run_record.experiment_run_id!r} != {args.experiment_run_id!r}"
-        )
     active_registry = (
         builtin_strategy_registry() if registry is None else registry
     )
@@ -2082,16 +2069,9 @@ def experiment_run_out_of_sample_command(
             f"{Interval.DAILY.value}"
         )
     validate_experiment_freeze_descriptor(freeze, selection.descriptor)
-    _, run_payload = find_experiment_run(
-        args.experiment_root, freeze.experiment_run_id
+    run_record = load_in_sample_results(
+        args.experiment_root, freeze.experiment_run_id, as_of=freeze.created_at
     )
-    run_record = parse_experiment_run_payload(run_payload)
-    if run_record.experiment_run_id != freeze.experiment_run_id:
-        raise ValueError(
-            "冻结记录引用的样本内运行记录标识不一致："
-            f"{run_record.experiment_run_id!r} != "
-            f"{freeze.experiment_run_id!r}"
-        )
     _, preview_payload = find_experiment_preview(
         args.experiment_root, freeze.preview_experiment_id
     )
@@ -2318,6 +2298,9 @@ def _print_experiment_report(report: ExperimentReport) -> None:
     for index, attempt in enumerate(out_of_sample.attempts, start=1):
         print(f"--- 样本外验证尝试 {index}/{total} ---")
         print(f"样本外运行记录标识：{attempt.out_of_sample_run_id}")
+        if attempt.retry_id is not None:
+            print(f"重试记录标识：{attempt.retry_id}")
+            print(f"前一次尝试标识：{attempt.previous_attempt_id}")
         print(f"创建时间：{format_utc_datetime(attempt.created_at)}")
         print(f"状态：{_REPORT_STATUS_LABELS[attempt.status]}")
         print(

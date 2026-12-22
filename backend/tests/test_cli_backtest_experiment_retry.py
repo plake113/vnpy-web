@@ -31,7 +31,7 @@ from app.domain.strategy_registry import (
     StrategyRegistry,
 )
 from tests.test_cli_backtest import install_settings, seed_database
-from tests.test_cli_backtest_experiment_freeze import _freeze_directories
+from tests.test_cli_backtest_experiment_freeze import _freeze_args, _freeze_directories
 from tests.test_cli_backtest_experiment_oos import (
     _null_candidate_attribution,
     _oos_args,
@@ -42,6 +42,8 @@ from tests.test_cli_backtest_experiment_preview import (
     _preview_args,
     write_preview_fixture,
 )
+from tests.test_cli_backtest_experiment_rank import _rank_args
+from tests.test_cli_backtest_experiment_report import _report_args
 from tests.test_cli_backtest_experiment_run import (
     _experiment_run_args,
     _run_record_directories,
@@ -636,6 +638,208 @@ def test_in_sample_retry_snapshot_mismatch_records_failure_without_package(
         assert _tree_snapshot(experiment_root)[name] == files
 
 
+def _recover_second_combination(
+    context: tuple[Path, Path, Path, _RetryState],
+) -> str:
+    """两组首次均因归属缺失失败，先恢复序号 2，便于验证稍后发生的名次变化。"""
+    market, experiments, results, state = context
+    _null_candidate_attribution(market, 5)
+    _, run = _prepare_in_sample_failure(market, experiments, results, state)
+    assert [item["status"] for item in run["combinations"]] == ["failed", "failed"]
+    write_preview_fixture(market)
+    state.failing_modes.clear()
+    run_id = run["experiment_run_id"]
+    assert (
+        cli.main(
+            _retry_args(
+                experiments,
+                results,
+                stage="in_sample",
+                attempt_id=run_id,
+                market_root=market,
+                combination_ordinal=2,
+            )
+        )
+        == 0
+    )
+    return run_id
+
+
+def test_recovered_combinations_rank_freeze_and_validate_without_rewriting_history(
+    retry_context: tuple[Path, Path, Path, _RetryState],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    market, experiments, results, _ = retry_context
+    run_id = _recover_second_combination(retry_context)
+    assert cli.main(_freeze_args(experiments, results, experiment_run_id=run_id, ordinal=2)) == 0
+    old_freeze = _freeze_directories(experiments)[0][1]
+    assert old_freeze["in_sample_result"]["rank"] == 1
+    original_records = _tree_snapshot(experiments)
+    original_packages = _tree_snapshot(results)
+    assert (
+        cli.main(
+            _retry_args(
+                experiments,
+                results,
+                stage="in_sample",
+                attempt_id=run_id,
+                market_root=market,
+                combination_ordinal=1,
+            )
+        )
+        == 0
+    )
+    retries = {item["combination_ordinal"]: item for _, item in _retry_directories(experiments)}
+    capsys.readouterr()
+    assert cli.main(_rank_args(experiments, results, experiment_run_id=run_id)) == 0
+    ranking = capsys.readouterr().out
+    assert "已完成 2 个；参与排序 2 个" in ranking
+    for ordinal, retry in retries.items():
+        assert ranking.count(retry["run_id"]) == 1
+        assert (
+            cli.main(
+                _freeze_args(
+                    experiments,
+                    results,
+                    experiment_run_id=run_id,
+                    ordinal=ordinal,
+                )
+            )
+            == 0
+        )
+        selected = next(
+            item["in_sample_result"]
+            for _, item in _freeze_directories(experiments)
+            if item["freeze_id"] != old_freeze["freeze_id"]
+            and item["in_sample_result"]["ordinal"] == ordinal
+        )
+        assert selected["rank"] == ordinal
+        assert selected["run_id"] == retry["run_id"]
+        assert selected["data_snapshot_id"] == retry["data_snapshot_id"]
+        assert selected["target_metric_value"] == 0
+    # 新旧冻结均可独立验证，过去的名次不受后续重试影响。
+    assert len(_freeze_directories(experiments)) == 3
+    for _, frozen in _freeze_directories(experiments):
+        assert (
+            cli.main(
+                _oos_args(
+                    experiments,
+                    results,
+                    freeze_id=frozen["freeze_id"],
+                    market_root=market,
+                )
+            )
+            == 0
+        )
+        assert cli.main(_report_args(experiments, results, freeze_id=frozen["freeze_id"])) == 0
+    # 对旧冻结再执行一次样本外失败与恢复，重试启动也必须复核原名次。
+    _null_candidate_attribution(market, 12)
+    assert (
+        cli.main(
+            _oos_args(
+                experiments,
+                results,
+                freeze_id=old_freeze["freeze_id"],
+                market_root=market,
+            )
+        )
+        == 1
+    )
+    failure = next(item for _, item in _oos_directories(experiments) if item["status"] == "failed")
+    write_preview_fixture(market)
+    assert (
+        cli.main(
+            _retry_args(
+                experiments,
+                results,
+                stage="out_of_sample",
+                attempt_id=failure["out_of_sample_run_id"],
+                market_root=market,
+            )
+        )
+        == 0
+    )
+    assert cli.main(_report_args(experiments, results, freeze_id=old_freeze["freeze_id"])) == 0
+    for root, previous in ((experiments, original_records), (results, original_packages)):
+        current = _tree_snapshot(root)
+        assert all(current[name] == files for name, files in previous.items())
+    capsys.readouterr()
+    assert (
+        cli.main(
+            _retry_history_args(
+                experiments,
+                stage="in_sample",
+                attempt_id=run_id,
+                combination_ordinal=2,
+            )
+        )
+        == 0
+    )
+    history = capsys.readouterr().out
+    assert "状态：失败" in history and retries[2]["run_id"] in history
+
+
+def test_first_successful_retry_sets_snapshot_for_all_remaining_combinations(
+    retry_context: tuple[Path, Path, Path, _RetryState],
+) -> None:
+    market, experiments, results, _ = retry_context
+    run_id = _recover_second_combination(retry_context)
+    before = _tree_snapshot(results)
+    _rewrite_in_sample_prices(market)
+    assert (
+        cli.main(
+            _retry_args(
+                experiments,
+                results,
+                stage="in_sample",
+                attempt_id=run_id,
+                market_root=market,
+                combination_ordinal=1,
+            )
+        )
+        == 1
+    )
+    failed = _find_retry(experiments, status="failed")
+    assert "行情快照" in failed["failure_reason"]
+    assert failed["run_id"] is None
+    assert _tree_snapshot(results) == before
+
+
+def test_conflicting_retry_snapshot_blocks_rank_and_freeze(
+    retry_context: tuple[Path, Path, Path, _RetryState],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    market, experiments, results, _ = retry_context
+    run_id = _recover_second_combination(retry_context)
+    assert (
+        cli.main(
+            _retry_args(
+                experiments,
+                results,
+                stage="in_sample",
+                attempt_id=run_id,
+                market_root=market,
+                combination_ordinal=1,
+            )
+        )
+        == 0
+    )
+    directory, retry = _retry_directories(experiments)[0]
+    retry["data_snapshot_id"] = "sha256:" + "1" * 64
+    (directory / "experiment-retry.json").write_text(json.dumps(retry), encoding="utf-8")
+    before = _tree_snapshot(experiments), _tree_snapshot(results)
+    capsys.readouterr()
+    for args in (
+        _rank_args(experiments, results, experiment_run_id=run_id),
+        _freeze_args(experiments, results, experiment_run_id=run_id, ordinal=1),
+    ):
+        assert cli.main(args) == 1
+        output = capsys.readouterr()
+        assert "snapshot_conflict" in output.out + output.err
+        assert retry["data_snapshot_id"] in output.out + output.err
+    assert (_tree_snapshot(experiments), _tree_snapshot(results)) == before
+
+
 def _prepare_oos_failure(
     market_root: Path,
     experiment_root: Path,
@@ -956,6 +1160,49 @@ def test_oos_consecutive_failures_then_success_append_chain(
     assert positions == sorted(positions)
     assert history_output.count("状态：失败") == 3
     assert history_output.count("状态：已完成") == 1
+
+    before = _tree_snapshot(experiment_root), _tree_snapshot(output_root)
+    assert (
+        cli.main(
+            _report_args(
+                experiment_root,
+                output_root,
+                freeze_id=oos_payload["freeze_id"],
+            )
+        )
+        == 0
+    )
+    report = capsys.readouterr().out.split("样本外验证尝试 ")[1:]
+    assert len(report) == 4
+    for block, identifier in zip(report, identifiers, strict=True):
+        assert identifier in block
+    for block in report[:3]:
+        assert "状态：失败" in block and "ingest_batch_id" in block
+    assert "状态：已完成" in report[-1]
+    assert success_retry["run_id"] in report[-1]
+    assert success_retry["data_snapshot_id"] in report[-1]
+    assert "trade_count=" in report[-1]
+    assert (_tree_snapshot(experiment_root), _tree_snapshot(output_root)) == before
+
+    # 重试成功的结果包也必须与记录逐项核对，不能只展示成功标识。
+    metrics = output_root / new_output_names[0] / "metrics.json"
+    payload = json.loads(metrics.read_bytes())
+    payload["metrics"]["trade_count"] += 1
+    metrics.write_text(json.dumps(payload), encoding="utf-8")
+    damaged = _tree_snapshot(output_root)
+    assert (
+        cli.main(
+            _report_args(
+                experiment_root,
+                output_root,
+                freeze_id=oos_payload["freeze_id"],
+            )
+        )
+        == 1
+    )
+    assert "metrics.json" in capsys.readouterr().err
+    assert _tree_snapshot(output_root) == damaged
+    assert _tree_snapshot(experiment_root) == before[0]
 
 
 def test_oos_retry_rejects_missing_or_tampered_freeze_and_config_changes(
