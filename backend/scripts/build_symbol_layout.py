@@ -51,6 +51,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
+from app.services.market_ledger import recover_pending_transaction  # noqa: E402
 from app.services.market_store import (  # noqa: E402
     MARKET_SCHEMA_VERSION,
     SYMBOL_LAYOUT_STATE_VERSION,
@@ -113,6 +114,8 @@ def stage_month(payload: tuple[str, str, str, int]) -> tuple[str, int, int]:
     if not src.is_file():
         raise FileNotFoundError(f"找不到源月文件：{src}")
 
+    with market_write_guard(root_path):
+        recover_pending_transaction(root_path)
     state = load_symbol_layout_state(root_path, strict=True)
     source_version = layout_year_main_version(state, year)
     source_bytes = src.stat().st_size
@@ -373,6 +376,7 @@ def merge_year(payload: tuple[str, str, str, int]) -> tuple[str, int, int, int]:
         raise
 
     with market_write_guard(root_path):
+        recover_pending_transaction(root_path)
         state_now = load_symbol_layout_state(root_path, strict=True)
         if state_now is None:
             state_now = {"state_version": SYMBOL_LAYOUT_STATE_VERSION, "years": {}}
@@ -450,7 +454,7 @@ def run(args: argparse.Namespace) -> int:
         if version != MARKET_SCHEMA_VERSION:
             print(
                 f"ts_major 还是 schema_version={version!r}；本脚本只建 v{MARKET_SCHEMA_VERSION} "
-                "（ts=UTC 收盘时刻）的 symbol_year，请先迁移并重建 _meta。",
+                "（UTC 收盘时刻 + 行批次归属）的 symbol_year，请先迁移并重建 _meta。",
                 file=sys.stderr,
             )
             return 1

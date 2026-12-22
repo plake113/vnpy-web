@@ -20,8 +20,14 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+)
 from app.services import market_store as market_store_module
+from app.services.market_ledger import IngestAttribution
 from app.services.market_store import (
     MarketStore,
     layout_year_main_version,
@@ -129,6 +135,20 @@ def _bar(
         close_price=close,
         volume=7,
         turnover=70.0,
+    )
+
+
+def make_attribution(*, entry_point: str = "test.market_store") -> IngestAttribution:
+    return IngestAttribution(
+        evidence=BarHistoryEvidence(
+            source="TEST",
+            adjustment_mode=AdjustmentMode.NONE,
+            evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+            parameters={"adj": None},
+        ),
+        entry_point=entry_point,
+        request_start=datetime(2024, 1, 1, tzinfo=UTC),
+        request_end=datetime(2024, 1, 5, tzinfo=UTC),
     )
 
 
@@ -275,7 +295,10 @@ def test_overview_without_meta_or_daily(tmp_path: Path) -> None:
 
 
 def test_append_delta_writes_day_partition(store: MarketStore, market_root: Path) -> None:
-    assert store.append_delta(delta_bars(), interval=Interval.MINUTE) == 2
+    assert (
+        store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
+        == 2
+    )
 
     parts = delta_parts(market_root)
     assert len(parts) == 1
@@ -285,8 +308,8 @@ def test_append_delta_writes_day_partition(store: MarketStore, market_root: Path
 
 
 def test_append_delta_same_day_is_idempotent(store: MarketStore, market_root: Path) -> None:
-    store.append_delta(delta_bars(), interval=Interval.MINUTE)
-    store.append_delta(delta_bars(), interval=Interval.MINUTE)
+    store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
+    store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
 
     # 同一天重导：一个规范分区文件，按 (mic, symbol, ts) 去重，不重复累加
     assert len(delta_parts(market_root)) == 1
@@ -294,13 +317,13 @@ def test_append_delta_same_day_is_idempotent(store: MarketStore, market_root: Pa
 
 
 def test_append_delta_empty_is_noop(store: MarketStore, market_root: Path) -> None:
-    assert store.append_delta([], interval=Interval.MINUTE) == 0
+    assert store.append_delta([], interval=Interval.MINUTE, attribution=make_attribution()) == 0
     assert delta_parts(market_root) == []
 
 
 def test_append_delta_rejects_interval_mismatch(store: MarketStore) -> None:
     with pytest.raises(ValueError, match="不符"):
-        store.append_delta(delta_bars(), interval=Interval.DAILY)
+        store.append_delta(delta_bars(), interval=Interval.DAILY, attribution=make_attribution())
 
 
 # ---------------------------------------------------------------------------- merge
@@ -310,7 +333,7 @@ def test_merge_dry_run_reports_without_writing(
     store: MarketStore,
     market_root: Path,
 ) -> None:
-    store.append_delta(delta_bars(), interval=Interval.MINUTE)
+    store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
     target = month_target(market_root)
     before = target.read_bytes()
 
@@ -329,7 +352,7 @@ def test_merge_applies_delta_and_is_idempotent(
     store: MarketStore,
     market_root: Path,
 ) -> None:
-    store.append_delta(delta_bars(), interval=Interval.MINUTE)
+    store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
 
     report = store.merge("2024-01")
 
@@ -361,7 +384,7 @@ def test_merge_daily_target(store: MarketStore, market_root: Path) -> None:
     daily_bar = _bar(31, 55.0)
     daily_bar.interval = Interval.DAILY
     daily_bar.datetime = day_close_utc(2)
-    store.append_delta([daily_bar], interval=Interval.DAILY)
+    store.append_delta([daily_bar], interval=Interval.DAILY, attribution=make_attribution())
 
     report = store.merge("d")
 
@@ -412,7 +435,11 @@ def test_append_delta_keeps_other_symbols_until_merge(tmp_path: Path) -> None:
     try:
         for symbol, close in (("600000", 10.0), ("600001", 11.0), ("600002", 12.0)):
             assert (
-                store.append_delta([_bar(31, close, symbol=symbol)], interval=Interval.MINUTE)
+                store.append_delta(
+                    [_bar(31, close, symbol=symbol)],
+                    interval=Interval.MINUTE,
+                    attribution=make_attribution(),
+                )
                 == 1
             )
 
@@ -440,12 +467,18 @@ def test_append_delta_upserts_only_matching_keys(tmp_path: Path) -> None:
     root = tmp_path / "market"
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 10.0), _bar(32, 11.0)], interval=Interval.MINUTE)
-        store.append_delta([_bar(32, 99.0), _bar(33, 12.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 10.0), _bar(32, 11.0)],
+            interval=Interval.MINUTE,
+            attribution=make_attribution(),
+        )
+        store.append_delta(
+            [_bar(32, 99.0), _bar(33, 12.0)],
+            interval=Interval.MINUTE,
+            attribution=make_attribution(),
+        )
 
-        assert [
-            (row[2], row[3]) for row in read_delta_rows(root)
-        ] == [
+        assert [(row[2], row[3]) for row in read_delta_rows(root)] == [
             (moment(2, 31), 10.0),
             (moment(2, 32), 99.0),
             (moment(2, 33), 12.0),
@@ -469,11 +502,13 @@ def test_append_delta_same_batch_duplicate_last_wins(tmp_path: Path) -> None:
         store.append_delta(
             [_bar(31, 10.0), _bar(32, 11.0), _bar(31, 20.0)],
             interval=Interval.MINUTE,
+            attribution=make_attribution(),
         )
 
-        assert [
-            (row[2], row[3]) for row in read_delta_rows(root)
-        ] == [(moment(2, 31), 20.0), (moment(2, 32), 11.0)]
+        assert [(row[2], row[3]) for row in read_delta_rows(root)] == [
+            (moment(2, 31), 20.0),
+            (moment(2, 32), 11.0),
+        ]
     finally:
         store.close()
 
@@ -482,8 +517,16 @@ def test_append_delta_keeps_same_symbol_across_mics(tmp_path: Path) -> None:
     root = tmp_path / "market"
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 10.0, exchange=Exchange.XSHG)], interval=Interval.MINUTE)
-        store.append_delta([_bar(31, 20.0, exchange=Exchange.XSHE)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 10.0, exchange=Exchange.XSHG)],
+            interval=Interval.MINUTE,
+            attribution=make_attribution(),
+        )
+        store.append_delta(
+            [_bar(31, 20.0, exchange=Exchange.XSHE)],
+            interval=Interval.MINUTE,
+            attribution=make_attribution(),
+        )
 
         assert len(read_delta_rows(root)) == 2
         store.merge("2024-01")
@@ -498,8 +541,12 @@ def test_append_delta_preserves_other_utc_days(tmp_path: Path) -> None:
     root = tmp_path / "market"
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 10.0, day=2)], interval=Interval.MINUTE)
-        store.append_delta([_bar(31, 11.0, day=3)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 10.0, day=2)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
+        store.append_delta(
+            [_bar(31, 11.0, day=3)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
 
         assert [path.parent.name for path in delta_parts(root)] == [
             "date=2024-01-02",
@@ -522,20 +569,24 @@ def test_append_delta_daily_preserves_other_symbols_and_revisions(tmp_path: Path
         store.append_delta(
             [_bar(31, 10.0, symbol="600000", interval=Interval.DAILY)],
             interval=Interval.DAILY,
+            attribution=make_attribution(),
         )
         store.append_delta(
             [_bar(31, 20.0, symbol="600001", interval=Interval.DAILY)],
             interval=Interval.DAILY,
+            attribution=make_attribution(),
         )
         assert len(read_delta_rows(root, "d")) == 2
 
         store.append_delta(
             [_bar(31, 25.0, symbol="600001", interval=Interval.DAILY)],
             interval=Interval.DAILY,
+            attribution=make_attribution(),
         )
-        assert [
-            (row[1], row[3]) for row in read_delta_rows(root, "d")
-        ] == [("600000", 10.0), ("600001", 25.0)]
+        assert [(row[1], row[3]) for row in read_delta_rows(root, "d")] == [
+            ("600000", 10.0),
+            ("600001", 25.0),
+        ]
 
         store.merge("d")
         bars = store.cross_section(day_close_utc(2), interval=Interval.DAILY)
@@ -555,7 +606,11 @@ def test_append_delta_replace_failure_keeps_previous_partition(
     root = tmp_path / "market"
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 10.0), _bar(32, 11.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 10.0), _bar(32, 11.0)],
+            interval=Interval.MINUTE,
+            attribution=make_attribution(),
+        )
         canonical = delta_parts(root)[0]
         before = canonical.read_bytes()
 
@@ -565,15 +620,20 @@ def test_append_delta_replace_failure_keeps_previous_partition(
         with monkeypatch.context() as patch:
             patch.setattr(market_store_module.os, "replace", boom)
             with pytest.raises(OSError, match="模拟写入中断"):
-                store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+                store.append_delta(
+                    [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+                )
 
         assert canonical.read_bytes() == before
         assert not list((root / "1m" / "_delta").rglob("*.tmp"))
 
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
-        assert [
-            (row[2], row[3]) for row in read_delta_rows(root)
-        ] == [(moment(2, 31), 99.0), (moment(2, 32), 11.0)]
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
+        assert [(row[2], row[3]) for row in read_delta_rows(root)] == [
+            (moment(2, 31), 99.0),
+            (moment(2, 32), 11.0),
+        ]
     finally:
         store.close()
 
@@ -585,7 +645,9 @@ def test_append_delta_validation_failure_discards_temp(
     root = tmp_path / "market"
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 10.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 10.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         canonical = delta_parts(root)[0]
         before = canonical.read_bytes()
 
@@ -595,7 +657,9 @@ def test_append_delta_validation_failure_discards_temp(
         with monkeypatch.context() as patch:
             patch.setattr(MarketStore, "_verify_partition_file", boom)
             with pytest.raises(RuntimeError, match="校验失败"):
-                store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+                store.append_delta(
+                    [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+                )
 
         assert canonical.read_bytes() == before
         assert not list((root / "1m" / "_delta").rglob("*.tmp"))
@@ -617,7 +681,9 @@ def test_append_delta_migrates_legacy_parts(tmp_path: Path) -> None:
     )
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(32, 12.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(32, 12.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
 
         files = delta_parts(root)
         assert [path.name for path in files] == ["data.parquet"]
@@ -683,11 +749,14 @@ def test_interrupted_temp_file_is_ignored_and_replaced(tmp_path: Path) -> None:
         bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
         assert [(bar.datetime, bar.close_price) for bar in bars] == [(utc(2, 31), 10.0)]
 
-        store.append_delta([_bar(32, 11.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(32, 11.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         assert not tmp.exists()
-        assert [
-            (row[2], row[3]) for row in read_delta_rows(root)
-        ] == [(moment(2, 31), 10.0), (moment(2, 32), 11.0)]
+        assert [(row[2], row[3]) for row in read_delta_rows(root)] == [
+            (moment(2, 31), 10.0),
+            (moment(2, 32), 11.0),
+        ]
     finally:
         store.close()
 
@@ -722,7 +791,11 @@ def test_concurrent_appends_and_merge_do_not_lose_rows(tmp_path: Path) -> None:
         store = MarketStore(root)
         try:
             for minute in minutes:
-                store.append_delta([_bar(minute, float(minute))], interval=Interval.MINUTE)
+                store.append_delta(
+                    [_bar(minute, float(minute))],
+                    interval=Interval.MINUTE,
+                    attribution=make_attribution(),
+                )
         finally:
             store.close()
 
@@ -923,7 +996,7 @@ def test_merge_invalidates_layout_and_long_query_matches_short(
 
     store = MarketStore(root)
     try:
-        store.append_delta(delta_bars(), interval=Interval.MINUTE)
+        store.append_delta(delta_bars(), interval=Interval.MINUTE, attribution=make_attribution())
         report = store.merge("2024-01")
         assert report.merged_rows == 2  # 1 月旧行被修订 + 1 根新增
     finally:
@@ -953,9 +1026,7 @@ def test_merge_invalidates_layout_and_long_query_matches_short(
         assert fresh.count_bars("600000.XSHG", Interval.MINUTE, *_long_range()) == 5
         assert _layouts(seen[-1]) == {"ts_major"}
 
-        page = fresh.bars(
-            "600000.XSHG", Interval.MINUTE, *_long_range(), limit=2, offset=1
-        )
+        page = fresh.bars("600000.XSHG", Interval.MINUTE, *_long_range(), limit=2, offset=1)
         assert _bar_tuples(page) == _bar_tuples(long_bars[1:3])
         assert _layouts(seen[-1]) == {"ts_major"}
 
@@ -993,7 +1064,9 @@ def test_price_only_merge_invalidates_even_when_row_count_unchanged(
 
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         report = store.merge("2024-01")
         assert report.merged_rows == 1  # 只改价格，主布局总行数不变
         assert _layout_state(root)["years"]["2024"]["status"] == "invalid"
@@ -1062,7 +1135,9 @@ def test_cross_year_one_invalid_year_falls_back_whole_request(
         assert len(store.bars("600000.XSHG", Interval.MINUTE, start, end)) == 4
         assert _layouts(seen[-1]) == {"symbol_year"}
 
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         store.merge("2024-01")
         state = _layout_state(root)
         assert state["years"]["2023"]["status"] == "valid"
@@ -1107,9 +1182,7 @@ def test_unknown_state_version_or_missing_bucket_falls_back(
     _build_layout(root, tmp_path / "stage")
 
     state_path = root / "_meta" / "symbol_layout.json"
-    state_path.write_text(
-        json.dumps({"state_version": 999, "years": {}}), encoding="utf-8"
-    )
+    state_path.write_text(json.dumps({"state_version": 999, "years": {}}), encoding="utf-8")
     store = MarketStore(root)
     try:
         seen = _capture_bar_files(monkeypatch, store)
@@ -1174,7 +1247,9 @@ def test_dry_run_no_delta_and_daily_merge_do_not_touch_layout_state(
 
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         assert state_path.read_bytes() == before
         store.merge("2024-01", dry_run=True)
         assert state_path.read_bytes() == before
@@ -1183,7 +1258,7 @@ def test_dry_run_no_delta_and_daily_merge_do_not_touch_layout_state(
         assert state_path.read_bytes() == before
 
         daily_bar = _bar(31, 55.0, interval=Interval.DAILY)
-        store.append_delta([daily_bar], interval=Interval.DAILY)
+        store.append_delta([daily_bar], interval=Interval.DAILY, attribution=make_attribution())
         store.merge("d")
         assert state_path.read_bytes() == before
     finally:
@@ -1204,7 +1279,9 @@ def test_invalidation_write_failure_aborts_merge_publish(
 
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
 
         def boom(*args: object, **kwargs: object) -> None:
             raise OSError("模拟失效标记失败")
@@ -1251,7 +1328,9 @@ def test_publish_interruption_after_invalidation_keeps_fallback(
 
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         real_replace = market_store_module.os.replace
 
         def boom(src: object, dst: object) -> None:
@@ -1306,7 +1385,9 @@ def test_read_rechecks_version_after_concurrent_merge(
             if params and isinstance(params[0], list):
                 queries.append(list(params[0]))
                 if not merged and any("/symbol_year/" in path for path in params[0]):
-                    other.append_delta([_bar(31, 77.0)], interval=Interval.MINUTE)
+                    other.append_delta(
+                        [_bar(31, 77.0)], interval=Interval.MINUTE, attribution=make_attribution()
+                    )
                     other.merge("2024-01")
                     merged = True
             return original_query(sql, params)
@@ -1514,7 +1595,9 @@ def test_build_script_merge_only_rejects_stale_staging(tmp_path: Path) -> None:
 
     store = MarketStore(root)
     try:
-        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        store.append_delta(
+            [_bar(31, 99.0)], interval=Interval.MINUTE, attribution=make_attribution()
+        )
         store.merge("2024-01")
     finally:
         store.close()
@@ -1554,7 +1637,9 @@ def test_build_script_rejects_merge_during_build(
         original_verify(*args, **kwargs)
         store = MarketStore(root)
         try:
-            store.append_delta([_bar(31, 88.0)], interval=Interval.MINUTE)
+            store.append_delta(
+                [_bar(31, 88.0)], interval=Interval.MINUTE, attribution=make_attribution()
+            )
             store.merge("2024-01")
         finally:
             store.close()

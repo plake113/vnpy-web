@@ -55,7 +55,9 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
-from app.services.market_store import MARKET_SCHEMA_VERSION  # noqa: E402
+
+#: 本脚本只做 v1→v2：pin 住目标版本，避免后续 schema v3 把旧迁移的校验口径带跑。
+TARGET_SCHEMA_VERSION = 2
 
 __all__ = [
     "apply_migration",
@@ -253,7 +255,7 @@ def build_manifest(market_root: Path, backup_root: Path, workers: int = 8) -> di
 
     return {
         "schema_version": 1,
-        "target_schema_version": MARKET_SCHEMA_VERSION,
+        "target_schema_version": TARGET_SCHEMA_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
         "market_root": str(root),
         "backup_root": str(backup),
@@ -266,7 +268,7 @@ def _load_manifest(path: Path) -> list[DataFile]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("schema_version") != 1:
         raise ValueError("迁移清单不是 v1 行情库的清单")
-    if payload.get("target_schema_version") != MARKET_SCHEMA_VERSION:
+    if payload.get("target_schema_version") != TARGET_SCHEMA_VERSION:
         raise ValueError("迁移清单与当前代码的 schema_version 不一致")
     return [DataFile(**item) for item in payload["data_files"]]
 
@@ -483,7 +485,9 @@ def finalize_migration(
     # 空文件没有 ts 可判，状态 original 视为已完成；其余 original 不应存在。
     from scripts.build_meta import write_meta
 
-    return write_meta(market_root=market_root, with_symbols=True)
+    return write_meta(
+        market_root=market_root, with_symbols=True, schema_version=TARGET_SCHEMA_VERSION
+    )
 
 
 def _verify_one_file(
@@ -563,7 +567,7 @@ def _verify_meta(market_root: Path, backup_root: Path, entries: Sequence[DataFil
     errors: list[str] = []
     meta_root = market_root / "_meta"
     schema = json.loads((meta_root / "schema.json").read_text(encoding="utf-8"))
-    if schema.get("schema_version") != MARKET_SCHEMA_VERSION:
+    if schema.get("schema_version") != TARGET_SCHEMA_VERSION:
         errors.append(f"schema_version={schema.get('schema_version')!r}")
     if schema.get("time", {}).get("bar_ts") != "close":
         errors.append("schema.json 的 time.bar_ts 不是 close")

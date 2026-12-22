@@ -13,7 +13,13 @@ import pytest
 
 from app.cli import market_store as cli
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+)
+from app.services.market_ledger import IngestAttribution
 from app.services.market_store import MarketStore
 from tests.market_seed import minute_row, write_minute_month, write_month_meta
 
@@ -65,7 +71,23 @@ def test_merge_dry_run_reports_plan(
 
     store = MarketStore(root)
     row = _bar(datetime(2004, 1, 6, 1, 31, tzinfo=UTC))
-    assert store.append_delta([row], interval=Interval.MINUTE) == 1
+    attribution = IngestAttribution(
+        evidence=BarHistoryEvidence(
+            source="TEST",
+            adjustment_mode=AdjustmentMode.NONE,
+            evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+            parameters={"adj": None},
+        ),
+        entry_point="test.cli_market_store",
+        request_start=datetime(2004, 1, 6, 0, 0, tzinfo=UTC),
+        request_end=datetime(2004, 1, 7, 0, 0, tzinfo=UTC),
+    )
+    try:
+        assert store.append_delta(
+            [row], interval=Interval.MINUTE, attribution=attribution
+        ) == 1
+    finally:
+        pass
 
     exit_code = cli.main(["merge", "--month", "2004-01", "--dry-run", "--market-root", str(root)])
 

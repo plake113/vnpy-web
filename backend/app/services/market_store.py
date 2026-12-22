@@ -13,10 +13,13 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
     {root}/d/ts_major/data.parquet                       # 日线单文件，ts 为交易日收盘时刻
     {root}/d/_delta/date=YYYY-MM-DD/data.parquet
     {root}/_meta/{schema.json, month=YYYY-MM.json}       # 数据集自带的行数 / 时间范围
+    {root}/_meta/ingest_ledger/records-YYYY-MM.jsonl     # 批次账本（归属证据，按月追加不可变）
+    {root}/_meta/ingest_ledger/index-YYYY-MM.jsonl       # 可重建批次 ID 索引
+    {root}/_meta/ingest_txn/                             # 跨日期写入 pending 事务与旧分区备份
 
 约定：
 
-- **K 线时间戳是收盘时刻**（schema_version 2）：所有 bar 的 ``ts`` 与策略契约的
+- **K 线时间戳是收盘时刻**（schema_version 3）：所有 bar 的 ``ts`` 与策略契约的
   ``Bar.ts`` 同一语义——已收盘 K 线可用的时刻。分钟线是所在分钟的结束时刻（源时刻
   不再回退 1 分钟）；日线是交易日收盘时刻，当前库内 A 股统一为 ``15:00 Asia/Shanghai``
   （等价于 ``07:00 UTC``）。查询参数也按收盘时刻理解；
@@ -32,10 +35,18 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
   主数据表，跨交易所同名代码（``000001.XSHG`` / ``000001.XSHE``）也能区分；
 - **不缓存查询结果**：``MarketStore`` 只缓存证券主数据（``instruments``，万级以内），
   行情按需读盘，避免 50 GB 数据集的内存驻留；
+- **行级批次归属（schema_version 3）**：分钟 / 日线末尾追加可空 ``ingest_batch_id``。
+  新写入必须携带 ``IngestAttribution``（完整无复权证据），同一批新值与新 ID 一起覆盖、
+  未涉及行原归属不变；旧行 / 迁移行为 ``NULL``，回测严格拒绝。批次记录、摘要与索引在
+  ``_meta/ingest_ledger``，独立于 PostgreSQL，按 UTC 记账月分段；``lookup`` 只走月份索引，
+  不逐行扫描记录；
 - **delta 分区内按 key upsert**：``append_delta`` 读取当日分区旧值 + 本批新行，按
   ``(mic, symbol, ts)`` 去重（新行覆盖旧值、未涉及的键保留），写临时文件校验后原子替换
   ``data.parquet``；旧版 ``part-<uuid>.parquet`` 仍可读，替换成功后清理，规范文件存在时
-  旧 part 不再生效。写入 / 合并用跨线程与跨进程写锁串行化；
+  旧 part 不再生效。跨日期写入作为单个批次事务：写锁内准备全部临时分区并校验、备份旧分区、
+  写 pending 记录，全部发布就绪后才提交账本，中途失败恢复旧版本，重试使用新批次 ID；
+  打开、写入、合并或布局构建前先恢复遗留 pending 状态。写入 / 合并用跨线程与跨进程写锁
+  串行化；
 - **``ts_major`` 是唯一权威布局**：``symbol_year`` 只是可重建的查询副本。
   ``_meta/symbol_layout.json`` 按年份记录主布局版本、分桶构建时的源版本、构建月份清单与
   状态（``valid`` / ``invalid``）。
@@ -54,6 +65,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -71,11 +83,27 @@ from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData
 from app.domain.symbols import parse_instrument_key
 from app.models.market_data import InstrumentRecord
+from app.services.market_ledger import (
+    INGEST_TXN_DIRNAME,
+    IngestAttribution,
+    MarketLedger,
+    PendingTarget,
+    PendingTransaction,
+    backup_existing_file,
+    clear_pending_transaction,
+    make_batch_id,
+    make_batch_record,
+    recover_pending_transaction,
+    validate_attribution,
+    write_pending_transaction,
+)
 from app.utils.timezone import to_utc
 
 __all__ = [
     "MARKET_SCHEMA_VERSION",
     "SYMBOL_LAYOUT_STATE_VERSION",
+    "AppendDeltaCount",
+    "AttributedBar",
     "BarOverview",
     "MarketStore",
     "MergeReport",
@@ -87,8 +115,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: 当前代码只读写这个版本的行情库。旧口径（K 线时间戳为开始时间）是 v1，已迁移为 v2。
-MARKET_SCHEMA_VERSION = 2
+#: 当前代码只读写这个版本的行情库。v1（开始时间）→ v2（UTC 收盘时刻）→ v3（行批次归属）。
+MARKET_SCHEMA_VERSION = 3
 
 #: ``_meta`` 里记录 ``symbol_year`` 分桶版本 / 状态的文件名与格式版本。
 SYMBOL_LAYOUT_STATE_FILE = "symbol_layout.json"
@@ -97,7 +125,8 @@ SYMBOL_LAYOUT_STATE_VERSION = 1
 #: 校验分桶布局到实际读取之间发生并发合并时的有界重试次数。
 _LAYOUT_RETRY_LIMIT = 3
 
-#: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``。
+#: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``；v3 在末尾追加可空
+#: ``ingest_batch_id``（旧行 / 迁移行没有归属时为 NULL，回测严格拒绝）。
 _MINUTE_COLUMNS: tuple[str, ...] = (
     "mic",
     "symbol",
@@ -108,8 +137,21 @@ _MINUTE_COLUMNS: tuple[str, ...] = (
     "close",
     "volume",
     "amount",
+    "ingest_batch_id",
 )
-_DAILY_COLUMNS: tuple[str, ...] = (*_MINUTE_COLUMNS, "bar_count")
+_DAILY_COLUMNS: tuple[str, ...] = (
+    "mic",
+    "symbol",
+    "ts",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+    "bar_count",
+    "ingest_batch_id",
+)
 
 #: 行情库只保存这两种周期；``Interval.HOUR`` / ``WEEKLY`` / ``TICK`` 没有对应布局。
 _LAYOUTS: dict[Interval, str] = {
@@ -137,6 +179,27 @@ _SYMBOL_LAYOUT_MONTHS = 3
 def _months_spanned(start: datetime, end: datetime) -> int:
     """闭区间跨了多少个自然月（1 号到 2 号 = 1）。"""
     return (end.year - start.year) * 12 + (end.month - start.month) + 1
+
+
+class AppendDeltaCount(int):
+    """``append_delta`` 的返回值：仍是整数（提交的唯一键行数），附带批次 ID。"""
+
+    batch_id: str | None
+    written: int
+
+    def __new__(cls, written: int, batch_id: str | None) -> AppendDeltaCount:
+        instance = int.__new__(cls, written)
+        instance.batch_id = batch_id
+        instance.written = int(written)
+        return instance
+
+
+@dataclass(frozen=True, slots=True)
+class AttributedBar:
+    """同一行读取的 K 线与批次归属；``ingest_batch_id`` 可为 NULL（旧行）。"""
+
+    bar: BarData
+    ingest_batch_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +236,14 @@ class MergeReport:
     merged_rows: int
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedDeltaDay:
+    day: date
+    directory: Path
+    target: Path
+    tmp: Path
+
+
 class MarketStore:
     """Parquet 行情库的读写入口（进程内单例，见 ``app.api.deps.get_market_store``）。
 
@@ -193,6 +264,10 @@ class MarketStore:
     ) -> None:
         self._root = Path(market_root)
         self._require_schema_version()
+        self._ledger = MarketLedger(self._root)
+        # 重启时先恢复上次中断的跨日提交；恢复在写锁内完成，不接触真实库以外路径。
+        with market_write_guard(self._root):
+            recover_pending_transaction(self._root)
         self._timeout_s = timeout_s
         self._lock = threading.RLock()  # 可重入：merge 内部会调用同样取锁的 _query
         self._memory_limit = memory_limit
@@ -209,6 +284,11 @@ class MarketStore:
         self._conn.execute(f"SET temp_directory='{_sql_path(self._temp_dir)}'")
         self._instruments: list[InstrumentRecord] = []
 
+    @property
+    def ledger(self) -> MarketLedger:
+        """批次账本只读入口（回测校验与工具复用）。"""
+        return self._ledger
+
     # ------------------------------------------------------------------ 生命周期
 
     def close(self) -> None:
@@ -218,6 +298,27 @@ class MarketStore:
 
     def _require_schema_version(self) -> None:
         """有结构说明时拒绝旧口径数据；空目录 / 只造了片段的新测试库仍可使用。"""
+        migration_path = self._root / "_meta" / "migration_v3.json"
+        if migration_path.is_file():
+            try:
+                migration = json.loads(migration_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"行情库迁移状态标记无法读取：{migration_path}（{exc}）"
+                ) from exc
+            migration_status = (
+                migration.get("status") if isinstance(migration, dict) else None
+            )
+            if (
+                not isinstance(migration, dict)
+                or migration_status != "complete"
+                or migration.get("schema_version") != MARKET_SCHEMA_VERSION
+            ):
+                raise ValueError(
+                    "行情库 v3 离线迁移尚未完成（"
+                    f"{migration_path} 状态={migration_status!r}），"
+                    "拒绝作为正式 v3 使用；请完成迁移并通过 verify。"
+                )
         schema_path = self._root / "_meta" / "schema.json"
         if not schema_path.is_file():
             return
@@ -231,8 +332,9 @@ class MarketStore:
         if version != MARKET_SCHEMA_VERSION:
             raise ValueError(
                 f"行情库 schema_version={version!r}，当前代码只支持 "
-                f"v{MARKET_SCHEMA_VERSION}（bar ts 为 UTC 收盘时刻）。"
-                "请先运行 scripts/migrate_market_time.py 完成迁移并重建 _meta。"
+                f"v{MARKET_SCHEMA_VERSION}（UTC 收盘时刻 + 行级批次归属）。"
+                "旧库请先运行离线迁移（v1→v2 用 scripts/migrate_market_time.py，"
+                "v2→v3 用 scripts/migrate_market_attribution.py）并重建 _meta。"
             )
 
     # ------------------------------------------------------------------ 读：K 线
@@ -249,11 +351,41 @@ class MarketStore:
     ) -> list[BarData]:
         """查单个标的的 K 线，区间 **``[start, end)``**，按收盘时刻升序。
 
+        只返回行情值；需要同一行的批次归属请使用 :meth:`bars_with_attribution`
+        （回测 / 可追溯读取应使用后者，避免两次读取拿到不同版本）。
+
         :param instrument_key: 合约键，例如 ``rb2410.XSGE``
         :param interval: ``Interval.MINUTE``（读 ``1m/ts_major``）或
             ``Interval.DAILY``（读 ``d/ts_major``）
         :param limit: 最多返回几根；``None`` 表示区间内全部
         :raises ValueError: 合约键非法、时间不是 aware、周期没有对应布局
+        """
+        return [
+            item.bar
+            for item in self.bars_with_attribution(
+                instrument_key,
+                interval,
+                start,
+                end,
+                limit=limit,
+                offset=offset,
+            )
+        ]
+
+    def bars_with_attribution(
+        self,
+        instrument_key: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[AttributedBar]:
+        """查单个标的的 K 线并返回同一行的 ``ingest_batch_id``（可为 NULL）。
+
+        一次查询同时读取 OHLCVA 与归属列，调用方据此校验批次账本，不会在
+        校验与使用之间看到两个版本。区间、排序与 :meth:`bars` 相同。
         """
         symbol, exchange = parse_instrument_key(instrument_key)
         self._layout(interval)
@@ -262,11 +394,22 @@ class MarketStore:
         if start_utc >= end_utc:
             return []
 
-        def run(files: list[str]) -> list[BarData]:
+        def run(files: list[str]) -> list[AttributedBar]:
             if not files:
                 return []
+            for path in files:
+                described = self._query(
+                    "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false)",
+                    [path],
+                )
+                names = {str(row[0]) for row in described}
+                if "ingest_batch_id" not in names:
+                    raise ValueError(
+                        "行情分区缺少 ingest_batch_id 列（schema v3 归属列），"
+                        f"拒绝读取：{path}"
+                    )
             sql = (
-                "SELECT ts, open, high, low, close, volume, amount"
+                "SELECT ts, open, high, low, close, volume, amount, ingest_batch_id"
                 " FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
                 " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)"
                 " ORDER BY ts"
@@ -286,7 +429,7 @@ class MarketStore:
                 params.append(int(offset))
 
             return [
-                _row_to_bar(row, symbol, exchange, interval)
+                _row_to_attributed_bar(row, symbol, exchange, interval)
                 for row in self._query(sql, params)
             ]
 
@@ -473,6 +616,21 @@ class MarketStore:
 
         :raises ValueError: 时间不是 aware、周期没有对应布局
         """
+        return [
+            item.bar
+            for item in self.cross_section_with_attribution(
+                moment, interval=interval, limit=limit
+            )
+        ]
+
+    def cross_section_with_attribution(
+        self,
+        moment: datetime,
+        *,
+        interval: Interval = Interval.MINUTE,
+        limit: int | None = None,
+    ) -> list[AttributedBar]:
+        """横截面行情 + 同一行的 ``ingest_batch_id``（可为 NULL）。"""
         self._layout(interval)
         moment_utc = to_utc(moment)
         files = self._files_between(interval, moment_utc, moment_utc + timedelta(minutes=1))
@@ -480,7 +638,7 @@ class MarketStore:
             return []
 
         sql = (
-            "SELECT mic, symbol, open, high, low, close, volume, amount"
+            "SELECT mic, symbol, open, high, low, close, volume, amount, ingest_batch_id"
             " FROM read_parquet(?) WHERE ts = CAST(? AS TIMESTAMP) ORDER BY symbol"
         )
         params: list[Any] = [files, _naive_utc(moment_utc)]
@@ -489,7 +647,9 @@ class MarketStore:
             params.append(int(limit))
 
         return [
-            _row_to_bar(row[2:], row[1], Exchange(row[0]), interval, moment=moment_utc)
+            _row_to_attributed_bar(
+                row[2:], row[1], Exchange(row[0]), interval, moment=moment_utc
+            )
             for row in self._query(sql, params)
         ]
 
@@ -551,47 +711,165 @@ class MarketStore:
 
     # ------------------------------------------------------------------ 写：增量
 
-    def append_delta(self, rows: Sequence[BarData], *, interval: Interval) -> int:
-        """把一批 K 线按 ``(mic, symbol, ts)`` 增量写入 delta 区，返回本次提交的行数。
+    def append_delta(
+        self,
+        rows: Sequence[BarData],
+        *,
+        interval: Interval,
+        attribution: IngestAttribution,
+    ) -> AppendDeltaCount:
+        """把一批 K 线按 ``(mic, symbol, ts)`` 增量写入 delta 区。
 
         ``bar.datetime`` 必须是该 bar 的 aware **收盘时刻**。按收盘时刻的 UTC 日期分区
         （``_delta/date=YYYY-MM-DD/data.parquet``）：读取该分区已有数据与本批新行归并，
-        按 ``(mic, symbol, ts)`` 更新——新行覆盖同键旧值，未涉及的键（其他标的、其他分钟、
-        其他 MIC）原样保留；同一批内重复键以**最后一条**为准。
+        按 ``(mic, symbol, ts)`` 更新——新行值与其 ``ingest_batch_id`` 一起覆盖同键旧值，
+        未涉及的键（其他标的、其他分钟、其他 MIC）原样保留（含旧归属）；同一批内重复键
+        以**最后一条**为准。
 
-        「读取旧分区 → 归并 → 写临时文件 → 校验 → 原子替换」在跨线程 / 跨进程写锁内完成；
-        任一步失败都不会破坏已有分区，替换成功后才清理旧版 ``part-<uuid>.parquet``。
+        新写入必须显式提供完整的无复权证据（``attribution``），且整批只能是同一标的；
+        所有旧分区文件先与本次新行归并写临时文件并校验，全部就绪后才写未决事务日志、
+        发布各日分区、最后提交批次账本。任一阶段失败会恢复旧分区，不会让未提交内容
+        覆盖有效数据；重试必须生成新的批次 ID。
 
-        :returns: 本次成功提交的行数（等于 ``len(rows)``）
-        :raises ValueError: 周期没有对应布局、K 线没带周期 / 周期不符、时间不是 aware
+        :returns: :class:`AppendDeltaCount`（整数值为去重后的提交行数，``batch_id`` 为本次批次）
+        :raises ValueError: 周期没有对应布局、K 线没带周期 / 周期不符、时间不是 aware、
+            归属缺失或证据非法、批次内出现多个标的
         """
         self._layout(interval)
+        normalized_attribution = validate_attribution(attribution)
         if not rows:
-            return 0
+            return AppendDeltaCount(0, None)
+        if any(not isinstance(bar, BarData) for bar in rows):
+            raise ValueError(f"rows 只能包含 BarData：{list(rows)!r}")
 
+        instrument_keys = {bar.instrument_key for bar in rows}
+        if len(instrument_keys) != 1:
+            raise ValueError(
+                "一个写入批次只能包含同一标的的 K 线，实际包含："
+                f"{sorted(instrument_keys)!r}"
+            )
+        instrument_key = next(iter(instrument_keys))
         groups: dict[date, list[BarData]] = {}
+        unique_keys: set[tuple[str, str, datetime]] = set()
+        moments: list[datetime] = []
         for bar in rows:
             if bar.interval is not None and bar.interval is not interval:
                 raise ValueError(
                     f"K 线周期 {bar.interval.value} 与写入周期 {interval.value} 不符"
                 )
-            groups.setdefault(to_utc(bar.datetime).date(), []).append(bar)
+            moment = to_utc(bar.datetime)
+            groups.setdefault(moment.date(), []).append(bar)
+            unique_keys.add((bar.exchange.value, bar.symbol, _naive_utc(moment)))
+            moments.append(moment)
 
-        written = 0
+        input_rows = len(rows)
+        written_rows = len(unique_keys)
+        actual_start = min(moments)
+        actual_end = max(moments)
+        batch_id = make_batch_id()
+        record = make_batch_record(
+            attribution=attribution,
+            interval=interval,
+            instrument_key=instrument_key,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            input_rows=input_rows,
+            written_rows=written_rows,
+            batch_id=batch_id,
+        )
+        # 归因校验与记录构造会规范化归属；这里保留显式调用以证明空批次之前也已校验。
+        assert normalized_attribution["entry_point"]
+
         with self._write_guard():
-            for day, day_rows in sorted(groups.items()):
-                self._upsert_delta_day(interval, day, day_rows)
-                written += len(day_rows)
+            recover_pending_transaction(self._root)
+            prepared: list[_PreparedDeltaDay] = []
+            backup_dir = self._root / "_meta" / INGEST_TXN_DIRNAME / "backups" / batch_id
+            try:
+                for day, day_rows in sorted(groups.items()):
+                    prepared.append(
+                        self._prepare_delta_day(interval, day, day_rows, batch_id)
+                    )
+            except Exception:
+                for item in prepared:
+                    item.tmp.unlink(missing_ok=True)
+                raise
 
-        return written
+            pending_targets: list[PendingTarget] = []
+            try:
+                for index, item in enumerate(prepared):
+                    existed_before = item.target.is_file()
+                    backup_path: Path | None = None
+                    if existed_before:
+                        backup_path = backup_dir / f"{index:04d}-{item.day.isoformat()}.parquet"
+                        backup_existing_file(item.target, backup_path)
+                    pending_targets.append(
+                        PendingTarget(
+                            target=self._relative_path(item.target),
+                            temp=self._relative_path(item.tmp),
+                            existed_before=existed_before,
+                            backup=(
+                                self._relative_path(backup_path)
+                                if backup_path is not None
+                                else None
+                            ),
+                        )
+                    )
+                write_pending_transaction(
+                    self._root,
+                    PendingTransaction(batch=record, targets=tuple(pending_targets)),
+                )
+            except Exception:
+                for item in prepared:
+                    item.tmp.unlink(missing_ok=True)
+                if backup_dir.is_dir():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                raise
 
-    def _upsert_delta_day(
+            try:
+                for item in prepared:
+                    os.replace(item.tmp, item.target)
+            except Exception:
+                try:
+                    recover_pending_transaction(self._root)
+                except Exception:  # noqa: BLE001 - 保留原始异常，待下次启动恢复
+                    logger.exception("跨日写入失败后的即时恢复未完成，保留 pending 日志")
+                raise
+
+            try:
+                self._ledger.append_committed(record)
+            except Exception:
+                try:
+                    recovery = recover_pending_transaction(self._root)
+                except Exception:  # noqa: BLE001 - 账本状态待下次启动核对
+                    logger.exception("账本提交失败后的恢复未完成，保留 pending 日志")
+                    raise
+                if recovery != "committed_cleanup":
+                    raise
+
+            # 提交点已过：清理失败只告警，已提交的 A 文件与账本记录必须保留。
+            try:
+                for item in prepared:
+                    self._cleanup_legacy_parts(item.directory)
+            except Exception:  # noqa: BLE001 - 提交后清理失败可重试
+                logger.warning("提交后清理旧 delta part 失败", exc_info=True)
+            try:
+                clear_pending_transaction(self._root, batch_id)
+            except Exception:  # noqa: BLE001 - 保留 pending 供下次恢复清理
+                logger.warning("提交后清理 pending 事务失败", exc_info=True)
+
+        return AppendDeltaCount(written_rows, batch_id)
+
+    def _relative_path(self, path: Path) -> str:
+        return path.resolve().relative_to(self._root.resolve()).as_posix()
+
+    def _prepare_delta_day(
         self,
         interval: Interval,
         day: date,
         rows: Sequence[BarData],
-    ) -> None:
-        """原子更新一个 UTC 日分区：旧值 + 新行按 ``(mic, symbol, ts)`` 去重。"""
+        batch_id: str,
+    ) -> _PreparedDeltaDay:
+        """为一个 UTC 日分区准备并校验临时增量文件，不改动已有规范文件。"""
         directory = self._delta_dir(interval) / f"date={day.isoformat()}"
         directory.mkdir(parents=True, exist_ok=True)
         canonical = directory / _DELTA_PART_NAME
@@ -604,18 +882,31 @@ class MarketStore:
 
         try:
             with self._lock, self._guard():
-                self._conn.execute(
-                    "CREATE OR REPLACE TEMP TABLE _delta_rows ("
-                    " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
-                    " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
-                    " volume BIGINT, amount DOUBLE, bar_count INTEGER, seq BIGINT)"
-                )
                 if interval is Interval.DAILY:
-                    records = [(*_to_record(bar), None, index) for index, bar in enumerate(rows)]
-                    insert_columns = (*columns, "seq")
+                    self._conn.execute(
+                        "CREATE OR REPLACE TEMP TABLE _delta_rows ("
+                        " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
+                        " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
+                        " volume BIGINT, amount DOUBLE, bar_count INTEGER,"
+                        " ingest_batch_id VARCHAR, seq BIGINT)"
+                    )
+                    records = [
+                        (*_to_record(bar), None, batch_id, index)
+                        for index, bar in enumerate(rows)
+                    ]
                 else:
-                    records = [(*_to_record(bar), index) for index, bar in enumerate(rows)]
-                    insert_columns = (*columns, "seq")
+                    self._conn.execute(
+                        "CREATE OR REPLACE TEMP TABLE _delta_rows ("
+                        " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
+                        " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
+                        " volume BIGINT, amount DOUBLE, ingest_batch_id VARCHAR,"
+                        " seq BIGINT)"
+                    )
+                    records = [
+                        (*_to_record(bar), batch_id, index)
+                        for index, bar in enumerate(rows)
+                    ]
+                insert_columns = (*columns, "seq")
                 placeholders = ", ".join("?" for _ in insert_columns)
                 self._conn.executemany(
                     f"INSERT INTO _delta_rows ({', '.join(insert_columns)})"
@@ -632,12 +923,14 @@ class MarketStore:
                 )
                 if existing:
                     tiebreak = _delta_value_tiebreak(interval)
+                    old_columns = self._projected_columns(existing, columns)
                     self._conn.execute(
                         "CREATE OR REPLACE TEMP VIEW _delta_old AS "
                         f"SELECT {column_list} FROM ("
-                        f"  SELECT {column_list}, row_number() OVER ("
+                        f"  SELECT {old_columns}, row_number() OVER ("
                         f"    PARTITION BY mic, symbol, ts ORDER BY {tiebreak}"
-                        f"  ) AS _rn FROM {_parquet_list(existing)}"
+                        "  ) AS _rn"
+                        f"  FROM {_parquet_list(existing)}"
                         ") WHERE _rn = 1"
                     )
                     self._conn.execute(
@@ -664,10 +957,10 @@ class MarketStore:
                     f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                 )
             self._verify_partition_file(tmp, expected_rows, day, columns)
-            os.replace(tmp, canonical)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         finally:
-            if tmp.exists():
-                tmp.unlink()
             try:
                 with self._lock:
                     self._conn.execute("DROP VIEW IF EXISTS _delta_upsert")
@@ -677,7 +970,40 @@ class MarketStore:
             except Exception:  # noqa: BLE001 - 清理失败不能覆盖原始异常
                 logger.debug("清理 delta 临时对象失败", exc_info=True)
 
-        self._cleanup_legacy_parts(directory)
+        return _PreparedDeltaDay(
+            day=day,
+            directory=directory,
+            target=canonical,
+            tmp=tmp,
+        )
+
+    def _projected_columns(
+        self,
+        files: Sequence[Path],
+        columns: Sequence[str],
+    ) -> str:
+        """已有分区文件的列投影：旧 v2 分区缺 ``ingest_batch_id`` 时补 NULL。"""
+        described = self._query(
+            "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false)",
+            [[str(path) for path in files]],
+        )
+        names = {str(row[0]) for row in described}
+        expressions: list[str] = []
+        for column in columns:
+            if column in names:
+                expressions.append(f'"{column}"')
+            elif column == "ingest_batch_id":
+                expressions.append('CAST(NULL AS VARCHAR) AS "ingest_batch_id"')
+            elif column == "bar_count":
+                expressions.append('CAST(NULL AS INTEGER) AS "bar_count"')
+            else:
+                raise RuntimeError(f"已有增量分区缺少列 {column!r}")
+        return ", ".join(expressions)
+
+    def _source_sql(self, files: Sequence[Path], interval: Interval) -> str:
+        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+        projected = self._projected_columns(files, columns)
+        return f"SELECT {projected} FROM {_parquet_list(files)}"
 
     def _verify_partition_file(
         self,
@@ -761,6 +1087,7 @@ class MarketStore:
         """
         interval, target = self._merge_target(month)
         with self._write_guard():
+            recover_pending_transaction(self._root)
             delta_files = tuple(self._delta_files_for(interval, month))
             delta_rows = self._count(delta_files) if delta_files else 0
 
@@ -774,11 +1101,11 @@ class MarketStore:
                     merged_rows=self._count([target]) if target.is_file() else 0,
                 )
 
-            select_sql = _merge_select(
-                interval,
-                target if target.is_file() else None,
-                delta_files,
+            base_source = (
+                self._source_sql([target], interval) if target.is_file() else None
             )
+            delta_sources = [self._source_sql([path], interval) for path in delta_files]
+            select_sql = _merge_select(interval, base_source, delta_sources)
 
             if dry_run:
                 with self._lock, self._guard(), self._merge_budget():
@@ -1064,29 +1391,30 @@ def _delta_value_tiebreak(interval: Interval) -> str:
     """同源重复键的确定性择优顺序（与文件名 / 扫描顺序无关）。"""
     values = "open, high, low, close, volume, amount"
     if interval is Interval.DAILY:
-        return values + ", bar_count"
-    return values
+        values += ", bar_count"
+    return values + ", ingest_batch_id"
 
 
 def _merge_select(
     interval: Interval,
-    base: Path | None,
-    delta_files: Sequence[Path],
+    base_source: str | None,
+    delta_sources: Sequence[str],
 ) -> str:
     """生成「delta 覆盖 base」的去重查询（不含 ORDER BY）。
 
     去重键是 ``(mic, symbol, ts)``；同一根 K 线同时出现在 base 与 delta 时取 delta
-    （``_src`` 大的赢）。同源重复键按行情值做确定性择优，避免结果随文件顺序变化。
-    这里把路径**内联**进 SQL：``CREATE VIEW ... AS`` 不接受参数绑定，而路径全部来自
-    本模块自己的目录遍历（非用户输入），转义后内联是安全的。
+    （``_src`` 大的赢），并按同一行携带其 ``ingest_batch_id``。同源重复键按行情值做
+    确定性择优，避免结果随文件顺序变化。``base_source`` / ``delta_sources`` 是已按
+    v3 列投影好的来源子查询（缺列时由调用方补 NULL），字面量路径来自本模块自己的
+    目录遍历（非用户输入），转义后内联是安全的。
     """
     columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
     tiebreak = _delta_value_tiebreak(interval)
     sources: list[str] = []
-    if base is not None:
-        sources.append(f"SELECT {columns}, 0 AS _src FROM {_parquet_list([base])}")
-    for path in delta_files:
-        sources.append(f"SELECT {columns}, 1 AS _src FROM {_parquet_list([path])}")
+    if base_source is not None:
+        sources.append(f"SELECT {columns}, 0 AS _src FROM ({base_source})")
+    for source in delta_sources:
+        sources.append(f"SELECT {columns}, 1 AS _src FROM ({source})")
 
     union = " UNION ALL ".join(sources)
     return (
@@ -1239,6 +1567,58 @@ def _interprocess_lock(root: Path) -> Iterator[None]:
                 yield
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _row_to_attributed_bar(
+    row: Sequence[Any],
+    symbol: str,
+    exchange: Exchange,
+    interval: Interval,
+    *,
+    moment: datetime | None = None,
+) -> AttributedBar:
+    """``(ts, open, high, low, close, volume, amount, ingest_batch_id)`` 或横截面
+    ``(open, high, low, close, volume, amount, ingest_batch_id)`` → :class:`AttributedBar`。"""
+    if moment is None:
+        (
+            ts,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            volume,
+            amount,
+            batch_id,
+        ) = row
+        moment = _parse_meta_ts(ts)
+    else:
+        (
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            volume,
+            amount,
+            batch_id,
+        ) = row
+    bar = BarData(
+        gateway_name="",
+        symbol=symbol,
+        exchange=exchange,
+        datetime=moment,
+        interval=interval,
+        volume=float(volume),
+        turnover=float(amount),
+        open_interest=0.0,
+        open_price=float(open_price),
+        high_price=float(high_price),
+        low_price=float(low_price),
+        close_price=float(close_price),
+    )
+    return AttributedBar(
+        bar=bar,
+        ingest_batch_id=None if batch_id is None else str(batch_id),
+    )
 
 
 def _row_to_bar(

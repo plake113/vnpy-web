@@ -13,6 +13,7 @@ import pytest
 
 from app.domain.enums import Interval
 from app.services.market_store import MARKET_SCHEMA_VERSION, MarketStore
+from scripts.migrate_market_attribution import migrate_market_attribution
 from scripts.migrate_market_time import (
     MigrationReport,
     apply_migration,
@@ -20,7 +21,7 @@ from scripts.migrate_market_time import (
     finalize_migration,
     verify_migration,
 )
-from tests.market_seed import minute_row, write_daily, write_minute_month, write_month_meta
+from tests.market_seed import write_month_meta
 
 
 def _write_raw(root: Path, rel: str, columns: str, values_sql: str) -> Path:
@@ -40,13 +41,13 @@ def _write_raw(root: Path, rel: str, columns: str, values_sql: str) -> Path:
 
 def seed_v1(root: Path) -> None:
     """只有 v1 旧口径的小库：1m 两份布局 + 日线 + 两类 delta + _meta/symbols。"""
-    write_minute_month(
+    _write_raw(
         root,
-        "2024-01",
-        [
-            minute_row("XSHG", "600000", datetime(2024, 1, 2, 1, 30), 10.0),
-            minute_row("XSHG", "600000", datetime(2024, 1, 2, 1, 31), 10.1),
-        ],
+        "1m/ts_major/year=2024/month=01/data.parquet",
+        "mic VARCHAR, symbol VARCHAR, ts TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE,"
+        " close DOUBLE, volume BIGINT, amount DOUBLE",
+        "('XSHG','600000',TIMESTAMP '2024-01-02 01:30',10,10,10,10,1,10),"
+        "('XSHG','600000',TIMESTAMP '2024-01-02 01:31',10.1,10.1,10.1,10.1,1,10.1)",
     )
     _write_raw(
         root,
@@ -56,12 +57,13 @@ def seed_v1(root: Path) -> None:
         "('XSHG','600000',TIMESTAMP '2024-01-02 01:30',10,10,10,10,1,10),"
         "('XSHG','600000',TIMESTAMP '2024-01-02 01:31',10.1,10.1,10.1,10.1,1,10.1)",
     )
-    write_daily(
+    _write_raw(
         root,
-        [
-            ("XSHG", "600000", datetime(2024, 1, 2), 10, 10.2, 9.8, 10.1, 10, 100.0, 1),
-            ("XSHE", "000001", datetime(2024, 1, 2), 20, 20.2, 19.8, 20.1, 20, 400.0, 1),
-        ],
+        "d/ts_major/data.parquet",
+        "mic VARCHAR, symbol VARCHAR, ts TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE,"
+        " close DOUBLE, volume BIGINT, amount DOUBLE, bar_count INTEGER",
+        "('XSHG','600000',TIMESTAMP '2024-01-02 00:00',10,10.2,9.8,10.1,10,100,1),"
+        "('XSHE','000001',TIMESTAMP '2024-01-02 00:00',20,20.2,19.8,20.1,20,400,1)",
     )
     _write_raw(
         root,
@@ -189,7 +191,8 @@ def test_migration_rewrites_all_layouts_and_is_verifiable(
         conn.close()
 
     meta = json.loads((root / "_meta/schema.json").read_text(encoding="utf-8"))
-    assert meta["schema_version"] == MARKET_SCHEMA_VERSION == 2
+    assert MARKET_SCHEMA_VERSION == 3
+    assert meta["schema_version"] == 2
     assert meta["time"]["bar_ts"] == "close"
     symbols = json.loads((root / "_meta/symbols.json").read_text(encoding="utf-8"))
     assert symbols[0]["first_ts"] == "2024-01-02 01:31:00"
@@ -285,7 +288,13 @@ def test_new_market_store_rejects_old_schema_and_accepts_migrated(
         MarketStore(root)
 
     assert migrate(root, backup, manifest).failed == 0
-    store = MarketStore(root)
+    with pytest.raises(ValueError, match="schema_version=2"):
+        MarketStore(root)
+
+    v3_root = root.parent / "market-v3"
+    migrated = migrate_market_attribution(root, v3_root)
+    assert migrated["status"] == "migrated"
+    store = MarketStore(v3_root)
     try:
         bars = store.bars(
             "600000.XSHG",
