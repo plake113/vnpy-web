@@ -1,10 +1,12 @@
-"""回测结果 API：只读查询已发布结果包的列表、详情与逐日 / 持仓 / 执行 / 平仓交易明细
-（#82 / #83 / #84 / #85 / #86 / #87 / #88）。
+"""回测结果 API：只读查询已发布结果包的列表、详情、逐日 / 持仓 / 执行 / 平仓交易明细
+与离线对比（#82 / #83 / #84 / #85 / #86 / #87 / #88 / #89）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
 契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
 路径参数只作为运行标识精确匹配 manifest 的 ``run_id``，不会拼进文件系统路径。
 列表支持按策略标识、策略版本、标的与运行创建时间范围组合筛选，筛选条件取交集。
+对比接口按基准 A、候选 B 次序接收两个运行标识，复用 CLI ``compare`` 的只读校验与
+对比计算，不返回本机路径。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from fastapi import APIRouter, Path, Query
 
 from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
 from app.schemas.backtest import (
+    BacktestComparisonRead,
     BacktestDailyRecordRead,
     BacktestExecutionRecordRead,
     BacktestPositionRecordRead,
@@ -47,6 +50,37 @@ def list_backtest_results(
         instrument_key=filters.instrument_key,
         created_from=filters.created_from,
         created_to=filters.created_to,
+    )
+
+
+@router.get(
+    "/compare",
+    response_model=BacktestComparisonRead,
+    summary="按基准 A / 候选 B 运行标识离线对比两个已发布结果包",
+)
+def compare_backtest_results(
+    service: BacktestResultQueryServiceDep,
+    base_run_id: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=256,
+            description="基准侧（A）结果包运行标识（只读精确匹配，不接受文件路径）",
+        ),
+    ],
+    candidate_run_id: Annotated[
+        str,
+        Query(
+            min_length=1,
+            max_length=256,
+            description="候选侧（B）结果包运行标识（只读精确匹配，不接受文件路径）",
+        ),
+    ],
+) -> BacktestComparisonRead:
+    """只读返回两侧身份、条件与策略差异、可比性、六项指标差值与首次执行差异。"""
+    return service.compare_results(
+        base_run_id=base_run_id,
+        candidate_run_id=candidate_run_id,
     )
 
 

@@ -1,4 +1,4 @@
-"""回测结果只读查询 API 的请求 / 响应契约（issue #82–#88）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82–#89）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
 数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，以及逐日 / 持仓 / 执行
@@ -10,7 +10,10 @@
 逐日持仓明细（#86）按会话与原始批次顺序保留 ``positions.jsonl`` 原记录字段；
 执行事件账本明细（#87）按 ``seq`` 升序保留 ``executions.jsonl`` 原记录字段，非成交
 事件缺失的成交字段保持 ``null``；平仓交易明细（#88）按原始平仓顺序保留
-``trades.jsonl`` 原记录字段，同一批次多次部分平仓逐笔返回、不合并。
+``trades.jsonl`` 原记录字段，同一批次多次部分平仓逐笔返回、不合并。离线对比
+（#89）复用 CLI ``compare`` 的校验与计算，返回两侧身份、输入条件差异、策略变化、
+可比性及逐项原因、六项指标原值 / 差值与单位、短样本标记与首次执行差异，
+不返回本机结果目录。
 """
 
 from __future__ import annotations
@@ -483,3 +486,165 @@ class BacktestResultDetailRead(BaseModel):
         description="旧结果包当时未记录的 manifest / metrics 字段路径",
     )
     metrics: BacktestMetricsRead
+
+
+class BacktestComparisonIdentityRead(BaseModel):
+    """离线对比中一侧结果包的运行身份摘要（不包含本机结果目录）。"""
+
+    side: str = Field(description="对比侧标识（A 为基准，B 为候选）")
+    run_id: str
+    created_at: datetime = Field(description="结果包创建时间（UTC）")
+    schema_version: int
+    formula_version: str
+    strategy_id: str
+    strategy_version: str
+    strategy_parameters: dict[str, int | str] | None = Field(
+        default=None,
+        description=(
+            "本次运行实际生效的策略参数；旧 v1 / v2 结果包当时未记录，"
+            "保持 null"
+        ),
+    )
+
+
+class BacktestComparisonFieldRead(BaseModel):
+    """单个输入条件或策略字段的两侧原值、缺失标记与比较结论。"""
+
+    field: str
+    label: str
+    a_value: Any
+    b_value: Any
+    a_missing: bool
+    b_missing: bool
+    status: str = Field(description="比较结论（same / different / missing）")
+    reason: str | None = None
+
+
+class BacktestComparisonParameterChangeRead(BaseModel):
+    """策略专属参数在两份结果包之间的单项变化。"""
+
+    name: str
+    a_value: Any
+    b_value: Any
+    a_present: bool
+    b_present: bool
+    status: str = Field(description="参数变化类型（added / removed / changed）")
+
+
+class BacktestComparisonStrategyRead(BaseModel):
+    """策略标识、版本与生效参数的单列对比结果。"""
+
+    strategy_id: BacktestComparisonFieldRead
+    strategy_version: BacktestComparisonFieldRead
+    parameters: BacktestComparisonFieldRead
+    parameter_changes: list[BacktestComparisonParameterChangeRead]
+    single_parameter_control: bool = Field(
+        description="是否仅在相同输入条件与策略身份下恰好一项既有参数变化"
+    )
+
+
+class BacktestComparisonMetricSideRead(BaseModel):
+    """单侧结果包中某项核心指标的原值状态与原因。"""
+
+    side: str = Field(description="对比侧标识（A 基准 / B 候选）")
+    status: str = Field(description="指标状态（defined / undefined / missing）")
+    value: str | int | None = Field(
+        description="原值（计数为整数，其余为规范十进制字符串）；无定义或未记录为 null"
+    )
+    reason: str | None = Field(
+        default=None,
+        description="无定义或未记录时的具体原因；有定义时为 null",
+    )
+
+
+class BacktestComparisonMetricRead(BaseModel):
+    """一项核心指标在 A、B 两侧的原值、差值与单位。"""
+
+    metric: str
+    label: str
+    value_unit: str
+    difference_unit: str
+    a: BacktestComparisonMetricSideRead
+    b: BacktestComparisonMetricSideRead
+    difference: str | int | None = Field(
+        description="B 减 A 差值；不可比较或任一侧无定义 / 未记录时为 null"
+    )
+    difference_status: str = Field(
+        description="差值状态（computed / not_comparable / unavailable）"
+    )
+    difference_reason: str | None = None
+
+
+class BacktestComparisonShortSampleRead(BaseModel):
+    """单侧结果包的短样本标记（旧包未记录时保持 null 与 recorded=false）。"""
+
+    side: str = Field(description="对比侧标识（A 基准 / B 候选）")
+    recorded: bool
+    is_short_sample: bool | None = None
+    elapsed_days: str | None = None
+    threshold_days: int | None = None
+    reason: str | None = None
+
+
+class BacktestComparisonMetricsRead(BaseModel):
+    """六项核心指标的并列对比结果与两侧短样本标记。"""
+
+    items: list[BacktestComparisonMetricRead]
+    base_short_sample: BacktestComparisonShortSampleRead
+    candidate_short_sample: BacktestComparisonShortSampleRead
+
+
+class BacktestComparisonExecutionEventRead(BacktestExecutionRecordRead):
+    """首次执行差异中一侧的原始执行事件记录。"""
+
+    side: str = Field(description="对比侧标识（A 基准 / B 候选）")
+
+
+class BacktestComparisonExecutionFieldDifferenceRead(BaseModel):
+    """首次差异事件中一个被核对字段的两侧原值。"""
+
+    field: str
+    label: str
+    a_value: Any
+    b_value: Any
+
+
+class BacktestComparisonFirstExecutionDifferenceRead(BaseModel):
+    """两次运行最早不同的执行事件：会话、差异类型与两侧记录。"""
+
+    session_ts: datetime = Field(description="首次差异所属交易日收盘时刻（UTC）")
+    difference_kind: str = Field(
+        description="差异类型（field_change / a_missing / b_missing）"
+    )
+    a_event: BacktestComparisonExecutionEventRead | None = None
+    b_event: BacktestComparisonExecutionEventRead | None = None
+    field_differences: list[BacktestComparisonExecutionFieldDifferenceRead]
+
+
+class BacktestComparisonExecutionsRead(BaseModel):
+    """两侧执行事件账本的只读对比结论。"""
+
+    status: str = Field(description="执行序列结论（identical / different）")
+    first_difference: BacktestComparisonFirstExecutionDifferenceRead | None = None
+    base_event_count: int
+    candidate_event_count: int
+
+
+class BacktestComparisonRead(BaseModel):
+    """两份已发布结果包的离线对比结果（基准 A，候选 B）。
+
+    复用 CLI ``compare`` 的只读校验与计算：保留两侧身份、输入条件与策略变化、
+    可比性及逐项原因、六项核心指标原值与 B 减 A 差值、无定义原因与短样本标记，
+    以及首次执行差异；不重算指标、不由成交时刻推断信号、不返回本机路径。
+    """
+
+    base: BacktestComparisonIdentityRead
+    candidate: BacktestComparisonIdentityRead
+    conditions: list[BacktestComparisonFieldRead]
+    strategy: BacktestComparisonStrategyRead
+    status: str = Field(
+        description="总体可比性（comparable / conditions_differ / insufficient_information）"
+    )
+    reasons: list[str]
+    metrics: BacktestComparisonMetricsRead
+    executions: BacktestComparisonExecutionsRead

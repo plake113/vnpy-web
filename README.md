@@ -12,7 +12,8 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
 `python -m app.cli.backtest run|show|strategies|compare`（单标的日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
-双曲线回撤明细、逐日持仓明细、执行事件账本明细与平仓交易明细只读 API，不写数据库；对比 API、页面与调度尚未交付）；
+双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
+不写数据库；页面与调度尚未交付）；
 行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
 批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；前端只有空白模板；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
@@ -40,7 +41,8 @@ P0 策略研究与回测对比验收见
   `GET /api/v1/backtests/{run_id}/daily`（逐日净值与双曲线回撤分页明细）、
   `GET /api/v1/backtests/{run_id}/positions`（逐日持仓分页明细）、
   `GET /api/v1/backtests/{run_id}/executions`（执行事件账本分页明细）与
-  `GET /api/v1/backtests/{run_id}/trades`（平仓交易分页明细）；
+  `GET /api/v1/backtests/{run_id}/trades`（平仓交易分页明细）与
+  `GET /api/v1/backtests/compare`（按基准 A / 候选 B 运行标识离线对比）；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -57,7 +59,7 @@ vnpy/                            # 仓库根目录
 ├── GLOSSARY.md                  # 领域术语
 ├── MIGRATION.md                 # 历史迁移台账（已归档，不再维护）
 ├── docs/
-│   ├── adr/                     # 决策记录（0001–0014）
+│   ├── adr/                     # 决策记录（0001–0015）
 │   ├── design/                  # 设计文档（含回测 V2 设计与指标口径）
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
@@ -569,15 +571,16 @@ metrics.json       A–E 指标、单位、无定义原因、不适用/未执行
 ### 只读结果查询 API
 
 结果包是唯一事实来源；设置 `BACKTEST_RESULT_ROOT` 后，后端提供历史列表、按运行标识的
-单次详情、逐日净值 / 双曲线回撤明细、逐日持仓明细、执行事件账本明细与平仓交易明细查询
-（实现票 #82 / #83 / #84 / #85 / #86 / #87 / #88，取舍见
+单次详情、逐日净值 / 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细
+与双结果包离线对比查询（实现票 #82 / #83 / #84 / #85 / #86 / #87 / #88 / #89，取舍见
 [ADR-0008](docs/adr/0008-结果包只读查询API.md)、
 [ADR-0009](docs/adr/0009-结果包列表与稳定分页API.md)、
 [ADR-0010](docs/adr/0010-结果包列表筛选条件.md)、
 [ADR-0011](docs/adr/0011-结果包逐日净值与双曲线回撤API.md)、
 [ADR-0012](docs/adr/0012-结果包逐日仓位明细API.md)、
 [ADR-0013](docs/adr/0013-结果包执行事件账本API.md)、
-[ADR-0014](docs/adr/0014-结果包平仓交易明细API.md)）：
+[ADR-0014](docs/adr/0014-结果包平仓交易明细API.md)、
+[ADR-0015](docs/adr/0015-结果包对比API.md)）：
 
 ```http
 GET /api/v1/backtests
@@ -586,6 +589,7 @@ GET /api/v1/backtests/{run_id}/daily
 GET /api/v1/backtests/{run_id}/positions
 GET /api/v1/backtests/{run_id}/executions
 GET /api/v1/backtests/{run_id}/trades
+GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 ```
 
 - 列表 `GET /api/v1/backtests` 沿用统一 `Page` 分页（`page` 从 1 开始、`page_size` 1–100，
@@ -663,11 +667,29 @@ GET /api/v1/backtests/{run_id}/trades
   空字符串标的、`lot_id` / `qty` 非正整数、持仓跨度为负、无时区时间、出场早于入场
   或出场时间倒退返回 `409`（`BACKTEST_RESULT_CORRUPT`），非法分页 `422`，非法运行
   标识遵循详情接口的 404 / 409 / 503 约定，旧 v1 / v2 结果包保持可读且不改写。
+- 离线对比 `GET /api/v1/backtests/compare` 以必填查询参数 `base_run_id`（基准 A）与
+  `candidate_run_id`（候选 B）接收两个运行标识，只按运行标识精确匹配 manifest 的
+  `run_id`，不接受文件路径；复用详情发现、契约校验与 CLI `compare` 的只读对比逻辑，
+  不重跑策略、不访问行情库或数据库、不重算指标、不修改原包。响应返回两侧身份
+  （`side` 为 `A` / `B`、运行标识、UTC 创建时间、schema / 口径版本、策略标识 / 版本 /
+  生效参数）、全部输入条件逐项差异、策略参数变化与 `single_parameter_control`、
+  总体可比性 `status`（`comparable` / `conditions_differ` /
+  `insufficient_information`）及 `reasons`；六项核心指标并列给出 A / B 原值、单位与
+  无定义原因，两侧可比较且均有定义时按 B 减 A 计算差值（单位同 CLI：百分点 / 笔 /
+  数值差，十进制保持字符串精度），条件不同或信息不足时保留两侧原值并抑制差值，
+  真实零值正常参与计算、无定义原因原样保留，短样本标记逐侧返回。执行事件对比按会话
+  时间与会话内顺序定位最早差异，返回差异类型（字段变化 / 单侧缺少）、会话时刻、
+  两侧事件与逐字段差异；序列一致时明确标注 `identical`，不从成交时刻反推信号。
+  未知运行与越界 / 路径形式标识返回 `404`（不拼接路径、不回显本机路径），重复标识
+  返回 `409`（`BACKTEST_RESULT_DUPLICATE`），损坏、投影字段非法或不支持 schema
+  版本返回可区分的 `409`，根目录未配置或不可用返回 `503`，非法参数返回 `422`；
+  错误沿用统一结构与 `X-Request-ID`，各错误与正常结果互不影响。旧 v1 / v2 包可对比
+  并归入 `insufficient_information`，查询前后原包字节与修改时间不变。
 - 旧 v1 / v2 结果包未记录的内容保持 `null` 并在对应原因字段或 `unrecorded_fields` 中说明，
   不猜测、不回填、不改写。当前只覆盖列表（含筛选）、单次详情、逐日净值 / 双曲线回撤、
-  逐日持仓明细、执行事件账本明细与平仓交易明细；对比 API、前端页面与任务调度尚未交付。
+  逐日持仓明细、执行事件账本明细、平仓交易明细与离线对比 API；前端页面与任务调度尚未交付。
 
-范围边界：结果不写数据库，无结果写接口，也无对比 API、前端页面、任务队列或调度；
+范围边界：结果不写数据库，无结果写接口，也无前端页面、任务队列或调度；
 纸面 / 回放、OMS、真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
 
 ## API 约定
@@ -736,9 +758,10 @@ npm run build          # 生产构建
 
 ## 尚未包含（后续迭代）
 
-- 纸面 / 回放网关与 OMS 交易链路；回测 V2 的对比 API、结果写接口、
+- 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果写接口、
   数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
-  单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 API）；
+  单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
+  双结果包离线对比 API）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

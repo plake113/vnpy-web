@@ -32,6 +32,7 @@ def test_openapi_contains_market_and_trading_paths() -> None:
 
     assert "/api/v1/market/bars" in paths
     assert "/api/v1/market/overview" in paths
+    assert "/api/v1/backtests/compare" in paths
     assert "/api/v1/backtests/{run_id}" in paths
     assert "/api/v1/backtests/{run_id}/daily" in paths
     assert "/api/v1/backtests/{run_id}/positions" in paths

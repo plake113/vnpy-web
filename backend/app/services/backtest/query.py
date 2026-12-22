@@ -1,5 +1,5 @@
-"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓 / 执行 / 平仓交易明细查询
-（#82 / #83 / #84 / #85 / #86 / #87 / #88）。
+"""已发布回测结果包的只读发现、列表、单次详情、逐日 / 持仓 / 执行 / 平仓交易明细
+与离线对比查询（#82 / #83 / #84 / #85 / #86 / #87 / #88 / #89）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -29,6 +29,9 @@
 - 平仓交易明细按原始平仓顺序分页返回 ``trades.jsonl`` 原记录字段，同一批次多次部分
   平仓逐笔返回、不合并，保留分摊开仓费、平仓费、净盈亏、结果分类与持仓跨度；
   十进制原样返回、不重算；
+- 离线对比按基准 A、候选 B 的次序定位并校验两个已发布结果包，复用
+  :func:`compare_result_views` 返回两侧身份、输入条件差异、策略变化、可比性及
+  逐项原因、六项指标原值 / 差值与单位、短样本标记与首次执行差异，不返回本机路径；
 - 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
 """
 
@@ -53,6 +56,19 @@ from app.schemas.backtest import (
     BacktestActualSessionsRead,
     BacktestAssumptionsRead,
     BacktestAttributionRead,
+    BacktestComparisonExecutionEventRead,
+    BacktestComparisonExecutionFieldDifferenceRead,
+    BacktestComparisonExecutionsRead,
+    BacktestComparisonFieldRead,
+    BacktestComparisonFirstExecutionDifferenceRead,
+    BacktestComparisonIdentityRead,
+    BacktestComparisonMetricRead,
+    BacktestComparisonMetricSideRead,
+    BacktestComparisonMetricsRead,
+    BacktestComparisonParameterChangeRead,
+    BacktestComparisonRead,
+    BacktestComparisonShortSampleRead,
+    BacktestComparisonStrategyRead,
     BacktestDailyRecordRead,
     BacktestEngineRead,
     BacktestExecutionRecordRead,
@@ -75,6 +91,16 @@ from app.schemas.backtest import (
     BacktestTradeRecordRead,
 )
 from app.schemas.common import Page
+from app.services.backtest.compare import (
+    BacktestComparison,
+    ComparisonIdentity,
+    ExecutionEventRecord,
+    FieldComparison,
+    FirstExecutionDifference,
+    MetricSide,
+    ShortSampleInfo,
+    compare_result_views,
+)
 from app.services.backtest.metrics import SHORT_SAMPLE_KEY
 from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
@@ -163,8 +189,13 @@ def _corrupt_error(
     *,
     root: Path,
     directory: Path | None = None,
+    extra_directories: tuple[Path, ...] = (),
 ) -> ConflictError:
-    paths = (root,) if directory is None else (root, directory)
+    directories: list[Path] = []
+    if directory is not None:
+        directories.append(directory)
+    directories.extend(extra_directories)
+    paths = (root, *directories)
     safe_reason = _redact_paths(reason.strip() or "未知原因", *paths)
     return ConflictError(
         f"已定位到结果包，但结果包损坏或无法读取：{safe_reason}",
@@ -1257,6 +1288,194 @@ def _build_trade_records(
     return records
 
 
+def _comparison_field(
+    item: FieldComparison,
+) -> BacktestComparisonFieldRead:
+    """投影单个输入条件或策略字段的两侧原值与比较结论。"""
+    return BacktestComparisonFieldRead(
+        field=item.field,
+        label=item.label,
+        a_value=item.a_value,
+        b_value=item.b_value,
+        a_missing=item.a_missing,
+        b_missing=item.b_missing,
+        status=item.status,
+        reason=item.reason,
+    )
+
+
+def _comparison_identity(
+    identity: ComparisonIdentity,
+) -> BacktestComparisonIdentityRead:
+    """投影一侧运行身份；只返回身份字段，不返回本机结果目录。"""
+    parameters = identity.strategy_parameters
+    return BacktestComparisonIdentityRead(
+        side=identity.side,
+        run_id=identity.run_id,
+        created_at=_parse_utc_datetime(
+            identity.created_at,
+            name="manifest.created_at",
+        ),
+        schema_version=identity.schema_version,
+        formula_version=identity.formula_version,
+        strategy_id=identity.strategy_id,
+        strategy_version=identity.strategy_version,
+        strategy_parameters=None if parameters is None else dict(parameters),
+    )
+
+
+def _comparison_metric_side(
+    side: MetricSide,
+) -> BacktestComparisonMetricSideRead:
+    """投影单侧指标原值状态、无定义原因与真实零值。"""
+    return BacktestComparisonMetricSideRead(
+        side=side.side,
+        status=side.status,
+        value=side.value,
+        reason=side.reason,
+    )
+
+
+def _comparison_short_sample(
+    info: ShortSampleInfo,
+) -> BacktestComparisonShortSampleRead:
+    """投影单侧短样本标记；未记录时保持 null 与 recorded=false。"""
+    return BacktestComparisonShortSampleRead(
+        side=info.side,
+        recorded=info.recorded,
+        is_short_sample=info.is_short_sample,
+        elapsed_days=info.elapsed_days,
+        threshold_days=info.threshold_days,
+        reason=info.reason,
+    )
+
+
+def _comparison_execution_event(
+    event: ExecutionEventRecord,
+) -> BacktestComparisonExecutionEventRead:
+    """投影一侧执行事件，沿用执行事件账本明细的类型与校验规则。"""
+    record = _build_execution_record(
+        {
+            "seq": event.seq,
+            "session_ts": event.session_ts,
+            "kind": event.kind,
+            "reason": event.reason,
+            "instrument_key": event.instrument_key,
+            "lot_id": event.lot_id,
+            "price": event.price,
+            "qty": event.qty,
+            "fee": event.fee,
+            "realized_pnl": event.realized_pnl,
+        },
+        name=f"执行事件（seq={event.seq}）",
+    )
+    return BacktestComparisonExecutionEventRead(
+        side=event.side,
+        **record.model_dump(),
+    )
+
+
+def _comparison_first_difference(
+    difference: FirstExecutionDifference,
+) -> BacktestComparisonFirstExecutionDifferenceRead:
+    """投影首次执行差异的会话、差异类型与两侧原始事件。"""
+    return BacktestComparisonFirstExecutionDifferenceRead(
+        session_ts=_parse_utc_datetime(
+            difference.session_ts,
+            name="executions.session_ts",
+        ),
+        difference_kind=difference.difference_kind,
+        a_event=(
+            None
+            if difference.a_event is None
+            else _comparison_execution_event(difference.a_event)
+        ),
+        b_event=(
+            None
+            if difference.b_event is None
+            else _comparison_execution_event(difference.b_event)
+        ),
+        field_differences=[
+            BacktestComparisonExecutionFieldDifferenceRead(
+                field=item.field,
+                label=item.label,
+                a_value=item.a_value,
+                b_value=item.b_value,
+            )
+            for item in difference.field_differences
+        ],
+    )
+
+
+def _build_comparison_read(
+    comparison: BacktestComparison,
+) -> BacktestComparisonRead:
+    """把 CLI 共用的离线对比结果投影为 HTTP 只读响应契约。"""
+    strategy = comparison.strategy
+    metrics = comparison.metrics
+    executions = comparison.executions
+    return BacktestComparisonRead(
+        base=_comparison_identity(comparison.base_identity),
+        candidate=_comparison_identity(comparison.candidate_identity),
+        conditions=[
+            _comparison_field(item) for item in comparison.conditions
+        ],
+        strategy=BacktestComparisonStrategyRead(
+            strategy_id=_comparison_field(strategy.strategy_id),
+            strategy_version=_comparison_field(strategy.strategy_version),
+            parameters=_comparison_field(strategy.parameters),
+            parameter_changes=[
+                BacktestComparisonParameterChangeRead(
+                    name=change.name,
+                    a_value=change.a_value,
+                    b_value=change.b_value,
+                    a_present=change.a_present,
+                    b_present=change.b_present,
+                    status=change.status,
+                )
+                for change in strategy.parameter_changes
+            ],
+            single_parameter_control=strategy.single_parameter_control,
+        ),
+        status=comparison.status,
+        reasons=list(comparison.reasons),
+        metrics=BacktestComparisonMetricsRead(
+            items=[
+                BacktestComparisonMetricRead(
+                    metric=item.metric,
+                    label=item.label,
+                    value_unit=item.value_unit,
+                    difference_unit=item.difference_unit,
+                    a=_comparison_metric_side(item.a),
+                    b=_comparison_metric_side(item.b),
+                    difference=item.difference,
+                    difference_status=item.difference_status,
+                    difference_reason=item.difference_reason,
+                )
+                for item in metrics.items
+            ],
+            base_short_sample=_comparison_short_sample(
+                metrics.base_short_sample
+            ),
+            candidate_short_sample=_comparison_short_sample(
+                metrics.candidate_short_sample
+            ),
+        ),
+        executions=BacktestComparisonExecutionsRead(
+            status=executions.status,
+            first_difference=(
+                None
+                if executions.first_difference is None
+                else _comparison_first_difference(
+                    executions.first_difference
+                )
+            ),
+            base_event_count=executions.base_event_count,
+            candidate_event_count=executions.candidate_event_count,
+        ),
+    )
+
+
 def _matches_list_filters(
     item: BacktestResultListItemRead,
     *,
@@ -1544,14 +1763,9 @@ class BacktestResultQueryService:
             _log_skipped_result(root, directory, str(exc))
             return None
 
-    def _load_located_package(
+    def _locate_view(
         self, run_id: str
-    ) -> tuple[
-        Path,
-        Path,
-        ResultView,
-        BacktestResultDetailRead,
-    ]:
+    ) -> tuple[Path, Path, ResultView]:
         """定位并校验运行标识对应的已发布结果包，错误映射与详情接口一致。"""
         root = self._available_root()
         candidate = self._locate(root, run_id)
@@ -1575,9 +1789,33 @@ class BacktestResultQueryService:
         try:
             _validate_safe_package_directory(directory, root)
             view = load_result_view(directory)
-            detail = _build_detail(view, expected_run_id=run_id)
         except UnsupportedResultSchemaVersionError as exc:
             raise _unsupported_error(exc.schema_version) from exc
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            OSError,
+            ValueError,
+        ) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc
+        return root, directory, view
+
+    def _load_located_package(
+        self, run_id: str
+    ) -> tuple[
+        Path,
+        Path,
+        ResultView,
+        BacktestResultDetailRead,
+    ]:
+        """定位并校验结果包，并投影单次详情（错误映射与详情接口一致）。"""
+        root, directory, view = self._locate_view(run_id)
+        try:
+            detail = _build_detail(view, expected_run_id=run_id)
         except (
             FileNotFoundError,
             NotADirectoryError,
@@ -1595,6 +1833,33 @@ class BacktestResultQueryService:
         """按运行标识只读返回一个已发布回测结果包的详情。"""
         _, _, _, detail = self._load_located_package(run_id)
         return detail
+
+    def compare_results(
+        self,
+        *,
+        base_run_id: str,
+        candidate_run_id: str,
+    ) -> BacktestComparisonRead:
+        """按基准 A、候选 B 次序只读对比两个已发布结果包。
+
+        复用 CLI ``compare`` 的发现、契约校验与对比计算；两侧按参数顺序依次
+        定位，任一标识未知、重复、损坏或不支持 schema 时沿用详情接口错误约定。
+        不访问行情库或数据库、不重跑策略、不重算指标，也不修改结果包。
+        """
+        root, base_directory, base_view = self._locate_view(base_run_id)
+        _, candidate_directory, candidate_view = self._locate_view(
+            candidate_run_id
+        )
+        try:
+            comparison = compare_result_views(base_view, candidate_view)
+            return _build_comparison_read(comparison)
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=base_directory,
+                extra_directories=(candidate_directory,),
+            ) from exc
 
     def list_daily_records(
         self,

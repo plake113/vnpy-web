@@ -50,11 +50,14 @@
   `GET /api/v1/backtests/{run_id}/executions`（原样返回落盘事件字段，非成交事件缺失值
   保持 `null`；详见 ADR-0013），以及按原始平仓顺序、逐笔保留部分平仓的平仓交易明细
   `GET /api/v1/backtests/{run_id}/trades`（原样返回落盘交易字段、费用与持仓跨度；
-  详见 ADR-0014）。行情库 schema v3 带行级
+  详见 ADR-0014），以及按基准 A / 候选 B 运行标识离线对比两个已发布结果包的
+  `GET /api/v1/backtests/compare`（复用 CLI `compare` 的只读校验与计算，返回两侧身份、
+  条件与策略差异、可比性、六项指标原值与差值、首次执行差异，不泄露本机路径；
+  详见 ADR-0015）。行情库 schema v3 带行级
   `ingest_batch_id` 无复权归属与 `_meta` 批次账本，回测在策略调用 / 发布前严格校验归属
   （旧 `NULL` 行拒绝）；真实库迁移与切换待 #69 盘点方案及维护者明确批准。
   首版只交付单标的日线文件结果包、CLI 与只读列表（含筛选）/ 单次详情 / 逐日净值、
-  持仓 / 执行事件账本 / 平仓交易明细 API，尚未接入对比 / 写接口、数据库结果表、前端页面或任务调度，
+  持仓 / 执行事件账本 / 平仓交易明细 / 离线对比 API，尚未接入写接口、数据库结果表、前端页面或任务调度，
   纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
@@ -92,7 +95,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0014）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0015）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
 新的重大取舍先写一条 `docs/adr/` 决策记录并同步相关设计与术语。
 
 ## 3. 后端约定
