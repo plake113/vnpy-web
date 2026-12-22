@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from app.cli import backtest as cli
+from app.domain.backtest import run_backtest
 from app.domain.dual_ma_strategy import (
     DUAL_MA_LONG_DESCRIPTOR,
     DUAL_MA_LONG_STRATEGY_ID,
@@ -29,11 +30,13 @@ from app.domain.dual_ma_strategy import (
     DualMovingAverageLongStrategy,
 )
 from app.domain.enums import Direction
+from app.domain.environment import AlwaysTradable, InstrumentSpec
 from app.domain.stop_loss import initial_stop_price
 from app.domain.strategy import (
     AccountSnapshot,
     Action,
     Bar,
+    Close,
     FeatureWindow,
     LotView,
     Observation,
@@ -51,8 +54,10 @@ from app.services.backtest import (
     run_daily_backtest,
 )
 from app.services.market_store import MarketStore
+from tests.backtest_env import environment_for_bars
 from tests.market_seed import write_daily_attributed
 from tests.test_cli_backtest import _run_args
+from tests.tradability import ScriptedTradability
 
 KEY = "600000.XSHG"
 TZ = timezone(timedelta(hours=8))
@@ -610,3 +615,332 @@ def test_cli_rejects_dual_ma_invalid_configuration_before_reading_market(
     assert cli.main(args) == 1
     assert "fast_lt_slow" in capsys.readouterr().err
     assert not output_root.exists()
+
+
+# ------------------------------------------------------------------ 下穿平仓定义
+
+
+def make_long_lot(
+    lot_id: int = 1,
+    *,
+    instrument_key: str = KEY,
+) -> LotView:
+    return LotView(
+        lot_id=lot_id,
+        instrument_key=instrument_key,
+        direction=Direction.LONG,
+        entry_time=BASE_TS,
+        entry_price=Decimal("100"),
+        remaining_qty=100,
+        initial_stop=Decimal("95"),
+        current_stop=Decimal("95"),
+        favorable_extreme=Decimal("103"),
+    )
+
+
+def test_cross_down_requires_previous_not_below_and_current_strictly_below() -> None:
+    strategy = make_strategy(1, 2)
+    position = make_long_lot()
+
+    # 前一根快线高于慢线（100 > 99.5），当根快线 98 严格低于慢线 99：下穿，全量平仓。
+    crossed_down = (
+        make_bar(0, "99"),
+        make_bar(1, "100"),
+        make_bar(2, "98"),
+    )
+    action = strategy(
+        make_observation(make_window(crossed_down), positions=(position,))
+    )
+    assert action == Action(closes=(Close(lot_id=1),))
+    assert action.closes[0].close_fraction == Decimal("1")
+
+    # 前一根快线等于慢线（100 == 100），当根 98 < 99：仍属于“不低于”，下穿。
+    equal_previous = (
+        make_bar(0, "100"),
+        make_bar(1, "100"),
+        make_bar(2, "98"),
+    )
+    assert strategy(
+        make_observation(make_window(equal_previous), positions=(position,))
+    ) == Action(closes=(Close(lot_id=1),))
+
+    # 当根快线等于慢线：不是严格低于，不下穿。
+    equal_current = (
+        make_bar(0, "99"),
+        make_bar(1, "100"),
+        make_bar(2, "100"),
+    )
+    assert strategy(
+        make_observation(make_window(equal_current), positions=(position,))
+    ) == Action()
+
+    # 持续位于下方（前一根快线已低于慢线）：不再下穿。
+    sustained_below = (
+        make_bar(0, "110"),
+        make_bar(1, "100"),
+        make_bar(2, "98"),
+    )
+    assert strategy(
+        make_observation(make_window(sustained_below), positions=(position,))
+    ) == Action()
+
+
+def test_flat_cross_down_does_not_short_and_holding_closes_only_own_instrument() -> None:
+    strategy = make_strategy(1, 2)
+    bars = (make_bar(0, "99"), make_bar(1, "100"), make_bar(2, "98"))
+    window = make_window(bars)
+
+    # 空仓下穿不卖空也不开多。
+    assert strategy(make_observation(window)) == Action()
+
+    # 持仓下穿：按在场顺序全量平掉该标的全部批次，不动其他标的，也不调止损或加仓。
+    own_a = make_long_lot(1)
+    other = make_long_lot(2, instrument_key="000300.XSHG")
+    own_b = make_long_lot(3)
+    action = strategy(
+        make_observation(window, positions=(own_a, other, own_b))
+    )
+    assert action == Action(closes=(Close(lot_id=1), Close(lot_id=3)))
+    assert action.opens == ()
+    assert action.stop_updates == ()
+
+    # 持仓但窗口不足 slow_period + 1 根：等待，不发出任何平仓意图。
+    short_window = make_window(bars[:2])
+    assert strategy(
+        make_observation(short_window, positions=(own_a,))
+    ) == Action()
+    assert strategy(
+        make_observation(None, features={}, positions=(own_a,))
+    ) == Action()
+
+
+# ---------------------------------------------------- 引擎链路：开仓、下穿退出与止损优先级
+
+
+def cycle_closes() -> list[str]:
+    """fast=2 / slow=3 的两段式合成日线：第 18 根上穿、第 19 根开仓、第 21 根下穿。"""
+    return ["100"] * 15 + ["100", "100", "102", "104", "103", "102", "101"]
+
+
+def cycle_bars(
+    *,
+    closes: list[str] | None = None,
+    overrides: dict[int, dict[str, str]] | None = None,
+) -> list[Bar]:
+    values = cycle_closes() if closes is None else list(closes)
+    bars: list[Bar] = []
+    for index, close in enumerate(values):
+        override = (overrides or {}).get(index, {})
+        bars.append(
+            make_bar(
+                index,
+                override.get("close", close),
+                open_price=override.get("open"),
+                high=override.get("high"),
+                low=override.get("low"),
+            )
+        )
+    return bars
+
+
+def run_cycle(
+    *,
+    closes: list[str] | None = None,
+    overrides: dict[int, dict[str, str]] | None = None,
+    tradability: object | None = None,
+    strategy: DualMALongStrategy | None = None,
+    policy: object | None = None,
+):
+    bars = cycle_bars(closes=closes, overrides=overrides)
+    environment = environment_for_bars(
+        bars,
+        instrument_specs=InstrumentSpec(
+            instrument_key=KEY,
+            price_tick=Decimal("0.01"),
+            min_trade_unit=100,
+            slippage=Decimal("0"),
+            fee_per_unit=Decimal("0"),
+        ),
+        tradability=AlwaysTradable() if tradability is None else tradability,
+    )
+    return run_backtest(
+        initial_capital=Decimal("100000"),
+        bars=bars,
+        environment=environment,
+        lookback_bars=4,
+        policy=policy if policy is not None else (strategy or make_strategy(2, 3)),
+    ), bars
+
+
+class RecordingPolicy:
+    """记录每次策略调用的观察与动作，便于区分策略意图与实际执行。"""
+
+    def __init__(self, inner: DualMALongStrategy) -> None:
+        self.inner = inner
+        self.observations: list[Observation] = []
+        self.actions: list[Action] = []
+
+    def __call__(self, observation: Observation) -> Action:
+        action = self.inner(observation)
+        self.observations.append(observation)
+        self.actions.append(action)
+        return action
+
+
+def test_engine_normal_cross_down_exit_on_next_bar() -> None:
+    policy = RecordingPolicy(make_strategy(2, 3))
+    result, bars = run_cycle(policy=policy)
+
+    assert [event.kind for event in result.execution_ledger] == ["open", "close"]
+    opened, closed = result.execution_ledger
+    assert opened.session_ts == bars[18].ts
+    assert opened.price == Decimal("104")
+    assert opened.qty is not None and opened.qty > 0
+    assert opened.fee == Decimal("0")
+    assert closed.session_ts == bars[21].ts
+    assert closed.reason == "策略全量平仓"
+    assert closed.price == Decimal("101")
+    assert closed.qty == opened.qty
+    assert closed.realized_pnl == (Decimal("101") - Decimal("104")) * Decimal(
+        opened.qty
+    )
+
+    # 策略在第 18 根收盘发出开仓意图，第 21 根收盘（下穿）发出全量平仓意图。
+    action_at_cross_up = policy.actions[17]
+    assert len(action_at_cross_up.opens) == 1
+    assert action_at_cross_up.opens[0].instrument_key == KEY
+    assert action_at_cross_up.opens[0].stop_price < bars[17].close
+    assert policy.actions[20].closes == (Close(lot_id=1),)
+    # 持仓期间不加仓、不主动调止损。
+    for observation, action in zip(policy.observations, policy.actions, strict=True):
+        if observation.positions:
+            assert action.opens == ()
+            assert action.stop_updates == ()
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.lot_id == 1
+    assert trade.entry_time == bars[18].ts
+    assert trade.exit_time == bars[21].ts
+    assert trade.qty == opened.qty
+    assert trade.outcome.value == "LOSS"
+    assert trade.holding_sessions == 3
+    assert trade.holding_calendar_days == 3
+    assert result.final_observation.positions == ()
+
+
+def test_engine_opening_gap_stop_takes_priority_over_queued_close() -> None:
+    policy = RecordingPolicy(make_strategy(2, 3))
+    result, bars = run_cycle(
+        overrides={
+            21: {"open": "95", "high": "96", "low": "94", "close": "95"},
+        },
+        policy=policy,
+    )
+
+    # 第 21 根收盘的下穿平仓意图存在，但第 22 根开盘跳空止损先成交。
+    assert policy.actions[20].closes == (Close(lot_id=1),)
+    assert [event.kind for event in result.execution_ledger] == [
+        "open",
+        "stop_loss",
+        "ended",
+    ]
+    opened, stopped, ended = result.execution_ledger
+    assert stopped.session_ts == bars[21].ts
+    assert stopped.reason == "开盘跳空触发保护性止损"
+    assert stopped.price == Decimal("95")
+    assert stopped.qty == opened.qty
+    assert stopped.realized_pnl == (Decimal("95") - Decimal("104")) * Decimal(
+        opened.qty
+    )
+    assert ended.session_ts == bars[21].ts
+    assert ended.lot_id == 1
+    assert ended.instrument_key == KEY
+    assert ended.reason == "批次已结束"
+    # 不重复成交、不新增平仓交易，避免双重记账。
+    assert ended.price is None
+    assert ended.qty is None
+    assert ended.fee is None
+    assert ended.realized_pnl is None
+    assert len(result.trades) == 1
+    assert result.trades[0].exit_time == bars[21].ts
+    assert result.trades[0].exit_price == Decimal("95")
+    assert result.final_observation.positions == ()
+
+
+def test_engine_records_skipped_open_when_next_bar_gaps_through_stop() -> None:
+    policy = RecordingPolicy(make_strategy(2, 3))
+    result, bars = run_cycle(
+        overrides={
+            18: {"open": "95", "high": "106", "low": "94", "close": "104"},
+        },
+        policy=policy,
+    )
+
+    assert len(policy.actions[17].opens) == 1
+    assert [event.kind for event in result.execution_ledger] == ["skipped"]
+    skipped = result.execution_ledger[0]
+    assert skipped.session_ts == bars[18].ts
+    assert skipped.reason == "开盘已穿过初始止损"
+    assert skipped.price is None
+    assert skipped.qty is None
+    assert result.trades == ()
+    assert result.final_observation.positions == ()
+
+
+def test_engine_records_expired_open_and_expired_close_via_tradability() -> None:
+    policy = RecordingPolicy(make_strategy(2, 3))
+    bars = cycle_bars()
+    open_expired, _ = run_cycle(
+        tradability=ScriptedTradability(
+            by_time={bars[18].ts: (False, True)},
+        ),
+        policy=policy,
+    )
+    assert len(policy.actions[17].opens) == 1
+    assert [event.kind for event in open_expired.execution_ledger] == ["expired"]
+    expired = open_expired.execution_ledger[0]
+    assert expired.session_ts == bars[18].ts
+    assert expired.reason == "下一根不可买入，开仓意图过期"
+    assert open_expired.trades == ()
+    assert open_expired.final_observation.positions == ()
+
+    close_policy = RecordingPolicy(make_strategy(2, 3))
+    close_expired, _ = run_cycle(
+        tradability=ScriptedTradability(
+            by_time={bars[21].ts: (True, False)},
+        ),
+        policy=close_policy,
+    )
+    assert close_policy.actions[20].closes == (Close(lot_id=1),)
+    assert [event.kind for event in close_expired.execution_ledger] == [
+        "open",
+        "expired",
+    ]
+    expired_close = close_expired.execution_ledger[1]
+    assert expired_close.session_ts == bars[21].ts
+    assert expired_close.reason == "下一根不可卖出，平仓意图过期"
+    assert close_expired.trades == ()
+    assert [lot.lot_id for lot in close_expired.final_observation.positions] == [1]
+
+
+def test_engine_waits_during_warmup_and_does_not_force_close_on_last_bar() -> None:
+    # 第 6 根（索引 5）已形成上穿，但 ATR14 尚未预热完成（不足 15 根），只等待。
+    warmup = run_cycle(
+        closes=["100", "100", "100", "98", "98", "102", "102"],
+    )[0]
+    assert warmup.execution_ledger == ()
+    assert warmup.trades == ()
+    assert warmup.final_observation.positions == ()
+
+    # 第 21 根（索引 20）收盘若是策略决策时刻会下穿，但它是末根，引擎不调用策略
+    # 也不强制平仓：持仓保留，只有开仓成交，零笔平仓交易。
+    last_bar_policy = RecordingPolicy(make_strategy(2, 3))
+    last_bar, _ = run_cycle(
+        closes=cycle_closes()[:-1],
+        policy=last_bar_policy,
+    )
+    assert len(last_bar_policy.observations) == 20
+    assert [event.kind for event in last_bar.execution_ledger] == ["open"]
+    assert last_bar.trades == ()
+    assert [lot.lot_id for lot in last_bar.final_observation.positions] == [1]
