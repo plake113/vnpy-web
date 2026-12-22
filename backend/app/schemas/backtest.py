@@ -1,18 +1,25 @@
-"""回测结果只读查询 API 的响应契约（issue #82 / #83）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
 数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，不返回逐日 / 持仓 /
 执行 / 交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持 ``null``，
 并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。列表项
-只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。
+只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选条件
+（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。
 """
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Self
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 
 class BacktestEngineRead(BaseModel):
@@ -92,6 +99,60 @@ class BacktestResultListItemRead(BaseModel):
     requested_date_range: BacktestRequestedDateRangeRead
     actual_sessions: BacktestActualSessionsRead
     summary: BacktestResultSummaryRead
+
+
+class BacktestResultListFilters(BaseModel):
+    """历史回测列表的可选筛选条件（单独或组合指定，组合取交集）。
+
+    创建时间筛选按运行创建时间（UTC 时刻）比较，区间为左闭右开
+    ``[created_from, created_to)``；输入必须带时区，等价时区按同一时刻比较。
+    """
+
+    strategy_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="按策略标识精确筛选",
+    )
+    strategy_version: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="按策略版本精确筛选",
+    )
+    instrument_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="按标的复合键精确筛选",
+    )
+    created_from: AwareDatetime | None = Field(
+        default=None,
+        description="运行创建时间下界（带时区 ISO 8601，含）",
+    )
+    created_to: AwareDatetime | None = Field(
+        default=None,
+        description="运行创建时间上界（带时区 ISO 8601，不含）",
+    )
+
+    @field_validator("created_from", "created_to", mode="after")
+    @classmethod
+    def _normalize_utc(
+        cls, value: AwareDatetime | None
+    ) -> datetime | None:
+        if value is None:
+            return None
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def _validate_created_range(self) -> Self:
+        if (
+            self.created_from is not None
+            and self.created_to is not None
+            and self.created_from > self.created_to
+        ):
+            raise ValueError("created_from 不能晚于 created_to")
+        return self
 
 
 class BacktestInstrumentSpecSourcesRead(BaseModel):

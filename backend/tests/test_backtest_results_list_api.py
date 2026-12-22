@@ -1,10 +1,12 @@
-"""回测结果只读列表 API 契约测试（issue #83）。
+"""回测结果只读列表 API 契约测试（issue #83 / #84）。
 
 用真实发布出的结果包副本与隔离的临时结果根目录，通过 HTTP 接口验证：
 
 - 列表按创建时间降序、同时间按运行标识升序稳定排列，沿用统一 ``Page`` 分页契约；
 - 列表项返回运行标识、创建时间、策略标识与版本、标的、请求 / 实际区间与结果摘要；
-- 空根目录与超出末页返回空页，非法分页返回 422，根目录未配置或不可用返回 503；
+- 可按策略标识、策略版本、标的与运行创建时间单独或组合筛选，组合取交集，时间区间
+  左闭右开并按带时区 UTC 时刻比较，先筛选再分页；
+- 非法时间、无时区输入、逆序范围与非法分页返回 422，根目录未配置或不可用返回 503；
 - 隐藏临时目录不可见；损坏、未知 schema 版本与运行标识冲突的条目被隔离，
   总数只统计有效条目，服务日志按请求标识记录异常，响应不泄露本机路径或目录名；
 - 旧 v1 / v2 结果包可读，只读查询前后结果包字节与修改时间不变，不访问行情库或数据库。
@@ -177,6 +179,33 @@ def _clone_package(
         if created_at is not None:
             manifest["created_at"] = created_at
         _write_json(manifest_path, manifest)
+    return target
+
+
+def _clone_variant(
+    source: Path,
+    root: Path,
+    name: str,
+    *,
+    run_id: str,
+    created_at: str,
+    strategy_id: str | None = None,
+    strategy_version: str | None = None,
+    instrument_key: str | None = None,
+) -> Path:
+    """复制结果包并改写清单中的运行标识、创建时间、策略身份或标的。"""
+    target = _clone_package(
+        source, root, name, run_id=run_id, created_at=created_at
+    )
+    manifest_path = target / MANIFEST_FILENAME
+    manifest = _read_json(manifest_path)
+    if strategy_id is not None:
+        manifest["strategy"]["id"] = strategy_id
+    if strategy_version is not None:
+        manifest["strategy"]["version"] = strategy_version
+    if instrument_key is not None:
+        manifest["instrument_key"] = instrument_key
+    _write_json(manifest_path, manifest)
     return target
 
 
@@ -666,6 +695,338 @@ async def test_list_reads_old_v1_v2_packages_without_modification(
         assert item["summary"]["final_nav"]
     assert str(root) not in response.text
     assert _snapshot_tree(root) == before
+
+
+# ------------------------------------------------------------------ 多条件筛选
+
+
+async def test_list_filters_by_strategy_version_instrument_intersection(
+    source_package: Path,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "filtered-results"
+    entries = [
+        ("run-a", "double-ma", "1", "600000.XSHG", "2024-01-01T00:00:00+00:00"),
+        ("run-b", "double-ma", "2", "600000.XSHG", "2024-01-02T00:00:00+00:00"),
+        ("run-c", "smoke-long", "1", "600000.XSHG", "2024-01-03T00:00:00+00:00"),
+        ("run-d", "double-ma", "1", "rb2410.XSGE", "2024-01-04T00:00:00+00:00"),
+        ("run-e", "smoke-long", "2", "rb2410.XSGE", "2024-01-05T00:00:00+00:00"),
+    ]
+    for index, (
+        run_id,
+        strategy_id,
+        version,
+        instrument_key,
+        created_at,
+    ) in enumerate(entries):
+        _clone_variant(
+            source_package,
+            root,
+            f"filter-dir-{index}",
+            run_id=run_id,
+            created_at=created_at,
+            strategy_id=strategy_id,
+            strategy_version=version,
+            instrument_key=instrument_key,
+        )
+    before = _snapshot_tree(root)
+
+    async with _api_client(root) as client:
+        unfiltered = await client.get("/api/v1/backtests")
+        by_strategy = await client.get(
+            "/api/v1/backtests", params={"strategy_id": "double-ma"}
+        )
+        by_version = await client.get(
+            "/api/v1/backtests", params={"strategy_version": "2"}
+        )
+        by_instrument = await client.get(
+            "/api/v1/backtests", params={"instrument_key": "rb2410.XSGE"}
+        )
+        combined = await client.get(
+            "/api/v1/backtests",
+            params={
+                "strategy_id": "double-ma",
+                "strategy_version": "1",
+                "instrument_key": "600000.XSHG",
+            },
+        )
+        empty = await client.get(
+            "/api/v1/backtests",
+            params={
+                "strategy_id": "double-ma",
+                "instrument_key": "600000.XSGE",
+            },
+        )
+
+    def _assert_ids(response: Any, expected: list[str]) -> dict[str, Any]:
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == len(expected)
+        assert [item["run_id"] for item in body["items"]] == expected
+        return body
+
+    _assert_ids(
+        unfiltered,
+        ["run-e", "run-d", "run-c", "run-b", "run-a"],
+    )
+    _assert_ids(by_strategy, ["run-d", "run-b", "run-a"])
+    _assert_ids(by_version, ["run-e", "run-b"])
+    _assert_ids(by_instrument, ["run-e", "run-d"])
+    combined_body = _assert_ids(combined, ["run-a"])
+    item = combined_body["items"][0]
+    assert item["strategy"] == {"id": "double-ma", "version": "1"}
+    assert item["instrument_key"] == "600000.XSHG"
+    assert empty.status_code == 200
+    assert empty.json() == {
+        "items": [],
+        "total": 0,
+        "page": 1,
+        "page_size": 20,
+        "pages": 0,
+    }
+    assert str(root) not in combined.text
+    assert str(tmp_path) not in combined.text
+    assert _snapshot_tree(root) == before
+
+
+async def test_list_created_at_filter_left_closed_right_open_and_timezones(
+    source_package: Path,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "time-filtered-results"
+    entries = [
+        ("run-before", "2024-01-31T23:59:59.999999Z", "smoke-long"),
+        ("run-start", "2024-02-01T08:00:00+08:00", "smoke-long"),
+        ("run-between", "2024-02-01T12:00:00+08:00", "other-strategy"),
+        ("run-end", "2024-02-02T08:00:00+08:00", "smoke-long"),
+        ("run-after", "2024-02-02T00:00:00.000001Z", "smoke-long"),
+    ]
+    for index, (run_id, created_at, strategy_id) in enumerate(entries):
+        _clone_variant(
+            source_package,
+            root,
+            f"time-dir-{index}",
+            run_id=run_id,
+            created_at=created_at,
+            strategy_id=strategy_id,
+        )
+    before = _snapshot_tree(root)
+    utc_range = {
+        "created_from": "2024-02-01T00:00:00Z",
+        "created_to": "2024-02-02T00:00:00Z",
+    }
+
+    async with _api_client(root) as client:
+        utc_response = await client.get("/api/v1/backtests", params=utc_range)
+        offset_response = await client.get(
+            "/api/v1/backtests",
+            params={
+                "created_from": "2024-02-01T08:00:00+08:00",
+                "created_to": "2024-02-02T08:00:00+08:00",
+            },
+        )
+        from_only = await client.get(
+            "/api/v1/backtests",
+            params={"created_from": "2024-02-01T00:00:00Z"},
+        )
+        to_only = await client.get(
+            "/api/v1/backtests",
+            params={"created_to": "2024-02-02T00:00:00Z"},
+        )
+        equal_bounds = await client.get(
+            "/api/v1/backtests",
+            params={
+                "created_from": "2024-02-01T00:00:00Z",
+                "created_to": "2024-02-01T00:00:00Z",
+            },
+        )
+        combined_other = await client.get(
+            "/api/v1/backtests",
+            params={**utc_range, "strategy_id": "other-strategy"},
+        )
+        combined_smoke = await client.get(
+            "/api/v1/backtests",
+            params={**utc_range, "strategy_id": "smoke-long"},
+        )
+
+    for response in (utc_response, offset_response):
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 2
+        assert body["pages"] == 1
+        assert [item["run_id"] for item in body["items"]] == [
+            "run-between",
+            "run-start",
+        ]
+    start_item = offset_response.json()["items"][1]
+    assert _parse_utc(start_item["created_at"]) == _parse_utc(
+        "2024-02-01T00:00:00Z"
+    )
+
+    assert from_only.status_code == 200
+    assert [item["run_id"] for item in from_only.json()["items"]] == [
+        "run-after",
+        "run-end",
+        "run-between",
+        "run-start",
+    ]
+    assert to_only.status_code == 200
+    assert [item["run_id"] for item in to_only.json()["items"]] == [
+        "run-between",
+        "run-start",
+        "run-before",
+    ]
+    assert equal_bounds.status_code == 200
+    assert equal_bounds.json() == {
+        "items": [],
+        "total": 0,
+        "page": 1,
+        "page_size": 20,
+        "pages": 0,
+    }
+    assert combined_other.status_code == 200
+    assert [
+        item["run_id"] for item in combined_other.json()["items"]
+    ] == ["run-between"]
+    assert combined_other.json()["total"] == 1
+    assert combined_smoke.status_code == 200
+    assert [
+        item["run_id"] for item in combined_smoke.json()["items"]
+    ] == ["run-start"]
+    assert combined_smoke.json()["total"] == 1
+    assert _snapshot_tree(root) == before
+
+
+async def test_list_filtered_pagination_and_clearing_filters(
+    source_package: Path,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "filtered-page-results"
+    entries = [
+        ("run-5", "2024-02-27T00:00:00Z", "double-ma", "600000.XSHG"),
+        ("run-4", "2024-02-28T00:00:00Z", "double-ma", "600000.XSHG"),
+        ("run-1", "2024-03-01T00:00:00Z", "double-ma", "600000.XSHG"),
+        ("run-3", "2024-03-01T00:00:00Z", "double-ma", "600000.XSHG"),
+        ("run-2", "2024-03-02T00:00:00Z", "double-ma", "600000.XSHG"),
+        ("run-x", "2024-04-01T00:00:00Z", "other", "600000.XSHG"),
+        ("run-y", "2024-04-02T00:00:00Z", "double-ma", "rb2410.XSGE"),
+    ]
+    for index, (run_id, created_at, strategy_id, instrument_key) in enumerate(
+        entries
+    ):
+        _clone_variant(
+            source_package,
+            root,
+            f"page-dir-{index}",
+            run_id=run_id,
+            created_at=created_at,
+            strategy_id=strategy_id,
+            strategy_version="1",
+            instrument_key=instrument_key,
+        )
+    before = _snapshot_tree(root)
+    filter_params = {
+        "strategy_id": "double-ma",
+        "strategy_version": "1",
+        "instrument_key": "600000.XSHG",
+    }
+    expected_filtered = ["run-2", "run-1", "run-3", "run-4", "run-5"]
+    expected_all = [
+        "run-y",
+        "run-x",
+        "run-2",
+        "run-1",
+        "run-3",
+        "run-4",
+        "run-5",
+    ]
+
+    async with _api_client(root) as client:
+        collected: list[str] = []
+        for page in (1, 2, 3):
+            response = await client.get(
+                "/api/v1/backtests",
+                params={**filter_params, "page": page, "page_size": 2},
+            )
+            assert response.status_code == 200
+            body = response.json()
+            assert body["total"] == 5
+            assert body["page"] == page
+            assert body["page_size"] == 2
+            assert body["pages"] == 3
+            collected.extend(item["run_id"] for item in body["items"])
+
+        beyond = await client.get(
+            "/api/v1/backtests",
+            params={**filter_params, "page": 4, "page_size": 2},
+        )
+        unfiltered = await client.get(
+            "/api/v1/backtests",
+            params={"page": 1, "page_size": 20},
+        )
+
+    assert collected == expected_filtered
+    assert beyond.status_code == 200
+    beyond_body = beyond.json()
+    assert beyond_body["items"] == []
+    assert beyond_body["total"] == 5
+    assert beyond_body["page"] == 4
+    assert beyond_body["page_size"] == 2
+    assert beyond_body["pages"] == 3
+    assert unfiltered.status_code == 200
+    unfiltered_body = unfiltered.json()
+    assert unfiltered_body["total"] == 7
+    assert [item["run_id"] for item in unfiltered_body["items"]] == expected_all
+    assert _snapshot_tree(root) == before
+
+
+@pytest.mark.parametrize(
+    ("params", "request_id"),
+    [
+        ({"created_from": "not-a-time"}, "trace-filter-bad-from"),
+        ({"created_to": "2024-13-01T00:00:00Z"}, "trace-filter-bad-to"),
+        ({"created_from": "2024-02-01T00:00:00"}, "trace-filter-naive-from"),
+        ({"created_to": "2024-02-01T00:00:00"}, "trace-filter-naive-to"),
+        ({"created_from": "2024-02-01"}, "trace-filter-date-only"),
+        (
+            {
+                "created_from": "2024-02-02T00:00:00Z",
+                "created_to": "2024-02-01T00:00:00Z",
+            },
+            "trace-filter-reversed",
+        ),
+        (
+            {
+                "created_from": "2024-02-01T09:00:00+08:00",
+                "created_to": "2024-02-01T00:00:00Z",
+            },
+            "trace-filter-reversed-offset",
+        ),
+        ({"strategy_id": ""}, "trace-filter-empty-strategy"),
+        ({"instrument_key": ""}, "trace-filter-empty-instrument"),
+    ],
+)
+async def test_list_invalid_filters_return_422(
+    tmp_path: Path,
+    params: dict[str, str],
+    request_id: str,
+) -> None:
+    root = tmp_path / "invalid-filter-results"
+    root.mkdir()
+    async with _api_client(root) as client:
+        response = await client.get(
+            "/api/v1/backtests",
+            params=params,
+            headers={"X-Request-ID": request_id},
+        )
+    body = _assert_error(
+        response,
+        status_code=422,
+        code="VALIDATION_ERROR",
+        request_id=request_id,
+    )
+    assert body["error"]["details"]
+    assert str(root) not in response.text
 
 
 # ------------------------------------------------------------------ 配置接入

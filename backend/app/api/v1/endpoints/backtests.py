@@ -1,19 +1,21 @@
-"""回测结果 API：只读查询已发布结果包的列表与单次详情（issue #82 / #83）。
+"""回测结果 API：只读查询已发布结果包的列表与单次详情（issue #82 / #83 / #84）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
 契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
 路径参数只作为运行标识精确匹配 manifest 的 ``run_id``，不会拼进文件系统路径。
+列表支持按策略标识、策略版本、标的与运行创建时间范围组合筛选，筛选条件取交集。
 """
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path
+from fastapi import APIRouter, Path, Query
 
 from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
 from app.schemas.backtest import (
     BacktestResultDetailRead,
+    BacktestResultListFilters,
     BacktestResultListItemRead,
 )
 from app.schemas.common import Page
@@ -24,16 +26,22 @@ router = APIRouter()
 @router.get(
     "",
     response_model=Page[BacktestResultListItemRead],
-    summary="分页查询已发布回测结果列表",
+    summary="筛选并分页查询已发布回测结果列表",
 )
 def list_backtest_results(
     service: BacktestResultQueryServiceDep,
     pagination: PaginationDep,
+    filters: Annotated[BacktestResultListFilters, Query()],
 ) -> Page[BacktestResultListItemRead]:
-    """按创建时间降序、同时间按运行标识升序分页返回有效结果摘要。"""
+    """按可选策略 / 版本 / 标的 / 创建时间筛选，再按创建时间降序、同时间按运行标识升序分页。"""
     return service.list_results(
         page=pagination.page,
         page_size=pagination.page_size,
+        strategy_id=filters.strategy_id,
+        strategy_version=filters.strategy_version,
+        instrument_key=filters.instrument_key,
+        created_from=filters.created_from,
+        created_to=filters.created_to,
     )
 
 

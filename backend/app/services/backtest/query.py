@@ -1,4 +1,4 @@
-"""已发布回测结果包的只读发现、列表与单次详情查询（issue #82 / #83）。
+"""已发布回测结果包的只读发现、列表与单次详情查询（issue #82 / #83 / #84）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -6,9 +6,11 @@
 - 根目录未配置、不存在、不是目录或不可读取时返回 503，且不暴露本机绝对路径；
 - 只扫描根目录的直接子目录，隐藏临时目录（点号开头）、符号链接与越出根目录的目录
   一律不可见；运行标识仅作为 manifest 的匹配键，绝不拼接进文件系统路径；
-- 列表按创建时间降序、同时间按运行标识升序返回有效结果摘要，沿用统一 ``Page``
-  分页；损坏、schema 版本不支持与运行标识冲突的结果被隔离并在服务日志按请求标识
-  记录原因，不计入总数、不泄露路径；
+- 列表支持按策略标识、策略版本、标的与运行创建时间范围单独或组合筛选（组合取交集，
+  时间区间左闭右开 ``[created_from, created_to)`` 按 UTC 时刻比较），筛选发生在异常
+  隔离之后、排序分页之前；列表按创建时间降序、同时间按运行标识升序返回有效结果摘要，
+  沿用统一 ``Page`` 分页；损坏、schema 版本不支持与运行标识冲突的结果被隔离并在服务
+  日志按请求标识记录原因，不计入总数、不泄露路径；
 - 按运行标识精确匹配 ``manifest.json`` 的 ``run_id``，找不到返回 404；同一标识命中
   多个可见结果包时返回 409 并拒绝任意选取；
 - 已定位但包内文件符号链接、越界、缺失、损坏、版本不一致返回可区分的 409 原因；
@@ -912,6 +914,33 @@ def _build_list_item(
     )
 
 
+def _matches_list_filters(
+    item: BacktestResultListItemRead,
+    *,
+    strategy_id: str | None,
+    strategy_version: str | None,
+    instrument_key: str | None,
+    created_from: datetime | None,
+    created_to: datetime | None,
+) -> bool:
+    """按可选条件匹配列表项；未指定的条件不限制结果，组合条件取交集。
+
+    创建时间区间为左闭右开 ``[created_from, created_to)``，按带时区时刻比较。
+    """
+    if strategy_id is not None and item.strategy.id != strategy_id:
+        return False
+    if (
+        strategy_version is not None
+        and item.strategy.version != strategy_version
+    ):
+        return False
+    if instrument_key is not None and item.instrument_key != instrument_key:
+        return False
+    if created_from is not None and item.created_at < created_from:
+        return False
+    return created_to is None or item.created_at < created_to
+
+
 class BacktestResultQueryService:
     """结果根目录上的只读发现与单次详情查询服务。"""
 
@@ -1029,11 +1058,35 @@ class BacktestResultQueryService:
         return candidates[0]
 
     def list_results(
-        self, *, page: int, page_size: int
+        self,
+        *,
+        page: int,
+        page_size: int,
+        strategy_id: str | None = None,
+        strategy_version: str | None = None,
+        instrument_key: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
     ) -> Page[BacktestResultListItemRead]:
-        """分页返回全部有效已发布结果摘要，按创建时间降序 / 运行标识升序。"""
+        """筛选后分页返回有效已发布结果摘要，按创建时间降序 / 运行标识升序。
+
+        筛选条件全部可选，组合取交集；创建时间区间为 ``[created_from, created_to)``，
+        按带时区 UTC 时刻比较。先隔离异常条目，再筛选、稳定排序并分页，``total`` 为
+        筛选后的有效条目总数。
+        """
         root = self._available_root()
-        entries = self._valid_list_items(root)
+        entries = [
+            item
+            for item in self._valid_list_items(root)
+            if _matches_list_filters(
+                item,
+                strategy_id=strategy_id,
+                strategy_version=strategy_version,
+                instrument_key=instrument_key,
+                created_from=created_from,
+                created_to=created_to,
+            )
+        ]
         # 两次稳定排序：先按运行标识升序，再按创建时间降序，确保同时间按标识升序。
         entries.sort(key=lambda item: item.run_id)
         entries.sort(key=lambda item: item.created_at, reverse=True)
