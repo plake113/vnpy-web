@@ -58,7 +58,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     event_bus = EventBus()
     runtime = TradingRuntime(event_bus, timezone=settings.datafeed_timezone)
-    persistence = PersistenceService(event_bus, SessionLocal)
+    persistence = PersistenceService(
+        event_bus,
+        SessionLocal,
+        failure_path=settings.persistence_failure_file,
+    )
     push = EventPushService(event_bus)
 
     app.state.event_bus = event_bus
@@ -86,11 +90,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await persistence.stop()
-        await push.stop()
-        await runtime.close()
-        await dispose_engine()
+        cleanup_steps = (
+            ("persistence", persistence.stop),
+            ("push", push.stop),
+            ("runtime", runtime.close),
+            ("engine", dispose_engine),
+        )
+        first_error: BaseException | None = None
+        for name, step in cleanup_steps:
+            try:
+                await step()
+            except BaseException as exc:  # noqa: BLE001 - 所有清理都必须执行
+                if first_error is None:
+                    first_error = exc
+                logger.exception("关闭步骤失败：%s", name)
         logger.info("application stopped")
+        if first_error is not None:
+            raise first_error
 
 
 def create_app() -> FastAPI:

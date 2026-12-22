@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     #: 布局见 README：1m 有 ts_major / symbol_year 双布局，日线单文件；ts 为 UTC 收盘时刻（v2）。
     market_root: Path = Path("D:/data/market")
 
+    #: 交易事件持久化失败记录文件（与主库独立的本地 JSON，主库不可用时仍可写）。
+    #: 相对路径按进程当前工作目录解析；查看 / 重放步骤见 README。
+    persistence_failure_file: Path = Path("data/trading_persistence_failures.json")
+
     # ------------------------------------------------------------------ 历史数据源
     # 数据源凭证只从环境变量 / .env 注入，不落库、不进日志。
     datafeed_timezone: str = "Asia/Shanghai"

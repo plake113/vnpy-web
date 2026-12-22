@@ -17,9 +17,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -73,6 +73,33 @@ __all__ = [
 
 #: 仍活跃的委托状态机器码，用于 ``active_only`` 过滤。
 _ACTIVE_STATUS_VALUES: list[str] = [status.value for status in Status if status.is_active]
+
+_T = TypeVar("_T")
+
+
+def _dedupe_last(items: Sequence[_T], key: Callable[[_T], str]) -> list[_T]:
+    """同一批写入中重复业务键按接收顺序保留最后一条（快照语义）。"""
+    latest_index: dict[str, int] = {}
+    for index, item in enumerate(items):
+        latest_index[key(item)] = index
+    return [
+        item
+        for index, item in enumerate(items)
+        if latest_index[key(item)] == index
+    ]
+
+
+def _dedupe_first(items: Sequence[_T], key: Callable[[_T], str]) -> list[_T]:
+    """同一批写入中重复业务键按接收顺序保留第一条（不可变事实语义）。"""
+    seen: set[str] = set()
+    result: list[_T] = []
+    for item in items:
+        value = key(item)
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(item)
+    return result
 
 
 def _optional_to_db(value: datetime | None) -> datetime | None:
@@ -137,10 +164,11 @@ def _contract_to_domain(record: ContractRecord) -> ContractData:
 
 async def save_contracts(db: AsyncSession, contracts: Sequence[ContractData]) -> None:
     """批量保存合约静态信息；同合约重复写入时覆盖为最新值。"""
+    unique = _dedupe_last(contracts, lambda contract: contract.instrument_key)
     await upsert(
         db,
         ContractRecord,
-        [_contract_values(contract) for contract in contracts],
+        [_contract_values(contract) for contract in unique],
         key_columns=["instrument_key"],
         set_extra={"updated_at": func.now()},
     )
@@ -209,10 +237,11 @@ def _order_to_domain(record: OrderRecord) -> OrderData:
 
 async def save_orders(db: AsyncSession, orders: Sequence[OrderData]) -> None:
     """批量保存委托；同一 ``order_key`` 覆盖为最新状态。"""
+    unique = _dedupe_last(orders, lambda order: order.order_key)
     await upsert(
         db,
         OrderRecord,
-        [_order_values(order) for order in orders],
+        [_order_values(order) for order in unique],
         key_columns=["order_key"],
         set_extra={"updated_at": func.now()},
     )
@@ -280,7 +309,8 @@ def _trade_to_domain(record: TradeRecord) -> TradeData:
 
 async def save_trades(db: AsyncSession, trades: Sequence[TradeData]) -> None:
     """批量保存成交；同一 ``trade_key`` 重复写入被忽略（不可变事实）。"""
-    await insert_ignore(db, TradeRecord, [_trade_values(trade) for trade in trades])
+    unique = _dedupe_first(trades, lambda trade: trade.trade_key)
+    await insert_ignore(db, TradeRecord, [_trade_values(trade) for trade in unique])
 
 
 async def get_trade(db: AsyncSession, trade_key: str) -> TradeData | None:
@@ -340,10 +370,11 @@ def _position_to_domain(record: PositionRecord) -> PositionData:
 
 async def save_positions(db: AsyncSession, positions: Sequence[PositionData]) -> None:
     """批量保存持仓；同一 ``position_key`` 覆盖为最新快照。"""
+    unique = _dedupe_last(positions, lambda position: position.position_key)
     await upsert(
         db,
         PositionRecord,
-        [_position_values(position) for position in positions],
+        [_position_values(position) for position in unique],
         key_columns=["position_key"],
         set_extra={"updated_at": func.now()},
     )
@@ -393,10 +424,11 @@ def _account_to_domain(record: AccountRecord) -> AccountData:
 
 async def save_accounts(db: AsyncSession, accounts: Sequence[AccountData]) -> None:
     """批量保存账户；同一 ``account_key`` 覆盖为最新快照。"""
+    unique = _dedupe_last(accounts, lambda account: account.account_key)
     await upsert(
         db,
         AccountRecord,
-        [_account_values(account) for account in accounts],
+        [_account_values(account) for account in unique],
         key_columns=["account_key"],
         set_extra={"updated_at": func.now()},
     )
@@ -465,10 +497,11 @@ def _quote_to_domain(record: QuoteRecord) -> QuoteData:
 
 async def save_quotes(db: AsyncSession, quotes: Sequence[QuoteData]) -> None:
     """批量保存报价；同一 ``quote_key`` 覆盖为最新状态。"""
+    unique = _dedupe_last(quotes, lambda quote: quote.quote_key)
     await upsert(
         db,
         QuoteRecord,
-        [_quote_values(quote) for quote in quotes],
+        [_quote_values(quote) for quote in unique],
         key_columns=["quote_key"],
         set_extra={"updated_at": func.now()},
     )

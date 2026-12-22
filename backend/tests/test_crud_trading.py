@@ -355,3 +355,63 @@ async def test_unknown_keys_return_none_and_empty_saves_are_noops(
     assert await get_position(db_session, "none.CCFX.LONG") is None
     assert await get_account(db_session, "none.ACC") is None
     assert await get_quote(db_session, "none.Q") is None
+
+
+async def test_same_batch_duplicate_snapshot_keys_keep_last(db_session: AsyncSession) -> None:
+    order = make_order()
+    await save_orders(
+        db_session,
+        [order, replace(order, status=Status.ALLTRADED, traded=2)],
+    )
+    loaded_order = await get_order(db_session, "FAKE.0001")
+    assert loaded_order is not None
+    assert loaded_order.status is Status.ALLTRADED
+    assert loaded_order.traded == 2
+
+    position = make_position()
+    await save_positions(
+        db_session,
+        [position, replace(position, volume=3)],
+    )
+    loaded_position = await get_position(db_session, "FAKE.rb2410.XSGE.LONG")
+    assert loaded_position is not None
+    assert loaded_position.volume == 3
+
+    account = make_account()
+    await save_accounts(
+        db_session,
+        [account, replace(account, balance=900_000)],
+    )
+    loaded_account = await get_account(db_session, "FAKE.ACC001")
+    assert loaded_account is not None
+    assert loaded_account.balance == 900_000
+
+    contract = make_contract()
+    await save_contracts(
+        db_session,
+        [contract, replace(contract, name="IO2412-C-4100")],
+    )
+    loaded_contract = await get_contract(db_session, "IO2412.CCFX")
+    assert loaded_contract is not None
+    assert loaded_contract.name == "IO2412-C-4100"
+
+    quote = make_quote()
+    await save_quotes(
+        db_session,
+        [quote, replace(quote, status=Status.CANCELLED)],
+    )
+    loaded_quote = await get_quote(db_session, "FAKE.Q001")
+    assert loaded_quote is not None
+    assert loaded_quote.status is Status.CANCELLED
+
+
+async def test_same_batch_duplicate_trade_keys_keep_first(
+    db_session: AsyncSession,
+) -> None:
+    trade = make_trade()
+    await save_trades(
+        db_session,
+        [trade, replace(trade, price=9999, volume=9)],
+    )
+    assert await get_trade(db_session, "FAKE.T001") == trade
+    assert len(await load_trades(db_session)) == 1

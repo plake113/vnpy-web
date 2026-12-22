@@ -148,6 +148,7 @@ docker compose up --build
 | `DATABASE_ECHO` | `false` | 是否打印 SQL |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
+| `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔 |
@@ -167,6 +168,58 @@ docker compose up --build
 | `VITE_API_BASE_URL` | `/api/v1` | API 基地址 |
 | `VITE_PROXY_TARGET` | `http://127.0.0.1:8000` | 开发代理目标 |
 | `VITE_API_DOCS_URL` | `http://localhost:8000/docs` | API 文档地址（前端可选用） |
+
+## 交易持久化失败处理
+
+交易控制事件（委托 / 成交 / 持仓 / 账户 / 合约 / 报价）由事件总线订阅者批量写入
+PostgreSQL。瞬时故障在原批次内有界重试（最多 3 次尝试、每次独立会话并回滚失败事务）；
+确定的数据错误按顺序二分隔离坏事件；提交调用抛错但结果未知时先读回核对，无法核对则
+不盲目重试。未提交或结果未知的事件写入与主库独立的本地失败文件（默认
+`data/trading_persistence_failures.json`，可用 `PERSISTENCE_FAILURE_FILE` 指定），
+整份原子替换、按事件标识去重。普通日志只输出脱敏摘要，不记录完整事件载荷。
+
+`flush()` / `stop()` 在存在未解决失败时抛出 `PersistenceError`（含事件顺序、主题、
+业务键、类别、尝试次数与是否已保留），队列排空不会吞掉错误；`stop()` 即使报告失败
+也会完成退订与后台任务清理。
+
+失败文件通过 `FailureStore` / `PersistenceService` 查看、重放与确认：
+
+```python
+import asyncio
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.events import EventBus
+from app.services.trading.persistence import PersistenceService
+
+service = PersistenceService(
+    EventBus(),
+    SessionLocal,
+    failure_path=get_settings().persistence_failure_file,
+)
+
+records = service.load_failures()          # 按原始事件顺序列出
+result = asyncio.run(service.replay_failures())
+print(result.replayed, result.manual_review, result.failed)
+
+# 人工核对某条记录后确认处理（从失败文件与未解决摘要中移除）
+asyncio.run(service.confirm_failure(records[0].failure_id))
+```
+
+处理约定：
+
+- **自动重放成功**：成交按 `trade_key` 核对与去重；快照在库中不存在则写入，
+  已存在且相同视为已生效；回放按原始顺序执行，本轮已写入的同键更早记录可被更高顺序
+  的记录覆盖。确认成功后记录从失败文件移除，`replay_failures().replayed` 列出。
+- **需要人工核对**：`manual_review` 表示快照业务键在库中已存在且值与失败记录不同，
+  无法证明失败记录比库内状态更新，禁止盲目覆盖。核对网关 / 源端最新状态后：
+  若库内已是最新，调用 `confirm_failure(failure_id)`；若失败记录应生效，按正常写路径
+  补写后确认。损坏或不支持的载荷也进入人工核对。
+- **重放失败**：`failed` 表示写库仍失败，记录保留且尝试次数递增，主库恢复后可再次重放。
+- **保留文件写入失败**：`PersistenceError` 中对应失败项 `preserved=False`（在 `stop()`
+  的错误里也可看到），日志记录“保留文件写入失败”，不会静默返回成功。请先修复磁盘 /
+  权限，再从数据源或事件来源重新获取该批事件并补写；进程退出前未落盘的载荷只在日志
+  摘要中保留定位信息（顺序、主题、业务键）。
 
 ## 历史数据导入
 
