@@ -4,9 +4,9 @@
 
     1m/ts_major/year=*/month=*/data.parquet          ts + 1 分钟
     1m/symbol_year/year=*/bucket=*/data.parquet      ts + 1 分钟
-    1m/_delta/date=*/part-*.parquet                  ts + 1 分钟
+    1m/_delta/date=*/*.parquet                       ts + 1 分钟（data 与旧 part）
     d/ts_major/data.parquet                          ts + 7 小时（交易日 15:00 上海 = 07:00 UTC）
-    d/_delta/date=*/part-*.parquet                   ts + 7 小时
+    d/_delta/date=*/*.parquet                        ts + 7 小时
 
 为什么按这个量：v1 的 1m 是数据源的结束时刻回退 1 分钟后的开始时刻，日线是 UTC 零点；
 策略契约要求 ``ts`` 是收盘时刻。改写是逐文件写 ``.tmp`` 后 ``os.replace``，中途失败时

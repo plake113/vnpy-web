@@ -189,7 +189,7 @@ cd backend
 python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \
     --symbol rb2410 --exchange XSGE --interval 1m
 
-# 2) 网络数据源：按区间同步（delta 按天幂等，重拉安全）
+# 2) 网络数据源：按区间同步（delta 按 key 幂等，重拉安全）
 python -m app.cli.market_history sync --source tushare \
     --symbols rb2410 --exchange XSGE --interval 1m --start 2025-01-01
 
@@ -205,10 +205,12 @@ python -m app.cli.market_history sync --source tushare \
   交易所本地 `15:00`（当前 A 股为 `07:00 UTC`）；
 - 适配器输出带时区的时间（默认 `Asia/Shanghai`），落盘统一转成 **UTC**（naive UTC 墙钟），
   delta 按收盘时刻的 UTC 日期分区；
-- **按天覆盖**：同一天重复导入会先删当天目录（行情不可变，重导即覆盖），
-  所以一个交易日应一次导完；分批导同一天的后半段会覆盖前半段；
+- **按 `(mic, symbol, ts)` 增量更新**：增量区按周期与 UTC 日期分区，同一分区内
+  upsert；同一天重导 / 局部补采只覆盖同名键（其他标的、其他分钟、其他 MIC 保持不变），
+  同一批内重复键以最后一条为准；写入先落临时文件、校验后原子替换分区文件，
+  替换成功后才清理旧版 `part-<uuid>.parquet`；
 - `sync` 不再有「按已入库水位续跑」：水位原来存在 PostgreSQL 概览查询里，行情链路离开 PG
-  后没有这个便宜入口；delta 按天幂等，重拉整段是安全的；
+  后没有这个便宜入口；delta 按 key 幂等，重拉整段是安全的；
 - Tick（`--kind tick`）落盘尚未实现，会明确报错，不会写进半成品结构；
 - 未走完的当日日线会被过滤，集合竞价会合并进开盘第一根（XT / 通达信）。
 
@@ -222,9 +224,9 @@ DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta�
 {MARKET_ROOT}（默认 D:/data/market，环境变量 MARKET_ROOT）
 ├── 1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线：带 mic 列，文件内按 (ts, symbol)
 ├── 1m/symbol_year/year=YYYY/bucket=XX/data.parquet # 分钟线第二份：文件内按 (symbol, ts)，桶键=代码前两位
-├── 1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区（导入写这里）
+├── 1m/_delta/date=YYYY-MM-DD/data.parquet        # 增量区（按 key upsert；兼容旧 part-<uuid>.parquet）
 ├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日收盘（上海 15:00 = 07:00 UTC）
-├── d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
+├── d/_delta/date=YYYY-MM-DD/data.parquet
 └── _meta/{schema.json, month=YYYY-MM.json, symbols.json} # 结构说明、行数与首末收盘时刻
 ```
 

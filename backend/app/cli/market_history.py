@@ -1,11 +1,11 @@
 """行情导入命令行：把数据源的数据写进行情库（Parquet + DuckDB）的 delta 区。
 
 为什么用 CLI 而不是 HTTP：历史回填是长任务，当前没有任务队列；
-CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（按天幂等），
+CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（增量按 key 幂等），
 也不需要为长任务在 API 进程里自造任务表。
 
 导入只写 ``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``；把 delta 并回
-``ts_major`` 是另一件事（``python scripts/merge_delta.py`` / 见 README）。
+``ts_major`` 是另一件事（``python -m app.cli.market_store merge`` / 见 README）。
 
 用法::
 
@@ -156,7 +156,7 @@ async def run_import_csv(
     print(
         f"导入完成：{result.instrument_key} "
         f"{result.interval.value if result.interval else 'tick'} "
-        f"{result.fetched} 条（写入 delta；同一天重导会覆盖当天）"
+        f"{result.fetched} 条（写入 delta；按 (mic, symbol, ts) 增量更新）"
     )
     return 0
 

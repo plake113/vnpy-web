@@ -4,20 +4,23 @@
 也不依赖 PostgreSQL；主数据缓存用测试的 SQLite 内存库验证。
 
 覆盖：``bars``（区间 / limit / 日线）、``cross_section``、``overview``（读 ``_meta``）、
-``append_delta`` 的按天幂等、``merge``（dry-run 与真实合并）。
+``append_delta`` 的分区按 key upsert、``merge``（dry-run 与真实合并）。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
+import duckdb
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData
+from app.services import market_store as market_store_module
 from app.services.market_store import MarketStore
 from tests.market_seed import (
     minute_row,
@@ -99,13 +102,22 @@ def delta_bars() -> list[BarData]:
     ]
 
 
-def _bar(minute: int, close: float) -> BarData:
+def _bar(
+    minute: int,
+    close: float,
+    *,
+    symbol: str = "600000",
+    exchange: Exchange = Exchange.XSHG,
+    interval: Interval = Interval.MINUTE,
+    day: int = 2,
+) -> BarData:
+    moment = day_close_utc(day) if interval is Interval.DAILY else utc(day, minute)
     return BarData(
         gateway_name="",
-        symbol="600000",
-        exchange=Exchange.XSHG,
-        datetime=utc(2, minute),
-        interval=Interval.MINUTE,
+        symbol=symbol,
+        exchange=exchange,
+        datetime=moment,
+        interval=interval,
         open_price=close,
         high_price=close,
         low_price=close,
@@ -119,8 +131,23 @@ def month_target(market_root: Path) -> Path:
     return market_root / "1m" / "ts_major" / "year=2024" / "month=01" / "data.parquet"
 
 
-def delta_parts(market_root: Path) -> list[Path]:
-    return sorted((market_root / "1m" / "_delta").rglob("part-*.parquet"))
+def delta_parts(market_root: Path, layout: str = "1m") -> list[Path]:
+    return sorted((market_root / layout / "_delta").rglob("*.parquet"))
+
+
+def read_delta_rows(market_root: Path, layout: str = "1m") -> list[tuple]:
+    """直接读 delta 区的 ``(mic, symbol, ts, close)``，验证合并前的增量内容。"""
+    files = delta_parts(market_root, layout)
+    if not files:
+        return []
+    conn = duckdb.connect()
+    try:
+        return conn.execute(
+            "SELECT mic, symbol, ts, close FROM read_parquet(?) ORDER BY mic, symbol, ts",
+            [[path.as_posix() for path in files]],
+        ).fetchall()
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------- bars
@@ -256,8 +283,9 @@ def test_append_delta_same_day_is_idempotent(store: MarketStore, market_root: Pa
     store.append_delta(delta_bars(), interval=Interval.MINUTE)
     store.append_delta(delta_bars(), interval=Interval.MINUTE)
 
-    # 同一天重导：先删当天目录，再写一个新的 part
+    # 同一天重导：一个规范分区文件，按 (mic, symbol, ts) 去重，不重复累加
     assert len(delta_parts(market_root)) == 1
+    assert len(read_delta_rows(market_root)) == 2
 
 
 def test_append_delta_empty_is_noop(store: MarketStore, market_root: Path) -> None:
@@ -342,6 +370,382 @@ def test_merge_daily_target(store: MarketStore, market_root: Path) -> None:
 def test_merge_rejects_bad_month(store: MarketStore) -> None:
     with pytest.raises(ValueError, match="YYYY-MM"):
         store.merge("2024-1")
+
+
+# ---------------------------------------------------------------------------- delta upsert / 并发
+
+
+def _write_legacy_part(dest: Path, rows: list[tuple[str, str, datetime, float]]) -> None:
+    """写旧版 ``part-*.parquet``（``mic, symbol, ts, close``），用于兼容性测试。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect()
+    try:
+        conn.execute(
+            "CREATE TEMP TABLE legacy (mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
+            " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT,"
+            " amount DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO legacy VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (mic, symbol, ts, close, close, close, close, 7, 70.0)
+                for mic, symbol, ts, close in rows
+            ],
+        )
+        conn.execute(
+            f"COPY (SELECT * FROM legacy ORDER BY ts, symbol)"
+            f" TO '{dest.as_posix()}' (FORMAT PARQUET)"
+        )
+    finally:
+        conn.close()
+
+
+def test_append_delta_keeps_other_symbols_until_merge(tmp_path: Path) -> None:
+    """同日逐标的写入不能删掉其他标的尚未合并的增量（三标的用例）。"""
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        for symbol, close in (("600000", 10.0), ("600001", 11.0), ("600002", 12.0)):
+            assert (
+                store.append_delta([_bar(31, close, symbol=symbol)], interval=Interval.MINUTE)
+                == 1
+            )
+
+        files = delta_parts(root)
+        assert len(files) == 1
+        assert read_delta_rows(root) == [
+            ("XSHG", "600000", moment(2, 31), 10.0),
+            ("XSHG", "600001", moment(2, 31), 11.0),
+            ("XSHG", "600002", moment(2, 31), 12.0),
+        ]
+
+        store.merge("2024-01")
+        bars = store.cross_section(utc(2, 31))
+        assert [bar.instrument_key for bar in bars] == [
+            "600000.XSHG",
+            "600001.XSHG",
+            "600002.XSHG",
+        ]
+    finally:
+        store.close()
+
+
+def test_append_delta_upserts_only_matching_keys(tmp_path: Path) -> None:
+    """局部补采 / 同键修订只覆盖命中的键，其余分钟保留；重复合并不增行。"""
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(31, 10.0), _bar(32, 11.0)], interval=Interval.MINUTE)
+        store.append_delta([_bar(32, 99.0), _bar(33, 12.0)], interval=Interval.MINUTE)
+
+        assert [
+            (row[2], row[3]) for row in read_delta_rows(root)
+        ] == [
+            (moment(2, 31), 10.0),
+            (moment(2, 32), 99.0),
+            (moment(2, 33), 12.0),
+        ]
+
+        store.merge("2024-01")
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
+        assert [bar.close_price for bar in bars] == [10.0, 99.0, 12.0]
+
+        # 重复合并幂等，结果不变也不多行
+        store.merge("2024-01")
+        assert store.count_bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3)) == 3
+    finally:
+        store.close()
+
+
+def test_append_delta_same_batch_duplicate_last_wins(tmp_path: Path) -> None:
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta(
+            [_bar(31, 10.0), _bar(32, 11.0), _bar(31, 20.0)],
+            interval=Interval.MINUTE,
+        )
+
+        assert [
+            (row[2], row[3]) for row in read_delta_rows(root)
+        ] == [(moment(2, 31), 20.0), (moment(2, 32), 11.0)]
+    finally:
+        store.close()
+
+
+def test_append_delta_keeps_same_symbol_across_mics(tmp_path: Path) -> None:
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(31, 10.0, exchange=Exchange.XSHG)], interval=Interval.MINUTE)
+        store.append_delta([_bar(31, 20.0, exchange=Exchange.XSHE)], interval=Interval.MINUTE)
+
+        assert len(read_delta_rows(root)) == 2
+        store.merge("2024-01")
+        bars = store.cross_section(utc(2, 31))
+        assert {bar.instrument_key for bar in bars} == {"600000.XSHG", "600000.XSHE"}
+        assert {bar.close_price for bar in bars} == {10.0, 20.0}
+    finally:
+        store.close()
+
+
+def test_append_delta_preserves_other_utc_days(tmp_path: Path) -> None:
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(31, 10.0, day=2)], interval=Interval.MINUTE)
+        store.append_delta([_bar(31, 11.0, day=3)], interval=Interval.MINUTE)
+
+        assert [path.parent.name for path in delta_parts(root)] == [
+            "date=2024-01-02",
+            "date=2024-01-03",
+        ]
+        store.merge("2024-01")
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(4))
+        assert [(bar.datetime, bar.close_price) for bar in bars] == [
+            (utc(2, 31), 10.0),
+            (utc(3, 31), 11.0),
+        ]
+    finally:
+        store.close()
+
+
+def test_append_delta_daily_preserves_other_symbols_and_revisions(tmp_path: Path) -> None:
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta(
+            [_bar(31, 10.0, symbol="600000", interval=Interval.DAILY)],
+            interval=Interval.DAILY,
+        )
+        store.append_delta(
+            [_bar(31, 20.0, symbol="600001", interval=Interval.DAILY)],
+            interval=Interval.DAILY,
+        )
+        assert len(read_delta_rows(root, "d")) == 2
+
+        store.append_delta(
+            [_bar(31, 25.0, symbol="600001", interval=Interval.DAILY)],
+            interval=Interval.DAILY,
+        )
+        assert [
+            (row[1], row[3]) for row in read_delta_rows(root, "d")
+        ] == [("600000", 10.0), ("600001", 25.0)]
+
+        store.merge("d")
+        bars = store.cross_section(day_close_utc(2), interval=Interval.DAILY)
+        assert [(bar.symbol, bar.close_price) for bar in bars] == [
+            ("600000", 10.0),
+            ("600001", 25.0),
+        ]
+    finally:
+        store.close()
+
+
+def test_append_delta_replace_failure_keeps_previous_partition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """原子替换失败：旧分区字节不变、不留临时文件，后续重试可正常覆盖。"""
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(31, 10.0), _bar(32, 11.0)], interval=Interval.MINUTE)
+        canonical = delta_parts(root)[0]
+        before = canonical.read_bytes()
+
+        def boom(src: object, dst: object) -> None:
+            raise OSError("模拟写入中断")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(market_store_module.os, "replace", boom)
+            with pytest.raises(OSError, match="模拟写入中断"):
+                store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+
+        assert canonical.read_bytes() == before
+        assert not list((root / "1m" / "_delta").rglob("*.tmp"))
+
+        store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+        assert [
+            (row[2], row[3]) for row in read_delta_rows(root)
+        ] == [(moment(2, 31), 99.0), (moment(2, 32), 11.0)]
+    finally:
+        store.close()
+
+
+def test_append_delta_validation_failure_discards_temp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "market"
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(31, 10.0)], interval=Interval.MINUTE)
+        canonical = delta_parts(root)[0]
+        before = canonical.read_bytes()
+
+        def boom(self: MarketStore, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("校验失败")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MarketStore, "_verify_partition_file", boom)
+            with pytest.raises(RuntimeError, match="校验失败"):
+                store.append_delta([_bar(31, 99.0)], interval=Interval.MINUTE)
+
+        assert canonical.read_bytes() == before
+        assert not list((root / "1m" / "_delta").rglob("*.tmp"))
+    finally:
+        store.close()
+
+
+def test_append_delta_migrates_legacy_parts(tmp_path: Path) -> None:
+    """旧 UUID part 参与归并，替换规范文件后清理旧 part。"""
+    root = tmp_path / "market"
+    day_dir = root / "1m" / "_delta" / "date=2024-01-02"
+    _write_legacy_part(
+        day_dir / "part-old-a.parquet",
+        [("XSHG", "600000", moment(2, 31), 10.0)],
+    )
+    _write_legacy_part(
+        day_dir / "part-old-b.parquet",
+        [("XSHG", "600001", moment(2, 31), 11.0)],
+    )
+    store = MarketStore(root)
+    try:
+        store.append_delta([_bar(32, 12.0)], interval=Interval.MINUTE)
+
+        files = delta_parts(root)
+        assert [path.name for path in files] == ["data.parquet"]
+        rows = read_delta_rows(root)
+        assert len(rows) == 3
+        assert {(row[1], row[2]) for row in rows} == {
+            ("600000", moment(2, 31)),
+            ("600000", moment(2, 32)),
+            ("600001", moment(2, 31)),
+        }
+        store.merge("2024-01")
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
+        assert [(bar.datetime, bar.close_price) for bar in bars] == [
+            (utc(2, 31), 10.0),
+            (utc(2, 32), 12.0),
+        ]
+        assert store.cross_section(utc(2, 31))[1].symbol == "600001"
+    finally:
+        store.close()
+
+
+def test_merge_legacy_parts_is_deterministic(tmp_path: Path) -> None:
+    """旧库多 part 同键冲突时，结果不受文件名与扫描顺序影响。"""
+
+    def build(name: str, first_file: str, second_file: str) -> list[tuple]:
+        root = tmp_path / name
+        day_dir = root / "1m" / "_delta" / "date=2024-01-02"
+        old_rows = [("XSHG", "600000", moment(2, 31), 10.0)]
+        new_rows = [
+            ("XSHG", "600000", moment(2, 31), 99.0),
+            ("XSHG", "600000", moment(2, 32), 11.0),
+        ]
+        _write_legacy_part(day_dir / first_file, old_rows)
+        _write_legacy_part(day_dir / second_file, new_rows)
+        store = MarketStore(root)
+        try:
+            store.merge("2024-01")
+            bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
+            return [(bar.datetime, bar.close_price) for bar in bars]
+        finally:
+            store.close()
+
+    first = build("a", "part-aaa.parquet", "part-bbb.parquet")
+    second = build("b", "part-000.parquet", "part-zzz.parquet")
+    assert first == second
+    assert first == [(utc(2, 31), 10.0), (utc(2, 32), 11.0)]
+
+
+def test_interrupted_temp_file_is_ignored_and_replaced(tmp_path: Path) -> None:
+    """上次中断残留的 ``*.tmp`` 不参与读取；下次写入清理后正常原子替换。"""
+    root = tmp_path / "market"
+    day_dir = root / "1m" / "_delta" / "date=2024-01-02"
+    _write_legacy_part(
+        day_dir / "data.parquet",
+        [("XSHG", "600000", moment(2, 31), 10.0)],
+    )
+    tmp = day_dir / "data.parquet.tmp"
+    tmp.write_bytes(b"interrupted")
+
+    store = MarketStore(root)
+    try:
+        store.merge("2024-01")
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
+        assert [(bar.datetime, bar.close_price) for bar in bars] == [(utc(2, 31), 10.0)]
+
+        store.append_delta([_bar(32, 11.0)], interval=Interval.MINUTE)
+        assert not tmp.exists()
+        assert [
+            (row[2], row[3]) for row in read_delta_rows(root)
+        ] == [(moment(2, 31), 10.0), (moment(2, 32), 11.0)]
+    finally:
+        store.close()
+
+
+def test_merge_ignores_legacy_parts_when_canonical_exists(tmp_path: Path) -> None:
+    """规范文件与旧 part 并存（例如崩溃后残留）时，只有规范文件生效。"""
+    root = tmp_path / "market"
+    day_dir = root / "1m" / "_delta" / "date=2024-01-02"
+    _write_legacy_part(
+        day_dir / "part-stale.parquet",
+        [("XSHG", "600000", moment(2, 31), 10.0)],
+    )
+    _write_legacy_part(
+        day_dir / "data.parquet",
+        [("XSHG", "600000", moment(2, 31), 99.0)],
+    )
+    store = MarketStore(root)
+    try:
+        report = store.merge("2024-01")
+        assert report.delta_rows == 1
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2), utc(3))
+        assert [(bar.datetime, bar.close_price) for bar in bars] == [(utc(2, 31), 99.0)]
+        assert not (day_dir / "part-stale.parquet").exists()
+    finally:
+        store.close()
+
+
+def test_concurrent_appends_and_merge_do_not_lose_rows(tmp_path: Path) -> None:
+    root = tmp_path / "market"
+
+    def writer(minutes: tuple[int, ...]) -> None:
+        store = MarketStore(root)
+        try:
+            for minute in minutes:
+                store.append_delta([_bar(minute, float(minute))], interval=Interval.MINUTE)
+        finally:
+            store.close()
+
+    def merger() -> None:
+        store = MarketStore(root)
+        try:
+            for _ in range(12):
+                store.merge("2024-01")
+        finally:
+            store.close()
+
+    batches = [(31, 32, 33, 34), (36, 37, 38, 39), (41, 42, 43, 44), (46, 47, 48, 49)]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(writer, batch) for batch in batches]
+        futures.append(pool.submit(merger))
+        for future in futures:
+            future.result()
+
+    store = MarketStore(root)
+    try:
+        store.merge("2024-01")
+        bars = store.bars("600000.XSHG", Interval.MINUTE, utc(2, 0), utc(2, 59))
+        assert [bar.datetime for bar in bars] == [
+            utc(2, minute) for minute in sorted(sum(batches, ()))
+        ]
+        assert store.count_bars("600000.XSHG", Interval.MINUTE, utc(2, 0), utc(2, 59)) == 16
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------- 主数据缓存

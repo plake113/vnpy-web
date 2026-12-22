@@ -1,6 +1,7 @@
 """行情库维护命令：把增量区（``_delta``）并回主存储。
 
-增量写入走 ``MarketStore.append_delta``（按天落盘、当天重导幂等），合并是**按月**的：
+增量写入走 ``MarketStore.append_delta``（按 UTC 日分区、分区内按 ``(mic, symbol, ts)``
+增量更新），合并是**按月**的：
 
 - ``--month YYYY-MM``：把 ``1m/_delta/date=YYYY-MM-*/`` 并回
   ``1m/ts_major/year=YYYY/month=MM/data.parquet``；

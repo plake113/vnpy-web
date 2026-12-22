@@ -33,7 +33,7 @@ def import_args(path: Path, exchange: str = "XSGE") -> list[str]:
 
 
 def delta_parts(market_root: Path) -> list[Path]:
-    return sorted((market_root / "1m" / "_delta").rglob("part-*.parquet"))
+    return sorted((market_root / "1m" / "_delta").rglob("*.parquet"))
 
 
 def test_parser_requires_file_for_import() -> None:

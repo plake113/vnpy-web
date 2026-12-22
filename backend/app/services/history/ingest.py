@@ -10,8 +10,9 @@
   :meth:`app.services.market_store.MarketStore.append_delta`。标的元数据（
   ``instruments``）不再由导入路径兜底登记——Parquet 的行自带 ``mic`` 与 ``symbol``，
   写行情不需要 ``instrument_id``；
-- **幂等按天**：同一天重复导入会先删当天目录（行情不可变，重导即覆盖），
-  所以一个交易日的 K 线应**一次导完**；分批导同一天的后半段会覆盖前半段；
+- **分区内按 key 更新**：增量区按周期与 UTC 日期分区，同一分区内按
+  ``(mic, symbol, ts)`` upsert——重导 / 局部补采只覆盖命中键，其他标的与分钟保留；
+  同一批内重复键以最后一条为准；
 - **DuckDB 调用在 service 层挪到线程**：``append_delta`` 是阻塞的，用
   ``asyncio.to_thread`` 包一层，不在事件循环里直接跑；
 - **Tick 暂未实现**：tick 的数据量比 K 线大一个量级、分区键也不同
@@ -137,8 +138,8 @@ class HistoryIngestService:
         """逐个合约同步；单个失败记录后继续，返回汇总报告。
 
         没有「按已入库水位续跑」：水位原来存在 PostgreSQL 的概览查询里，
-        行情链路离开 PostgreSQL 后不再有这个便宜入口；delta 写入按天幂等，
-        重拉整段是安全的，代价是向数据源多要一次。
+        行情链路离开 PostgreSQL 后不再有这个便宜入口；delta 按 ``(mic, symbol, ts)``
+        增量更新，重拉整段是安全的，代价是向数据源多要一次。
         """
         results: list[IngestResult] = []
         failures: list[tuple[str, str]] = []

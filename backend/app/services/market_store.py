@@ -9,9 +9,9 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 布局（``Settings.market_root``，默认 ``D:/data/market``）::
 
     {root}/1m/ts_major/year=YYYY/month=MM/data.parquet   # 分钟线，文件内按 (ts, symbol)
-    {root}/1m/_delta/date=YYYY-MM-DD/part-<uuid>.parquet # 增量区，待 merge 并回 ts_major
+    {root}/1m/_delta/date=YYYY-MM-DD/data.parquet        # 增量区，按 (mic, symbol, ts) 唯一定版
     {root}/d/ts_major/data.parquet                       # 日线单文件，ts 为交易日收盘时刻
-    {root}/d/_delta/date=YYYY-MM-DD/part-<uuid>.parquet
+    {root}/d/_delta/date=YYYY-MM-DD/data.parquet
     {root}/_meta/{schema.json, month=YYYY-MM.json}       # 数据集自带的行数 / 时间范围
 
 约定：
@@ -31,7 +31,11 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 - **mic 只在 Parquet 里**：``1m`` / ``d`` 都带 ``mic`` 列（ISO 10383），查询不 JOIN
   主数据表，跨交易所同名代码（``000001.XSHG`` / ``000001.XSHE``）也能区分；
 - **不缓存查询结果**：``MarketStore`` 只缓存证券主数据（``instruments``，万级以内），
-  行情按需读盘，避免 50 GB 数据集的内存驻留。
+  行情按需读盘，避免 50 GB 数据集的内存驻留；
+- **delta 分区内按 key upsert**：``append_delta`` 读取当日分区旧值 + 本批新行，按
+  ``(mic, symbol, ts)`` 去重（新行覆盖旧值、未涉及的键保留），写临时文件校验后原子替换
+  ``data.parquet``；旧版 ``part-<uuid>.parquet`` 仍可读，替换成功后清理，规范文件存在时
+  旧 part 不再生效。写入 / 合并用跨线程与跨进程写锁串行化。
 
 并发：DuckDB 的调用是**阻塞**的，本模块因此同步实现；service 层用
 ``asyncio.to_thread`` 包一层，不在事件循环里直接跑。连接本身不是线程安全的，
@@ -40,13 +44,12 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
-import shutil
 import tempfile
 import threading
-import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -91,8 +94,15 @@ _LAYOUTS: dict[Interval, str] = {
     Interval.DAILY: "d",
 }
 
-#: 合并时写临时文件的后缀；``*.parquet`` 的 glob 不会匹配到它。
+#: 合并 / 增量更新时写临时文件的后缀；``*.parquet`` 的 glob 不会匹配到它。
 _TMP_SUFFIX = ".parquet.tmp"
+
+#: 每个 UTC 日分区唯一的规范增量文件；旧版 ``part-<uuid>.parquet`` 仍兼容读取。
+_DELTA_PART_NAME = "data.parquet"
+
+#: 同一进程内按行情库根目录共享的写锁（不同 ``MarketStore`` 实例也互斥）。
+_ROOT_WRITE_LOCKS: dict[Path, threading.RLock] = {}
+_ROOT_WRITE_LOCKS_GUARD = threading.Lock()
 
 #: ``symbol_year`` 分桶布局的桶键长度（与 ``scripts/build_symbol_layout.py`` 一致）。
 _BUCKET_CHARS = 2
@@ -403,14 +413,17 @@ class MarketStore:
     # ------------------------------------------------------------------ 写：增量
 
     def append_delta(self, rows: Sequence[BarData], *, interval: Interval) -> int:
-        """把一批 K 线写进 ``_delta/{1m|d}/date=YYYY-MM-DD/``，返回写入行数。
+        """把一批 K 线按 ``(mic, symbol, ts)`` 增量写入 delta 区，返回本次提交的行数。
 
-        ``bar.datetime`` 必须是该 bar 的 aware **收盘时刻**。**按数据日期分区**：一批数据
-        可能跨天，按收盘时刻的 UTC 日期分组，每天一个目录、一个 part 文件。
-        **同一天重复导入先删当天目录**（幂等）：行情是不可变数据，重导同一天视为覆盖，
-        不做逐行去重。
+        ``bar.datetime`` 必须是该 bar 的 aware **收盘时刻**。按收盘时刻的 UTC 日期分区
+        （``_delta/date=YYYY-MM-DD/data.parquet``）：读取该分区已有数据与本批新行归并，
+        按 ``(mic, symbol, ts)`` 更新——新行覆盖同键旧值，未涉及的键（其他标的、其他分钟、
+        其他 MIC）原样保留；同一批内重复键以**最后一条**为准。
 
-        :returns: 写入文件的**总行数**（等于 ``len(rows)``）
+        「读取旧分区 → 归并 → 写临时文件 → 校验 → 原子替换」在跨线程 / 跨进程写锁内完成；
+        任一步失败都不会破坏已有分区，替换成功后才清理旧版 ``part-<uuid>.parquet``。
+
+        :returns: 本次成功提交的行数（等于 ``len(rows)``）
         :raises ValueError: 周期没有对应布局、K 线没带周期 / 周期不符、时间不是 aware
         """
         self._layout(interval)
@@ -426,97 +439,293 @@ class MarketStore:
             groups.setdefault(to_utc(bar.datetime).date(), []).append(bar)
 
         written = 0
-        for day, day_rows in sorted(groups.items()):
-            directory = self._delta_dir(interval) / f"date={day.isoformat()}"
-            if directory.exists():
-                shutil.rmtree(directory)
-            directory.mkdir(parents=True, exist_ok=True)
-            part = directory / f"part-{uuid.uuid4().hex}.parquet"
-            written += self._write_part(interval, day_rows, part)
+        with self._write_guard():
+            for day, day_rows in sorted(groups.items()):
+                self._upsert_delta_day(interval, day, day_rows)
+                written += len(day_rows)
 
         return written
+
+    def _upsert_delta_day(
+        self,
+        interval: Interval,
+        day: date,
+        rows: Sequence[BarData],
+    ) -> None:
+        """原子更新一个 UTC 日分区：旧值 + 新行按 ``(mic, symbol, ts)`` 去重。"""
+        directory = self._delta_dir(interval) / f"date={day.isoformat()}"
+        directory.mkdir(parents=True, exist_ok=True)
+        canonical = directory / _DELTA_PART_NAME
+        existing = self._delta_partition_files(directory)
+        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+        column_list = ", ".join(columns)
+        tmp = directory / f"{_DELTA_PART_NAME}.tmp"
+        if tmp.exists():
+            tmp.unlink()
+
+        try:
+            with self._lock, self._guard():
+                self._conn.execute(
+                    "CREATE OR REPLACE TEMP TABLE _delta_rows ("
+                    " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
+                    " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
+                    " volume BIGINT, amount DOUBLE, bar_count INTEGER, seq BIGINT)"
+                )
+                if interval is Interval.DAILY:
+                    records = [(*_to_record(bar), None, index) for index, bar in enumerate(rows)]
+                    insert_columns = (*columns, "seq")
+                else:
+                    records = [(*_to_record(bar), index) for index, bar in enumerate(rows)]
+                    insert_columns = (*columns, "seq")
+                placeholders = ", ".join("?" for _ in insert_columns)
+                self._conn.executemany(
+                    f"INSERT INTO _delta_rows ({', '.join(insert_columns)})"
+                    f" VALUES ({placeholders})",
+                    records,
+                )
+                self._conn.execute(
+                    "CREATE OR REPLACE TEMP VIEW _delta_new AS "
+                    f"SELECT {column_list} FROM ("
+                    f"  SELECT {column_list}, row_number() OVER ("
+                    "    PARTITION BY mic, symbol, ts ORDER BY seq DESC"
+                    "  ) AS _rn FROM _delta_rows"
+                    ") WHERE _rn = 1"
+                )
+                if existing:
+                    tiebreak = _delta_value_tiebreak(interval)
+                    self._conn.execute(
+                        "CREATE OR REPLACE TEMP VIEW _delta_old AS "
+                        f"SELECT {column_list} FROM ("
+                        f"  SELECT {column_list}, row_number() OVER ("
+                        f"    PARTITION BY mic, symbol, ts ORDER BY {tiebreak}"
+                        f"  ) AS _rn FROM {_parquet_list(existing)}"
+                        ") WHERE _rn = 1"
+                    )
+                    self._conn.execute(
+                        "CREATE OR REPLACE TEMP VIEW _delta_upsert AS "
+                        f"SELECT {column_list} FROM _delta_new"
+                        " UNION ALL "
+                        f"SELECT {column_list} FROM _delta_old o"
+                        " WHERE NOT EXISTS ("
+                        "   SELECT 1 FROM _delta_new n"
+                        "   WHERE n.mic = o.mic AND n.symbol = o.symbol AND n.ts = o.ts"
+                        " )"
+                    )
+                else:
+                    self._conn.execute(
+                        "CREATE OR REPLACE TEMP VIEW _delta_upsert AS "
+                        f"SELECT {column_list} FROM _delta_new"
+                    )
+                count_row = self._conn.execute(
+                    "SELECT count(*) FROM _delta_upsert"
+                ).fetchone()
+                expected_rows = int(count_row[0]) if count_row else 0
+                self._conn.execute(
+                    f"COPY (SELECT {column_list} FROM _delta_upsert ORDER BY ts, symbol)"
+                    f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+            self._verify_partition_file(tmp, expected_rows, day, columns)
+            os.replace(tmp, canonical)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+            try:
+                with self._lock:
+                    self._conn.execute("DROP VIEW IF EXISTS _delta_upsert")
+                    self._conn.execute("DROP VIEW IF EXISTS _delta_old")
+                    self._conn.execute("DROP VIEW IF EXISTS _delta_new")
+                    self._conn.execute("DROP TABLE IF EXISTS _delta_rows")
+            except Exception:  # noqa: BLE001 - 清理失败不能覆盖原始异常
+                logger.debug("清理 delta 临时对象失败", exc_info=True)
+
+        self._cleanup_legacy_parts(directory)
+
+    def _verify_partition_file(
+        self,
+        path: Path,
+        expected_rows: int,
+        day: date,
+        columns: Sequence[str],
+    ) -> None:
+        """原子替换前读回临时分区：列一致、键唯一且都落在该 UTC 日。"""
+        described = tuple(
+            row[0]
+            for row in self._query(
+                "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false)",
+                [str(path)],
+            )
+        )
+        if described != tuple(columns):
+            raise RuntimeError(
+                f"delta 分区校验失败：列不一致 {described!r} != {tuple(columns)!r}"
+            )
+
+        start = datetime(day.year, day.month, day.day)
+        end = start + timedelta(days=1)
+        row = self._query(
+            "SELECT"
+            " (SELECT count(*) FROM read_parquet(?)),"
+            " (SELECT count(*) FROM (SELECT mic, symbol, ts FROM read_parquet(?)"
+            "   GROUP BY mic, symbol, ts)),"
+            " (SELECT count(*) FROM read_parquet(?)"
+            "   WHERE mic IS NULL OR symbol IS NULL OR ts IS NULL"
+            "   OR ts < CAST(? AS TIMESTAMP) OR ts >= CAST(? AS TIMESTAMP))",
+            [str(path), str(path), str(path), start, end],
+        )[0]
+        total, distinct, bad = (int(value) for value in row)
+        if total != expected_rows or distinct != total or bad:
+            raise RuntimeError(
+                f"delta 分区校验失败：期望 {expected_rows} 行 / 键唯一且落在 {day}，"
+                f"实际 {total} 行（唯一键 {distinct}，越界/空键 {bad}）"
+            )
+
+    @staticmethod
+    def _delta_partition_files(directory: Path) -> list[Path]:
+        """一个 UTC 日分区的生效文件：规范 ``data.parquet`` 优先，否则读旧 UUID parts。"""
+        if not directory.is_dir():
+            return []
+        canonical = directory / _DELTA_PART_NAME
+        if canonical.is_file():
+            return [canonical]
+        return sorted(path for path in directory.glob("part-*.parquet") if path.is_file())
+
+    @staticmethod
+    def _cleanup_legacy_parts(directory: Path) -> None:
+        """规范文件已原子替换后清理旧版 UUID parts；失败只告警（旧 part 已被忽略）。"""
+        for path in sorted(directory.glob("part-*.parquet")):
+            try:
+                path.unlink()
+            except OSError as exc:  # pragma: no cover - 文件系统异常
+                logger.warning("清理旧 delta part 失败：%s（%s）", path, exc)
 
     # ------------------------------------------------------------------ 写：合并
 
     def merge(self, month: str, *, dry_run: bool = False) -> MergeReport:
         """把某个时间范围的 delta 并回 ``ts_major``，原子替换目标文件。
 
-        - ``month="YYYY-MM"``：合并 ``1m/_delta/date=YYYY-MM-*/part-*.parquet`` 到
+        - ``month="YYYY-MM"``：合并 ``1m/_delta/date=YYYY-MM-*/`` 到
           ``1m/ts_major/year=YYYY/month=MM/data.parquet``；
-        - ``month="d"``：合并 ``d/_delta`` 的全部 part 到 ``d/ts_major/data.parquet``。
+        - ``month="d"``：合并 ``d/_delta`` 的全部增量到 ``d/ts_major/data.parquet``。
 
+        每个日分区读取规范 ``data.parquet``（旧版多 part 仅在规范文件缺失时读取）。
         去重键是 ``(mic, symbol, ts)``（``ts`` 为 UTC 收盘时刻），delta 优先（新数据覆盖
-        旧值），输出按 ``(ts, symbol)`` 排序——与 ``ts_major`` 的布局约定一致。**先写 ``.tmp`` 再
+        旧值）；同源重复键按行情值做确定性择优，结果与文件名及扫描顺序无关。输出按
+        ``(ts, symbol)`` 排序——与 ``ts_major`` 的布局约定一致。**先写 ``.tmp`` 再
         ``os.replace``**，读者要么看到旧文件、要么看到新文件，不会看到半成品。
 
-        ``dry_run=True`` 只计算并返回 :class:`MergeReport`，不落盘。
+        ``dry_run=True`` 只计算并返回 :class:`MergeReport`，不落盘，也不改动布局状态。
 
         delta 文件合并后**保留**：合并是幂等的（去重键保证重跑结果一致），保留才能让
         「数据从哪来」可追溯；清理 delta 是另一件事，不在本方法职责内。
 
         :raises ValueError: ``month`` 格式非法
         """
-        interval, target, pattern = self._merge_target(month)
-        delta_files = tuple(sorted(self._delta_dir(interval).glob(pattern)))
-        delta_rows = self._count(delta_files) if delta_files else 0
+        interval, target = self._merge_target(month)
+        with self._write_guard():
+            delta_files = tuple(self._delta_files_for(interval, month))
+            delta_rows = self._count(delta_files) if delta_files else 0
 
-        if not delta_files:
-            return MergeReport(
-                month=month,
-                dry_run=dry_run,
-                target=target,
-                delta_files=(),
-                delta_rows=0,
-                merged_rows=self._count([target]) if target.is_file() else 0,
+            if not delta_files:
+                return MergeReport(
+                    month=month,
+                    dry_run=dry_run,
+                    target=target,
+                    delta_files=(),
+                    delta_rows=0,
+                    merged_rows=self._count([target]) if target.is_file() else 0,
+                )
+
+            select_sql = _merge_select(
+                interval,
+                target if target.is_file() else None,
+                delta_files,
             )
 
-        select_sql = _merge_select(
-            interval,
-            target if target.is_file() else None,
-            delta_files,
-        )
-
-        if dry_run:
-            with self._lock, self._guard(), self._merge_budget():
-                merged_rows = int(self._query(f"SELECT count(*) FROM ({select_sql})")[0][0])
-            return MergeReport(
-                month=month,
-                dry_run=True,
-                target=target,
-                delta_files=delta_files,
-                delta_rows=delta_rows,
-                merged_rows=merged_rows,
-            )
-
-        logger.info("合并行情 delta：%s → %s（%d 个 part）", month, target, len(delta_files))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + _TMP_SUFFIX)
-        if tmp.exists():
-            tmp.unlink()
-
-        columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
-        try:
-            with self._lock, self._guard(), self._merge_budget():
-                self._conn.execute(
-                    f"CREATE OR REPLACE TEMP VIEW _merge_source AS {select_sql}"
+            if dry_run:
+                with self._lock, self._guard(), self._merge_budget():
+                    merged_rows = int(
+                        self._query(f"SELECT count(*) FROM ({select_sql})")[0][0]
+                    )
+                return MergeReport(
+                    month=month,
+                    dry_run=True,
+                    target=target,
+                    delta_files=delta_files,
+                    delta_rows=delta_rows,
+                    merged_rows=merged_rows,
                 )
-                self._conn.execute(
-                    f"COPY (SELECT {columns} FROM _merge_source ORDER BY ts, symbol)"
-                    f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-                )
-            os.replace(tmp, target)
-        finally:
+
+            logger.info("合并行情 delta：%s → %s（%d 个文件）", month, target, len(delta_files))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + _TMP_SUFFIX)
             if tmp.exists():
                 tmp.unlink()
 
-        return MergeReport(
-            month=month,
-            dry_run=False,
-            target=target,
-            delta_files=delta_files,
-            delta_rows=delta_rows,
-            merged_rows=self._count([target]),
-        )
+            columns = ", ".join(
+                _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+            )
+            try:
+                with self._lock, self._guard(), self._merge_budget():
+                    self._conn.execute(
+                        f"CREATE OR REPLACE TEMP VIEW _merge_source AS {select_sql}"
+                    )
+                    self._conn.execute(
+                        f"COPY (SELECT {columns} FROM _merge_source ORDER BY ts, symbol)"
+                        f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
+                os.replace(tmp, target)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+
+            self._cleanup_legacy_delta(interval, month)
+
+            return MergeReport(
+                month=month,
+                dry_run=False,
+                target=target,
+                delta_files=delta_files,
+                delta_rows=delta_rows,
+                merged_rows=self._count([target]),
+            )
+
+    def _delta_files_for(self, interval: Interval, month: str) -> list[Path]:
+        """某个时间范围（月份或 ``d``）各日分区的生效增量文件。"""
+        delta_root = self._delta_dir(interval)
+        if not delta_root.is_dir():
+            return []
+        if month == "d":
+            directories = sorted(path for path in delta_root.glob("date=*") if path.is_dir())
+        else:
+            year, mm = _parse_month(month)
+            directories = sorted(
+                path for path in delta_root.glob(f"date={year}-{mm}-*") if path.is_dir()
+            )
+        files: list[Path] = []
+        for directory in directories:
+            files.extend(self._delta_partition_files(directory))
+        return files
+
+    def _cleanup_legacy_delta(self, interval: Interval, month: str) -> None:
+        """合并成功后清理已被规范文件取代的旧 UUID parts（不影响规范 delta 本身）。"""
+        delta_root = self._delta_dir(interval)
+        if not delta_root.is_dir():
+            return
+        if month == "d":
+            directories = delta_root.glob("date=*")
+        else:
+            year, mm = _parse_month(month)
+            directories = delta_root.glob(f"date={year}-{mm}-*")
+        for directory in directories:
+            if (directory / _DELTA_PART_NAME).is_file():
+                self._cleanup_legacy_parts(directory)
+
+    @contextmanager
+    def _write_guard(self) -> Iterator[None]:
+        """把增量写入与合并串行化（同进程多实例 + 跨进程）。"""
+        lock = _root_write_lock(self._root)
+        with lock, _interprocess_lock(self._root):
+            yield
 
     # ------------------------------------------------------------------ 内部：路径
 
@@ -581,13 +790,12 @@ class MarketStore:
                 files.append(str(path))
         return files
 
-    def _merge_target(self, month: str) -> tuple[Interval, Path, str]:
-        """``month`` → (周期, 目标文件, delta 目录的 date glob)。"""
+    def _merge_target(self, month: str) -> tuple[Interval, Path]:
+        """``month`` → (周期, 目标文件)。"""
         if month == "d":
             return (
                 Interval.DAILY,
                 self._ts_major_dir(Interval.DAILY) / "data.parquet",
-                "date=*/part-*.parquet",
             )
 
         year, mm = _parse_month(month)
@@ -597,39 +805,9 @@ class MarketStore:
             / f"month={mm}"
             / "data.parquet"
         )
-        return Interval.MINUTE, target, f"date={year}-{mm}-*/part-*.parquet"
+        return Interval.MINUTE, target
 
     # ------------------------------------------------------------------ 内部：写盘
-
-    def _write_part(self, interval: Interval, rows: Sequence[BarData], dest: Path) -> int:
-        """把同一天的 K 线写成一个 Parquet part；返回行数。"""
-        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
-        records = [_to_record(bar) for bar in rows]
-        if interval is Interval.DAILY:
-            # 日线多一列 bar_count（当日 1m 根数）：领域对象里没有，写 NULL 不编
-            records = [(*record, None) for record in records]
-
-        with self._lock, self._guard():
-            self._conn.execute(
-                "CREATE OR REPLACE TEMP TABLE _delta_rows ("
-                " mic VARCHAR, symbol VARCHAR, ts TIMESTAMP,"
-                " open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,"
-                " volume BIGINT, amount DOUBLE, bar_count INTEGER)"
-            )
-            placeholders = ", ".join("?" for _ in columns)
-            self._conn.executemany(
-                f"INSERT INTO _delta_rows ({', '.join(columns)}) VALUES ({placeholders})",
-                records,
-            )
-            self._conn.execute(
-                f"COPY (SELECT {', '.join(columns)} FROM _delta_rows ORDER BY ts, symbol)"
-                f" TO '{_sql_path(dest)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-            )
-            count_row = self._conn.execute("SELECT count(*) FROM _delta_rows").fetchone()
-            count = int(count_row[0]) if count_row else 0
-            self._conn.execute("DROP TABLE _delta_rows")
-
-        return count
 
     def _daily_overview(self) -> BarOverview | None:
         """日线的 ``month="d"`` 概览：用 Parquet 元数据算行数与时间范围。"""
@@ -723,6 +901,14 @@ async def _load_instruments(session: AsyncSession) -> list[InstrumentRecord]:
     return list(result.scalars().all())
 
 
+def _delta_value_tiebreak(interval: Interval) -> str:
+    """同源重复键的确定性择优顺序（与文件名 / 扫描顺序无关）。"""
+    values = "open, high, low, close, volume, amount"
+    if interval is Interval.DAILY:
+        return values + ", bar_count"
+    return values
+
+
 def _merge_select(
     interval: Interval,
     base: Path | None,
@@ -731,10 +917,12 @@ def _merge_select(
     """生成「delta 覆盖 base」的去重查询（不含 ORDER BY）。
 
     去重键是 ``(mic, symbol, ts)``；同一根 K 线同时出现在 base 与 delta 时取 delta
-    （``_src`` 大的赢）。这里把路径**内联**进 SQL：``CREATE VIEW ... AS`` 不接受参数绑定，
-    而路径全部来自本模块自己的目录遍历（非用户输入），转义后内联是安全的。
+    （``_src`` 大的赢）。同源重复键按行情值做确定性择优，避免结果随文件顺序变化。
+    这里把路径**内联**进 SQL：``CREATE VIEW ... AS`` 不接受参数绑定，而路径全部来自
+    本模块自己的目录遍历（非用户输入），转义后内联是安全的。
     """
     columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
+    tiebreak = _delta_value_tiebreak(interval)
     sources: list[str] = []
     if base is not None:
         sources.append(f"SELECT {columns}, 0 AS _src FROM {_parquet_list([base])}")
@@ -745,7 +933,9 @@ def _merge_select(
     return (
         f"SELECT {columns} FROM ("
         f"  SELECT {columns},"
-        "    row_number() OVER (PARTITION BY mic, symbol, ts ORDER BY _src DESC) AS _rn"
+        "    row_number() OVER ("
+        f"      PARTITION BY mic, symbol, ts ORDER BY _src DESC, {tiebreak}"
+        "    ) AS _rn"
         f"  FROM ({union})"
         ") WHERE _rn = 1"
     )
@@ -756,6 +946,49 @@ def _parquet_list(files: Sequence[Path]) -> str:
     if not files:
         raise ValueError("read_parquet 至少要有一个文件")
     return "read_parquet([" + ", ".join(f"'{_sql_path(path)}'" for path in files) + "])"
+
+
+def _root_write_lock(root: Path) -> threading.RLock:
+    """同一进程内按行情库根目录复用一把可重入写锁。"""
+    key = root.resolve()
+    with _ROOT_WRITE_LOCKS_GUARD:
+        lock = _ROOT_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ROOT_WRITE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _interprocess_lock(root: Path) -> Iterator[None]:
+    """跨进程写锁：锁文件放在系统临时目录，不污染行情库目录。"""
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()
+    lock_dir = Path(tempfile.gettempdir()) / "vnpy-market-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{digest}.lock"
+    with open(lock_path, "a+b") as handle:
+        if os.name == "nt":  # pragma: no cover - Windows 分支
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _row_to_bar(

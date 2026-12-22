@@ -1,4 +1,4 @@
-"""历史行情入库服务测试：契约校验、UTC 落盘与按天幂等。
+"""历史行情入库服务测试：契约校验、UTC 落盘与分区内增量 upsert。
 
 行情链路已离开 PostgreSQL：``ingest_bars`` 只写行情库的 delta 区
 （``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``），因此这里断言的是**文件**，
@@ -10,8 +10,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
+import duckdb
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -86,10 +88,12 @@ def make_request(
     start: datetime = datetime(2026, 11, 17, 9, 0, tzinfo=TZ),
     end: datetime | None = datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
     interval: Interval | None = Interval.MINUTE,
+    symbol: str = "rb2410",
+    exchange: Exchange = Exchange.XSGE,
 ) -> HistoryRequest:
     return HistoryRequest(
-        symbol="rb2410",
-        exchange=Exchange.XSGE,
+        symbol=symbol,
+        exchange=exchange,
         start=start,
         end=end,
         interval=interval,
@@ -97,7 +101,21 @@ def make_request(
 
 
 def delta_parts(market_root: Path, layout: str = "1m") -> list[Path]:
-    return sorted((market_root / layout / "_delta").rglob("part-*.parquet"))
+    return sorted((market_root / layout / "_delta").rglob("*.parquet"))
+
+
+def read_delta_rows(market_root: Path, layout: str = "1m") -> list[tuple[Any, ...]]:
+    files = delta_parts(market_root, layout)
+    if not files:
+        return []
+    conn = duckdb.connect()
+    try:
+        return conn.execute(
+            "SELECT mic, symbol, ts, close FROM read_parquet(?) ORDER BY mic, symbol, ts",
+            [[path.as_posix() for path in files]],
+        ).fetchall()
+    finally:
+        conn.close()
 
 
 async def test_ingest_writes_delta_and_keeps_utc(
@@ -131,11 +149,11 @@ async def test_ingest_writes_delta_and_keeps_utc(
     assert stored[0].volume == 10.0
 
 
-async def test_reingest_same_day_overwrites(
+async def test_reingest_same_day_upserts_without_duplicates(
     store: MarketStore,
     market_root: Path,
 ) -> None:
-    """同一天重导：先删当天目录，delta 里仍只有一个 part，合并后行数不翻倍。"""
+    """同一天重导：按 (mic, symbol, ts) 去重，delta 仍只有一个规范文件，合并后行数不翻倍。"""
     feed = StaticDataFeed([make_bar(31), make_bar(32)])
     service = HistoryIngestService(store)
 
@@ -143,6 +161,7 @@ async def test_reingest_same_day_overwrites(
     await service.ingest_bars(feed, make_request())
 
     assert len(delta_parts(market_root)) == 1
+    assert len(read_delta_rows(market_root)) == 2
 
     store.merge("2026-11")
     stored = store.bars(
@@ -285,3 +304,192 @@ async def test_sync_collects_failures_without_stopping(store: MarketStore) -> No
     assert len(report.failures) == 1
     assert report.failures[0][0] == "bad.XSGE"
     assert report.total_fetched == 1
+
+
+class PerSymbolFeed(DataFeed):
+    """按请求的 symbol 返回一根同一时刻的分钟线（不联网）。"""
+
+    datafeed_name = "STATIC"
+
+    def __init__(self) -> None:
+        self.requests: list[HistoryRequest] = []
+
+    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
+        self.requests.append(request)
+        close = 10.0 + float(int(request.symbol) % 100)
+        return [
+            BarData(
+                gateway_name="",
+                symbol=request.symbol,
+                exchange=request.exchange,
+                datetime=datetime(2024, 1, 2, 1, 31, tzinfo=UTC),
+                interval=None,
+                open_price=close,
+                high_price=close,
+                low_price=close,
+                close_price=close,
+                volume=10,
+            )
+        ]
+
+
+async def test_sync_same_day_multiple_symbols_all_kept(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    """同日逐标的同步：每个标的的增量都保留（合并前文件与合并后查询都齐全）。"""
+    feed = PerSymbolFeed()
+    service = HistoryIngestService(store)
+    requests = [
+        make_request(
+            symbol=symbol,
+            exchange=Exchange.XSHG,
+            start=datetime(2024, 1, 2, 1, 0, tzinfo=UTC),
+            end=datetime(2024, 1, 2, 2, 0, tzinfo=UTC),
+        )
+        for symbol in ("600000", "600001", "600002")
+    ]
+
+    report = await service.sync_bars(feed, requests)
+
+    assert [result.instrument_key for result in report.results] == [
+        "600000.XSHG",
+        "600001.XSHG",
+        "600002.XSHG",
+    ]
+    assert report.failures == []
+    assert report.total_fetched == 3
+
+    rows = read_delta_rows(market_root)
+    assert [(row[0], row[1], row[2]) for row in rows] == [
+        ("XSHG", "600000", datetime(2024, 1, 2, 1, 31)),
+        ("XSHG", "600001", datetime(2024, 1, 2, 1, 31)),
+        ("XSHG", "600002", datetime(2024, 1, 2, 1, 31)),
+    ]
+    assert len(delta_parts(market_root)) == 1
+
+    store.merge("2024-01")
+    bars = store.cross_section(datetime(2024, 1, 2, 1, 31, tzinfo=UTC))
+    assert [bar.instrument_key for bar in bars] == [
+        "600000.XSHG",
+        "600001.XSHG",
+        "600002.XSHG",
+    ]
+
+
+async def test_partial_refetch_upserts_only_matching_keys(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    """同日局部补采：修订同键、追加新键，未涉及的其他分钟保持不变。"""
+    service = HistoryIngestService(store)
+    await service.ingest_bars(StaticDataFeed([make_bar(31), make_bar(32)]), make_request())
+
+    revised = make_bar(32)
+    revised.close_price = 3600.0
+    result = await service.ingest_bars(
+        StaticDataFeed([revised, make_bar(33)]),
+        make_request(),
+    )
+
+    assert result.fetched == 2
+    assert [(row[2], row[3]) for row in read_delta_rows(market_root)] == [
+        (datetime(2026, 11, 17, 1, 31), 3500.5),
+        (datetime(2026, 11, 17, 1, 32), 3600.0),
+        (datetime(2026, 11, 17, 1, 33), 3500.5),
+    ]
+
+    store.merge("2026-11")
+    stored = store.bars(
+        "rb2410.XSGE",
+        Interval.MINUTE,
+        datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
+        datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
+    )
+    assert [bar.close_price for bar in stored] == [3500.5, 3600.0, 3500.5]
+
+
+async def test_sync_failure_leaves_other_symbols_intact(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    """上游失败的合约单独记录，已成功标的的 delta 完整保留且报告计数准确。"""
+
+    class PartiallyFailingFeed(DataFeed):
+        datafeed_name = "FAIL"
+
+        async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
+            if request.symbol == "bad":
+                raise RuntimeError("上游故障")
+            return [
+                BarData(
+                    gateway_name="",
+                    symbol=request.symbol,
+                    exchange=request.exchange,
+                    datetime=datetime(2024, 1, 2, 1, 31, tzinfo=UTC),
+                    interval=None,
+                    open_price=10,
+                    high_price=10,
+                    low_price=10,
+                    close_price=10,
+                    volume=1,
+                )
+            ]
+
+    requests = [
+        make_request(
+            symbol=symbol,
+            exchange=Exchange.XSHG,
+            start=datetime(2024, 1, 2, 1, 0, tzinfo=UTC),
+            end=datetime(2024, 1, 2, 2, 0, tzinfo=UTC),
+        )
+        for symbol in ("600000", "bad", "600001")
+    ]
+
+    report = await HistoryIngestService(store).sync_bars(PartiallyFailingFeed(), requests)
+
+    assert [result.instrument_key for result in report.results] == [
+        "600000.XSHG",
+        "600001.XSHG",
+    ]
+    assert [key for key, _message in report.failures] == ["bad.XSHG"]
+    assert report.total_fetched == 2
+    assert [(row[1], row[2]) for row in read_delta_rows(market_root)] == [
+        ("600000", datetime(2024, 1, 2, 1, 31)),
+        ("600001", datetime(2024, 1, 2, 1, 31)),
+    ]
+
+
+async def test_sync_append_failure_not_counted(
+    store: MarketStore,
+    market_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """写盘失败的请求计入 failures、不计入 fetched，其他标的照常写入。"""
+    original = store.append_delta
+
+    def flaky(rows: list[BarData], *, interval: Interval) -> int:
+        if rows and rows[0].symbol == "bad":
+            raise OSError("模拟写盘失败")
+        return original(rows, interval=interval)
+
+    monkeypatch.setattr(store, "append_delta", flaky)
+    requests = [
+        make_request(
+            symbol=symbol,
+            exchange=Exchange.XSHG,
+            start=datetime(2024, 1, 2, 1, 0, tzinfo=UTC),
+            end=datetime(2024, 1, 2, 2, 0, tzinfo=UTC),
+        )
+        for symbol in ("600000", "bad", "600001")
+    ]
+
+    report = await HistoryIngestService(store).sync_bars(PerSymbolFeed(), requests)
+
+    assert [result.instrument_key for result in report.results] == [
+        "600000.XSHG",
+        "600001.XSHG",
+    ]
+    assert [key for key, _message in report.failures] == ["bad.XSHG"]
+    assert report.total_fetched == 2
+    assert [row[1] for row in read_delta_rows(market_root)] == ["600000", "600001"]
