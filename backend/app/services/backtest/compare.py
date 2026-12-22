@@ -1,7 +1,7 @@
-"""已发布结果包的离线对比：输入差异与可比性判定（issue #78）。
+"""已发布结果包的离线对比：输入差异、可比性判定与核心指标差值（issue #78、#79）。
 
 本模块只读加载并校验两个已发布结果目录，复用 :func:`load_result_view` 的契约校验，
-不重跑策略、不访问行情库或数据库，也不修改结果包。当前只负责对比前置判定：
+不重跑策略、不访问行情库或数据库，也不修改结果包：
 
 - 逐项核对运行输入条件：标的、请求区间与实际会话、行情快照、复权模式、初始资金与
   币种、滚动观察窗口、无风险利率、交易规格、风险常量、可交易性、引擎与指标口径；
@@ -11,10 +11,15 @@
 - 条件不同或关键信息缺失时保留两侧原值并逐项给出原因，状态分别标为
   ``conditions_differ`` / ``insufficient_information``；运行标识、创建时间与目录名
   不同不影响可比性；
-- 旧 v1 / v2 结果包保持可读，缺失的生效策略参数等字段明确标为“当时未记录”并归入
-  信息不足，不推断、不回填。
+- 并列保留并展示六项核心指标（总收益率、最大资产回撤率、平仓交易数、胜率、盈亏比、
+  夏普比率）的两侧原值与单位；仅在 ``comparable`` 且两侧均有定义时计算 B 减 A：
+  总收益率 / 最大资产回撤率 / 胜率的差用百分点，平仓交易数用笔，盈亏比与夏普比率
+  用数值差，使用 :class:`~decimal.Decimal` 保持十进制精度；任一侧无定义或未记录时
+  差值留空并保留原因，真实零值正常参与计算；短样本标记按侧保留并展示；
+- 旧 v1 / v2 结果包保持可读，缺失的生效策略参数、指标或短样本标记等明确标为
+  “当时未记录”并归入信息不足，不推断、不回填。
 
-指标差值（#79）与首次执行事件差异（#80）在后续模块中基于同一对比结果扩展。
+首次执行事件差异（#80）在后续模块中基于同一对比结果扩展。
 """
 
 from __future__ import annotations
@@ -22,21 +27,39 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
+from app.services.backtest.encoding import canonical_decimal
+from app.services.backtest.metrics import SHORT_SAMPLE_KEY
 from app.services.backtest.view import ResultView, load_result_view
 
 __all__ = [
+    "COMPARED_METRICS",
     "COMPARISON_STATUS_COMPARABLE",
     "COMPARISON_STATUS_CONDITIONS_DIFFER",
     "COMPARISON_STATUS_INSUFFICIENT_INFORMATION",
     "CONDITION_FIELDS",
+    "DIFFERENCE_STATUS_COMPUTED",
+    "DIFFERENCE_STATUS_NOT_COMPARABLE",
+    "DIFFERENCE_STATUS_UNAVAILABLE",
+    "DIFFERENCE_UNIT_COUNT",
+    "DIFFERENCE_UNIT_NUMERIC",
+    "DIFFERENCE_UNIT_PERCENTAGE_POINT",
+    "METRIC_STATUS_DEFINED",
+    "METRIC_STATUS_MISSING",
+    "METRIC_STATUS_UNDEFINED",
     "BacktestComparison",
     "ComparisonIdentity",
     "ConditionFieldSpec",
     "FieldComparison",
+    "MetricComparison",
+    "MetricFieldSpec",
+    "MetricSide",
+    "MetricsComparison",
     "ParameterChange",
+    "ShortSampleInfo",
     "StrategyComparison",
     "compare_result_packages",
     "compare_result_views",
@@ -59,7 +82,125 @@ PARAMETER_STATUS_ADDED = "added"
 PARAMETER_STATUS_REMOVED = "removed"
 PARAMETER_STATUS_CHANGED = "changed"
 
+#: 单侧指标状态。
+METRIC_STATUS_DEFINED = "defined"
+METRIC_STATUS_UNDEFINED = "undefined"
+#: 结果包既没有该指标的值，也没有 unavailable 原因（旧包或手写包未记录）。
+METRIC_STATUS_MISSING = "missing"
+
+#: 差值状态。
+DIFFERENCE_STATUS_COMPUTED = "computed"
+#: 对比状态不是 comparable，按规则不计算差值。
+DIFFERENCE_STATUS_NOT_COMPARABLE = "not_comparable"
+#: 可比较但任一侧指标无定义或未记录，差值留空并保留原因。
+DIFFERENCE_STATUS_UNAVAILABLE = "unavailable"
+
+#: 差值单位：比例/收益率类指标换算为百分点，计数用笔，其余用原数值差。
+DIFFERENCE_UNIT_PERCENTAGE_POINT = "percentage_point"
+DIFFERENCE_UNIT_COUNT = "count"
+DIFFERENCE_UNIT_NUMERIC = "numeric"
+
+_ONE_HUNDRED = Decimal(100)
+_HIGH_PRECISION = 50
+
 _MISSING = object()
+
+
+@dataclass(frozen=True, slots=True)
+class MetricFieldSpec:
+    """一项核心对比指标在 ``metrics.json`` 中的键名、展示名与单位约定。"""
+
+    metric: str
+    label: str
+    value_unit: str
+    difference_unit: str
+
+
+#: 离线对比固定并列展示的六项核心指标（顺序稳定）。
+COMPARED_METRICS: tuple[MetricFieldSpec, ...] = (
+    MetricFieldSpec(
+        "nav_total_return",
+        "总收益率",
+        "return",
+        DIFFERENCE_UNIT_PERCENTAGE_POINT,
+    ),
+    MetricFieldSpec(
+        "max_asset_drawdown_pct",
+        "最大资产回撤率",
+        "ratio",
+        DIFFERENCE_UNIT_PERCENTAGE_POINT,
+    ),
+    MetricFieldSpec(
+        "trade_count",
+        "平仓交易数",
+        "count",
+        DIFFERENCE_UNIT_COUNT,
+    ),
+    MetricFieldSpec(
+        "win_rate",
+        "胜率",
+        "ratio",
+        DIFFERENCE_UNIT_PERCENTAGE_POINT,
+    ),
+    MetricFieldSpec(
+        "payoff_ratio",
+        "盈亏比",
+        "ratio",
+        DIFFERENCE_UNIT_NUMERIC,
+    ),
+    MetricFieldSpec(
+        "sharpe",
+        "夏普比率",
+        "ratio",
+        DIFFERENCE_UNIT_NUMERIC,
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MetricSide:
+    """单侧结果包中某项指标的原值状态与原因。"""
+
+    side: str
+    status: str
+    value: Any
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MetricComparison:
+    """一项核心指标在 A、B 两侧的原值、差值与原因。"""
+
+    metric: str
+    label: str
+    value_unit: str
+    difference_unit: str
+    a: MetricSide
+    b: MetricSide
+    difference: str | int | None
+    difference_status: str
+    difference_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ShortSampleInfo:
+    """单侧结果包的短样本标记（只读展示，不推断缺失内容）。"""
+
+    side: str
+    recorded: bool
+    is_short_sample: bool | None
+    elapsed_days: str | None
+    threshold_days: int | None
+    reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MetricsComparison:
+    """六项核心指标的并列对比结果与两侧短样本标记。"""
+
+    items: tuple[MetricComparison, ...]
+    base_short_sample: ShortSampleInfo
+    candidate_short_sample: ShortSampleInfo
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +368,7 @@ class ComparisonIdentity:
 
 @dataclass(frozen=True, slots=True)
 class BacktestComparison:
-    """两份已发布结果包的离线对比结果（输入差异与可比性）。"""
+    """两份已发布结果包的离线对比结果（输入差异、可比性与指标差值）。"""
 
     base: ResultView
     candidate: ResultView
@@ -237,6 +378,7 @@ class BacktestComparison:
     strategy: StrategyComparison
     status: str
     reasons: tuple[str, ...]
+    metrics: MetricsComparison
 
 
 def _lookup(manifest: Mapping[str, Any], path: Sequence[str]) -> Any:
@@ -418,6 +560,209 @@ def _identity(side: str, view: ResultView) -> ComparisonIdentity:
     )
 
 
+def _missing_metric_reason(view: ResultView, metric: str) -> str:
+    schema_version = view.manifest.get("schema_version")
+    if isinstance(schema_version, int) and not isinstance(schema_version, bool):
+        package = f"结果包（schema v{schema_version}）"
+    else:
+        package = "结果包"
+    return f"{package}未记录指标 {metric}，信息不足"
+
+
+def _parse_metric_decimal(metric: str, value: Any) -> Decimal:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"metrics.json 指标 {metric!r} 必须是规范十进制字符串：{value!r}"
+        )
+    try:
+        parsed = Decimal(value)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(
+            f"metrics.json 指标 {metric!r} 不是合法十进制数：{value!r}"
+        ) from exc
+    if not parsed.is_finite():
+        raise ValueError(
+            f"metrics.json 指标 {metric!r} 必须是有限十进制数：{value!r}"
+        )
+    return parsed
+
+
+def _validate_metric_value(spec: MetricFieldSpec, value: Any) -> None:
+    if spec.value_unit == "count":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"metrics.json 指标 {spec.metric!r} 必须是整数：{value!r}"
+            )
+        if value < 0:
+            raise ValueError(
+                f"metrics.json 指标 {spec.metric!r} 不能为负数：{value!r}"
+            )
+        return
+    _parse_metric_decimal(spec.metric, value)
+
+
+def _metric_side(
+    side: str,
+    view: ResultView,
+    spec: MetricFieldSpec,
+) -> MetricSide:
+    values = view.metrics.get("metrics")
+    unavailable = view.metrics.get("unavailable")
+    if not isinstance(values, Mapping) or not isinstance(unavailable, Mapping):
+        raise ValueError("metrics.json 缺少 metrics 或 unavailable 对象")
+    if spec.metric in values:
+        raw_value = values[spec.metric]
+        if raw_value is not None:
+            _validate_metric_value(spec, raw_value)
+            return MetricSide(
+                side=side,
+                status=METRIC_STATUS_DEFINED,
+                value=raw_value,
+                reason=None,
+            )
+        reason = unavailable.get(spec.metric)
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"metrics.json 指标 {spec.metric!r} 值为 null 但缺少无定义原因"
+            )
+        return MetricSide(
+            side=side,
+            status=METRIC_STATUS_UNDEFINED,
+            value=None,
+            reason=reason,
+        )
+    if spec.metric in unavailable:
+        reason = unavailable[spec.metric]
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(
+                f"metrics.json 指标 {spec.metric!r} 的无定义原因不能为空"
+            )
+        return MetricSide(
+            side=side,
+            status=METRIC_STATUS_UNDEFINED,
+            value=None,
+            reason=reason,
+        )
+    return MetricSide(
+        side=side,
+        status=METRIC_STATUS_MISSING,
+        value=None,
+        reason=_missing_metric_reason(view, spec.metric),
+    )
+
+
+def _metric_difference(
+    spec: MetricFieldSpec,
+    a: MetricSide,
+    b: MetricSide,
+    comparison_status: str,
+) -> tuple[str | int | None, str, str | None]:
+    if comparison_status != COMPARISON_STATUS_COMPARABLE:
+        if comparison_status == COMPARISON_STATUS_CONDITIONS_DIFFER:
+            reason = "运行条件不同，不计算 B−A 差值（见输入差异与可比性）"
+        else:
+            reason = "关键信息不足，不计算 B−A 差值（见输入差异与可比性）"
+        return None, DIFFERENCE_STATUS_NOT_COMPARABLE, reason
+    if (
+        a.status != METRIC_STATUS_DEFINED
+        or b.status != METRIC_STATUS_DEFINED
+    ):
+        reasons: list[str] = []
+        for side in (a, b):
+            if side.status == METRIC_STATUS_UNDEFINED:
+                reasons.append(f"{side.side} 无定义：{side.reason}")
+            elif side.status == METRIC_STATUS_MISSING:
+                reasons.append(f"{side.side} 当时未记录：{side.reason}")
+        return None, DIFFERENCE_STATUS_UNAVAILABLE, "；".join(reasons)
+    if spec.value_unit == "count":
+        a_count = a.value
+        b_count = b.value
+        assert isinstance(a_count, int) and isinstance(b_count, int)
+        return b_count - a_count, DIFFERENCE_STATUS_COMPUTED, None
+    a_decimal = _parse_metric_decimal(spec.metric, a.value)
+    b_decimal = _parse_metric_decimal(spec.metric, b.value)
+    with localcontext() as context:
+        context.prec = _HIGH_PRECISION
+        difference = b_decimal - a_decimal
+        if spec.difference_unit == DIFFERENCE_UNIT_PERCENTAGE_POINT:
+            difference *= _ONE_HUNDRED
+        difference_text = canonical_decimal(
+            difference, name="metric difference"
+        )
+    return (
+        difference_text,
+        DIFFERENCE_STATUS_COMPUTED,
+        None,
+    )
+
+
+def _short_sample_info(side: str, view: ResultView) -> ShortSampleInfo:
+    payload = view.metrics.get(SHORT_SAMPLE_KEY)
+    if payload is None:
+        return ShortSampleInfo(
+            side=side,
+            recorded=False,
+            is_short_sample=None,
+            elapsed_days=None,
+            threshold_days=None,
+            reason=None,
+        )
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"metrics.json 的 {SHORT_SAMPLE_KEY!r} 必须是对象")
+    is_short_sample = payload.get("is_short_sample")
+    elapsed_days = payload.get("elapsed_days")
+    threshold_days = payload.get("threshold_days")
+    reason = payload.get("reason")
+    if (
+        not isinstance(is_short_sample, bool)
+        or not isinstance(elapsed_days, str)
+        or isinstance(threshold_days, bool)
+        or not isinstance(threshold_days, int)
+        or not isinstance(reason, str)
+    ):
+        raise ValueError(f"metrics.json 的 {SHORT_SAMPLE_KEY!r} 结构不合法")
+    return ShortSampleInfo(
+        side=side,
+        recorded=True,
+        is_short_sample=is_short_sample,
+        elapsed_days=elapsed_days,
+        threshold_days=threshold_days,
+        reason=reason,
+    )
+
+
+def _compare_metrics(
+    base: ResultView,
+    candidate: ResultView,
+    comparison_status: str,
+) -> MetricsComparison:
+    items: list[MetricComparison] = []
+    for spec in COMPARED_METRICS:
+        a = _metric_side("A", base, spec)
+        b = _metric_side("B", candidate, spec)
+        difference, difference_status, difference_reason = _metric_difference(
+            spec, a, b, comparison_status
+        )
+        items.append(
+            MetricComparison(
+                metric=spec.metric,
+                label=spec.label,
+                value_unit=spec.value_unit,
+                difference_unit=spec.difference_unit,
+                a=a,
+                b=b,
+                difference=difference,
+                difference_status=difference_status,
+                difference_reason=difference_reason,
+            )
+        )
+    return MetricsComparison(
+        items=tuple(items),
+        base_short_sample=_short_sample_info("A", base),
+        candidate_short_sample=_short_sample_info("B", candidate),
+    )
+
+
 def compare_result_views(
     base: ResultView,
     candidate: ResultView,
@@ -560,6 +905,8 @@ def compare_result_views(
         ):
             reasons.append(item.reason)
 
+    metrics = _compare_metrics(base, candidate, status)
+
     return BacktestComparison(
         base=base,
         candidate=candidate,
@@ -569,6 +916,7 @@ def compare_result_views(
         strategy=strategy_comparison,
         status=status,
         reasons=tuple(reasons),
+        metrics=metrics,
     )
 
 

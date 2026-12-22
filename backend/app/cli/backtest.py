@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表与结果对比。
 
-涉及 issue #50、#51、#72、#73、#75、#78。
+涉及 issue #50、#51、#72、#73、#75、#78、#79。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -30,8 +30,11 @@
 
 ``compare`` 子命令按基准 A、候选 B 的顺序只读打开两个已发布结果目录，先通过只读
 契约校验，再逐项核对运行输入条件、单列策略标识 / 版本 / 生效参数变化并判定可比性
-与单参数对照；条件不同或关键信息缺失时保留两侧原值并逐项给出原因，不计算差值或
-判断优劣。它不访问行情库、不重跑策略，也不修改结果包。
+与单参数对照；随后并列展示六项核心指标的两侧原值、单位与短样本标记，仅在可比较且
+两侧均有定义时按 B 减 A 计算差值（总收益率 / 最大资产回撤率 / 胜率用百分点，平仓
+交易数用笔，盈亏比与夏普比率用数值差，保持十进制精度）；条件不同、关键信息缺失或
+指标无定义时保留原值与原因、差值留空，不判断优劣。它不访问行情库、不重跑策略，也
+不修改结果包。
 
 用法::
 
@@ -99,9 +102,15 @@ from app.services.backtest import (
     COMPARISON_STATUS_CONDITIONS_DIFFER,
     COMPARISON_STATUS_INSUFFICIENT_INFORMATION,
     DAILY_FILENAME,
+    DIFFERENCE_STATUS_COMPUTED,
+    DIFFERENCE_UNIT_COUNT,
+    DIFFERENCE_UNIT_NUMERIC,
+    DIFFERENCE_UNIT_PERCENTAGE_POINT,
     DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
     MANIFEST_FILENAME,
+    METRIC_STATUS_DEFINED,
+    METRIC_STATUS_MISSING,
     METRICS_FILENAME,
     MONTHLY_RETURN_UNITS,
     MONTHLY_RETURNS_KEY,
@@ -115,8 +124,11 @@ from app.services.backtest import (
     FieldComparison,
     InstrumentMetadata,
     InstrumentSpecPreset,
+    MetricsComparison,
+    MetricSide,
     ResultView,
     RunInput,
+    ShortSampleInfo,
     assemble_instrument_spec,
     build_result_package,
     compare_result_packages,
@@ -166,6 +178,20 @@ _FIELD_STATUS_LABELS: dict[str, str] = {
     "same": "一致",
     "different": "不同",
     "missing": "信息不足",
+}
+
+#: 核心指标原值单位的展示名。
+_METRIC_VALUE_UNIT_LABELS: dict[str, str] = {
+    "return": "收益率（小数形式）",
+    "ratio": "比率（小数形式）",
+    "count": "笔",
+}
+
+#: 指标差值单位的展示名。
+_DIFFERENCE_UNIT_LABELS: dict[str, str] = {
+    DIFFERENCE_UNIT_PERCENTAGE_POINT: "百分点",
+    DIFFERENCE_UNIT_COUNT: "笔",
+    DIFFERENCE_UNIT_NUMERIC: "数值差",
 }
 
 
@@ -330,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     compare = subparsers.add_parser(
         "compare",
-        help="离线对比两个已发布结果目录（基准 A、候选 B）的输入差异与可比性",
+        help="离线对比两个已发布结果目录（基准 A、候选 B）的输入差异、可比性与指标差值",
     )
     compare.add_argument(
         "base_directory",
@@ -1083,6 +1109,55 @@ def _print_comparison(comparison: BacktestComparison) -> None:
         "  单参数对照："
         + ("是" if comparison.strategy.single_parameter_control else "否")
     )
+
+    _print_metrics_comparison(comparison.metrics)
+
+
+def _format_metric_side(side: MetricSide) -> str:
+    if side.status == METRIC_STATUS_DEFINED:
+        return _format_compare_value(side.value)
+    if side.status == METRIC_STATUS_MISSING:
+        return f"当时未记录（原因：{side.reason}）"
+    return f"无定义（原因：{side.reason}）"
+
+
+def _format_short_sample(info: ShortSampleInfo) -> str:
+    if not info.recorded:
+        return "当时未记录"
+    flag = "是" if info.is_short_sample else "否"
+    return f"{flag}（{info.reason}）"
+
+
+def _print_metrics_comparison(metrics: MetricsComparison) -> None:
+    """打印六项核心指标的两侧原值、短样本标记与差值状态。"""
+    print("指标对比（基准 A，候选 B）：")
+    print(
+        "  短样本："
+        f"A={_format_short_sample(metrics.base_short_sample)}，"
+        f"B={_format_short_sample(metrics.candidate_short_sample)}"
+    )
+    for item in metrics.items:
+        value_unit = _METRIC_VALUE_UNIT_LABELS.get(
+            item.value_unit, item.value_unit
+        )
+        print(
+            f"  - {item.label}（{item.metric}，原值单位：{value_unit}）："
+            f"A={_format_metric_side(item.a)}，"
+            f"B={_format_metric_side(item.b)}"
+        )
+        if item.difference_status == DIFFERENCE_STATUS_COMPUTED:
+            difference_unit = _DIFFERENCE_UNIT_LABELS.get(
+                item.difference_unit, item.difference_unit
+            )
+            print(
+                f"    差值（B−A）={_format_compare_value(item.difference)}"
+                f"（单位：{difference_unit}）"
+            )
+        else:
+            print(
+                "    差值（B−A）：留空"
+                f"（原因：{item.difference_reason}）"
+            )
 
 
 def _print_result_view(view: ResultView) -> None:
