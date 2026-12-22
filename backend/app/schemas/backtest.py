@@ -1,13 +1,15 @@
-"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85 / #86）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85 / #86 / #87）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
-数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，以及逐日 / 持仓明细，
-不返回执行 / 交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持
-``null``，并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。
+数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，以及逐日 / 持仓 / 执行
+事件明细，不返回平仓交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段
+保持 ``null``，并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。
 列表项只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选
 条件（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。逐日
 净值与双曲线回撤明细（#85）按行保留原包字段与两条曲线各自的峰值 / 回撤，不重算；
-逐日持仓明细（#86）按会话与原始批次顺序保留 ``positions.jsonl`` 原记录字段。
+逐日持仓明细（#86）按会话与原始批次顺序保留 ``positions.jsonl`` 原记录字段；
+执行事件账本明细（#87）按 ``seq`` 升序保留 ``executions.jsonl`` 原记录字段，非成交
+事件缺失的成交字段保持 ``null``。
 """
 
 from __future__ import annotations
@@ -248,6 +250,44 @@ class BacktestPositionRecordRead(BaseModel):
     unrealized_pnl: str = Field(description="未实现盈亏（规范十进制字符串）")
     unamortized_open_fee: str = Field(
         description="未摊销开仓费（规范十进制字符串）"
+    )
+
+
+class BacktestExecutionRecordRead(BaseModel):
+    """执行事件账本的一条已发布记录（#87）。
+
+    字段与 ``executions.jsonl`` 原记录一一对应（不含每条记录的 ``schema`` /
+    ``schema_version`` 标记），十进制保持规范十进制字符串原样，不重新计算费用或
+    盈亏。``kind`` 为稳定事件类型码（``open`` / ``close`` / ``stop_loss`` /
+    ``stop_update`` / ``skipped`` / ``expired`` / ``ended`` / ``rejected``）；
+    非成交事件不适用的价格、数量、费用与已实现盈亏保持 ``null``，不补为零。
+    """
+
+    seq: int = Field(description="运行内执行账本序号（从 1 严格递增）")
+    session_ts: datetime = Field(description="事件所属交易日收盘时刻（带时区 UTC）")
+    kind: str = Field(
+        description="执行事件类型（开仓 / 平仓 / 止损 / 调止损 / 跳过 / 过期 / 结束 / 拒绝）"
+    )
+    reason: str | None = Field(
+        description="事件业务原因；成交事件可为 null"
+    )
+    instrument_key: str | None = Field(
+        description="标的复合键；事件不涉及标的时为 null"
+    )
+    lot_id: int | None = Field(
+        description="仓位批次标识；事件不涉及批次时为 null"
+    )
+    price: str | None = Field(
+        description="适用时的成交 / 止损价格（规范十进制字符串）；否则为 null"
+    )
+    qty: int | None = Field(
+        description="适用时的成交数量（正整数）；非成交事件为 null"
+    )
+    fee: str | None = Field(
+        description="适用时的费用（规范十进制字符串）；非成交事件为 null"
+    )
+    realized_pnl: str | None = Field(
+        description="适用时的已实现盈亏（规范十进制字符串）；非成交事件为 null"
     )
 
 

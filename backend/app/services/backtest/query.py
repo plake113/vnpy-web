@@ -1,4 +1,5 @@
-"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓明细查询（#82 / #83 / #84 / #85 / #86）。
+"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓 / 执行明细查询
+（#82 / #83 / #84 / #85 / #86 / #87）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -22,6 +23,9 @@
   峰值 / 回撤金额 / 回撤幅度与无定义原因，十进制原样返回、不重算收益或调整精度；
 - 持仓明细按会话时间升序、同一会话内保留 ``positions.jsonl`` 原始批次顺序分页返回
   原记录字段，逐个在场批次保留不合并，空仓日不生成记录；十进制原样返回、不重算；
+- 执行事件明细按 ``seq`` 严格升序分页返回 ``executions.jsonl`` 原记录字段，保留同
+  会话内执行次序与整批拒绝、跳过、过期、结束、调止损等非成交事件，缺省成交字段
+  保持 ``null``；十进制原样返回、不重算；
 - 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
 """
 
@@ -48,6 +52,7 @@ from app.schemas.backtest import (
     BacktestAttributionRead,
     BacktestDailyRecordRead,
     BacktestEngineRead,
+    BacktestExecutionRecordRead,
     BacktestInstrumentSpecRead,
     BacktestInstrumentSpecSourcesRead,
     BacktestMarketDataRead,
@@ -70,6 +75,7 @@ from app.services.backtest.metrics import SHORT_SAMPLE_KEY
 from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
     DAILY_FILENAME,
+    EXECUTION_FILENAME,
     MANIFEST_FILENAME,
     POSITION_FILENAME,
 )
@@ -101,6 +107,20 @@ _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 
 #: 计入成交笔数的执行事件类型（与 CLI 摘要口径一致）。
 _FILL_KINDS = frozenset({"open", "close", "stop_loss"})
+
+#: 结果包记录的完整执行事件类型集合（成交与非成交事件）。
+_EXECUTION_KINDS = frozenset(
+    {
+        "open",
+        "close",
+        "stop_loss",
+        "stop_update",
+        "skipped",
+        "expired",
+        "ended",
+        "rejected",
+    }
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1097,6 +1117,66 @@ def _build_position_records(
     return records
 
 
+def _build_execution_record(
+    row: Mapping[str, Any],
+    *,
+    name: str,
+) -> BacktestExecutionRecordRead:
+    """把一行已校验的 ``executions.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    kind = _require_str(row, "kind", name=name)
+    if kind not in _EXECUTION_KINDS:
+        raise ValueError(f"{name}.kind 不是受支持的执行事件类型：{kind!r}")
+    return BacktestExecutionRecordRead(
+        seq=_require_int(row, "seq", name=name, minimum=1),
+        session_ts=_parse_utc_datetime(
+            _require_str(row, "session_ts", name=name),
+            name=f"{name}.session_ts",
+        ),
+        kind=kind,
+        reason=_optional_str(row, "reason", name=name),
+        instrument_key=_optional_str(row, "instrument_key", name=name),
+        lot_id=_optional_int(row, "lot_id", name=name, minimum=1),
+        price=_optional_decimal(row, "price", name=name),
+        qty=_optional_int(row, "qty", name=name, minimum=1),
+        fee=_optional_decimal(row, "fee", name=name),
+        realized_pnl=_optional_decimal(row, "realized_pnl", name=name),
+    )
+
+
+def _build_execution_records(
+    view: ResultView,
+) -> list[BacktestExecutionRecordRead]:
+    """按文件顺序投影执行事件账本：``seq`` 严格递增、``session_ts`` 不倒退。
+
+    保留同一会话内的原始执行次序，不重排、不从记录推断未保存的信号，也不调整
+    十进制精度；非成交事件缺失的成交字段保持 ``None``。
+    """
+    records: list[BacktestExecutionRecordRead] = []
+    previous_seq: int | None = None
+    previous_session_ts: datetime | None = None
+    for index, row in enumerate(view.executions, start=1):
+        label = f"{EXECUTION_FILENAME} 第 {index} 条记录"
+        record = _build_execution_record(row, name=label)
+        if previous_seq is not None and record.seq <= previous_seq:
+            raise ValueError(
+                f"{label} 的 seq 必须严格递增："
+                f"{record.seq} <= {previous_seq}"
+            )
+        if (
+            previous_session_ts is not None
+            and record.session_ts < previous_session_ts
+        ):
+            raise ValueError(
+                f"{label} 的 session_ts 必须按会话时间非递减："
+                f"{record.session_ts.isoformat()} < "
+                f"{previous_session_ts.isoformat()}"
+            )
+        previous_seq = record.seq
+        previous_session_ts = record.session_ts
+        records.append(record)
+    return records
+
+
 def _matches_list_filters(
     item: BacktestResultListItemRead,
     *,
@@ -1496,6 +1576,40 @@ class BacktestResultQueryService:
             records[offset : offset + page_size] if offset < total else []
         )
         return Page[BacktestPositionRecordRead].create(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
+    def list_execution_records(
+        self,
+        run_id: str,
+        *,
+        page: int,
+        page_size: int,
+    ) -> Page[BacktestExecutionRecordRead]:
+        """按运行标识分页返回执行事件账本（``seq`` 升序、同会话保留执行次序）。
+
+        逐行内容直接取自结果包 ``executions.jsonl`` 并校验 ``seq`` 严格递增与
+        会话时间不倒退，不重排、不推断未保存信号、不重算或调整十进制精度，也
+        不修改任何结果文件。
+        """
+        root, directory, view, _ = self._load_located_package(run_id)
+        try:
+            records = _build_execution_records(view)
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc
+        total = len(records)
+        offset = (page - 1) * page_size
+        items = (
+            records[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestExecutionRecordRead].create(
             items=items,
             total=total,
             page=page,

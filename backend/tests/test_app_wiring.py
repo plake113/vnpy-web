@@ -35,6 +35,7 @@ def test_openapi_contains_market_and_trading_paths() -> None:
     assert "/api/v1/backtests/{run_id}" in paths
     assert "/api/v1/backtests/{run_id}/daily" in paths
     assert "/api/v1/backtests/{run_id}/positions" in paths
+    assert "/api/v1/backtests/{run_id}/executions" in paths
     assert "/api/v1/orders" in paths
     assert "/api/v1/orders/{order_key}" in paths
     for resource in ("trades", "positions", "accounts", "contracts", "quotes"):

@@ -1,4 +1,5 @@
-"""回测结果 API：只读查询已发布结果包的列表、详情、逐日与持仓明细（#82 / #83 / #84 / #85 / #86）。
+"""回测结果 API：只读查询已发布结果包的列表、详情与逐日 / 持仓 / 执行明细
+（#82 / #83 / #84 / #85 / #86 / #87）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
 契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
@@ -15,6 +16,7 @@ from fastapi import APIRouter, Path, Query
 from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
 from app.schemas.backtest import (
     BacktestDailyRecordRead,
+    BacktestExecutionRecordRead,
     BacktestPositionRecordRead,
     BacktestResultDetailRead,
     BacktestResultListFilters,
@@ -111,6 +113,31 @@ def list_backtest_positions(
 ) -> Page[BacktestPositionRecordRead]:
     """按会话时间升序分页返回各交易日收盘在场批次，同会话保留原始批次顺序。"""
     return service.list_position_records(
+        run_id,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+
+
+@router.get(
+    "/{run_id}/executions",
+    response_model=Page[BacktestExecutionRecordRead],
+    summary="按运行标识分页查询执行事件账本",
+)
+def list_backtest_executions(
+    service: BacktestResultQueryServiceDep,
+    pagination: PaginationDep,
+    run_id: Annotated[
+        str,
+        Path(
+            min_length=1,
+            max_length=256,
+            description="结果包运行标识（只读精确匹配，不接受文件路径）",
+        ),
+    ],
+) -> Page[BacktestExecutionRecordRead]:
+    """按账本序号升序分页返回执行事件，保留同会话执行次序与非成交事件原因。"""
+    return service.list_execution_records(
         run_id,
         page=pagination.page,
         page_size=pagination.page_size,
