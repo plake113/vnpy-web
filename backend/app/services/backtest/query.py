@@ -1,4 +1,4 @@
-"""已发布回测结果包的只读发现与单次详情查询（issue #82）。
+"""已发布回测结果包的只读发现、列表与单次详情查询（issue #82 / #83）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -6,6 +6,9 @@
 - 根目录未配置、不存在、不是目录或不可读取时返回 503，且不暴露本机绝对路径；
 - 只扫描根目录的直接子目录，隐藏临时目录（点号开头）、符号链接与越出根目录的目录
   一律不可见；运行标识仅作为 manifest 的匹配键，绝不拼接进文件系统路径；
+- 列表按创建时间降序、同时间按运行标识升序返回有效结果摘要，沿用统一 ``Page``
+  分页；损坏、schema 版本不支持与运行标识冲突的结果被隔离并在服务日志按请求标识
+  记录原因，不计入总数、不泄露路径；
 - 按运行标识精确匹配 ``manifest.json`` 的 ``run_id``，找不到返回 404；同一标识命中
   多个可见结果包时返回 409 并拒绝任意选取；
 - 已定位但包内文件符号链接、越界、缺失、损坏、版本不一致返回可区分的 409 原因；
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -30,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
+from app.core.logging import get_request_id
 from app.schemas.backtest import (
     BacktestActualSessionsRead,
     BacktestAssumptionsRead,
@@ -42,14 +47,22 @@ from app.schemas.backtest import (
     BacktestPriceAdjustmentRead,
     BacktestRequestedDateRangeRead,
     BacktestResultDetailRead,
+    BacktestResultListItemRead,
+    BacktestResultSummaryRead,
     BacktestRiskConstantsRead,
     BacktestRoundingRead,
     BacktestShortSampleRead,
+    BacktestStrategyIdentityRead,
     BacktestStrategyRead,
     BacktestTradabilityRead,
 )
+from app.schemas.common import Page
 from app.services.backtest.metrics import SHORT_SAMPLE_KEY
-from app.services.backtest.package import ARTIFACT_FILENAMES, MANIFEST_FILENAME
+from app.services.backtest.package import (
+    ARTIFACT_FILENAMES,
+    DAILY_FILENAME,
+    MANIFEST_FILENAME,
+)
 from app.services.backtest.view import (
     SUPPORTED_RESULT_SCHEMA_VERSIONS,
     ResultView,
@@ -75,6 +88,11 @@ BACKTEST_RESULT_CORRUPT = "BACKTEST_RESULT_CORRUPT"
 BACKTEST_RESULT_SCHEMA_UNSUPPORTED = "BACKTEST_RESULT_SCHEMA_UNSUPPORTED"
 
 _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+
+#: 计入成交笔数的执行事件类型（与 CLI 摘要口径一致）。
+_FILL_KINDS = frozenset({"open", "close", "stop_loss"})
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +151,29 @@ def _unsupported_error(schema_version: int | None) -> ConflictError:
         f"{message}（当前仅支持 {supported}）",
         code=BACKTEST_RESULT_SCHEMA_UNSUPPORTED,
         details=details,
+    )
+
+
+def _log_skipped_result(root: Path, directory: Path, reason: str) -> None:
+    """记录被列表隔离的结果目录；日志带请求标识，原因中的路径已脱敏。"""
+    safe_reason = _redact_paths(reason.strip() or "未知原因", root, directory)
+    logger.warning(
+        "跳过不可用的回测结果目录 %s：%s",
+        directory.name,
+        safe_reason,
+        extra={"request_id": get_request_id()},
+    )
+
+
+def _log_duplicate_run_id(run_id: str, directories: list[Path]) -> None:
+    """记录运行标识冲突；不选取其中任意一份，也不在日志写绝对路径。"""
+    names = ", ".join(sorted(directory.name for directory in directories))
+    logger.warning(
+        "跳过运行标识冲突的回测结果 run_id=%s：%d 个可见结果目录（%s）",
+        run_id,
+        len(directories),
+        names,
+        extra={"request_id": get_request_id()},
     )
 
 
@@ -834,6 +875,43 @@ def _build_detail(
     return result
 
 
+def _build_list_item(
+    view: ResultView,
+    *,
+    detail: BacktestResultDetailRead,
+) -> BacktestResultListItemRead:
+    """从已校验结果视图与详情投影出列表项；摘要只读落盘记录，不重算。"""
+    if not view.daily:
+        raise ValueError("结果文件 daily.jsonl 为空，无法给出期末净值摘要")
+    final_nav = _require_decimal(
+        view.daily[-1],
+        "nav",
+        name=f"{DAILY_FILENAME} 最后一行",
+    )
+    fill_count = sum(
+        1 for event in view.executions if event.get("kind") in _FILL_KINDS
+    )
+    return BacktestResultListItemRead(
+        run_id=detail.run_id,
+        created_at=detail.created_at,
+        schema_version=detail.schema_version,
+        formula_version=detail.formula_version,
+        strategy=BacktestStrategyIdentityRead(
+            id=detail.strategy.id,
+            version=detail.strategy.version,
+        ),
+        instrument_key=detail.instrument_key,
+        requested_date_range=detail.requested_date_range,
+        actual_sessions=detail.actual_sessions,
+        summary=BacktestResultSummaryRead(
+            initial_capital=detail.initial_capital,
+            final_nav=final_nav,
+            closed_trade_count=len(view.trades),
+            fill_count=fill_count,
+        ),
+    )
+
+
 class BacktestResultQueryService:
     """结果根目录上的只读发现与单次详情查询服务。"""
 
@@ -949,6 +1027,126 @@ class BacktestResultQueryService:
                 details={"candidate_count": len(candidates)},
             )
         return candidates[0]
+
+    def list_results(
+        self, *, page: int, page_size: int
+    ) -> Page[BacktestResultListItemRead]:
+        """分页返回全部有效已发布结果摘要，按创建时间降序 / 运行标识升序。"""
+        root = self._available_root()
+        entries = self._valid_list_items(root)
+        # 两次稳定排序：先按运行标识升序，再按创建时间降序，确保同时间按标识升序。
+        entries.sort(key=lambda item: item.run_id)
+        entries.sort(key=lambda item: item.created_at, reverse=True)
+        total = len(entries)
+        offset = (page - 1) * page_size
+        items = (
+            entries[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestResultListItemRead].create(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
+    def _valid_list_items(
+        self, root: Path
+    ) -> list[BacktestResultListItemRead]:
+        """收集有效结果；隔离损坏、未知版本与标识冲突的目录并记录日志。"""
+        grouped: dict[str, list[tuple[Path, Mapping[str, Any]]]] = {}
+        unidentified: list[Path] = []
+        for directory in self._visible_directories(root):
+            payload = _peek_manifest(directory)
+            if payload is not None:
+                manifest_run_id = payload.get("run_id")
+                if isinstance(manifest_run_id, str) and manifest_run_id.strip():
+                    grouped.setdefault(manifest_run_id, []).append(
+                        (directory, payload)
+                    )
+                    continue
+            unidentified.append(directory)
+
+        conflicts: dict[str, list[Path]] = {}
+        matched_unidentified: set[Path] = set()
+        for run_id, group in grouped.items():
+            directories = [directory for directory, _ in group]
+            if len(directories) > 1:
+                conflicts[run_id] = list(directories)
+            for directory in unidentified:
+                if _directory_name_matches_run_id(directory.name, run_id):
+                    conflicts.setdefault(run_id, list(directories)).append(
+                        directory
+                    )
+                    matched_unidentified.add(directory)
+        for run_id in sorted(conflicts):
+            _log_duplicate_run_id(run_id, conflicts[run_id])
+        for directory in unidentified:
+            if directory in matched_unidentified:
+                continue
+            _log_skipped_result(
+                root,
+                directory,
+                "manifest.json 无法读取或缺少有效运行标识",
+            )
+
+        items: list[BacktestResultListItemRead] = []
+        for run_id in sorted(grouped):
+            if run_id in conflicts:
+                continue
+            directory, manifest = grouped[run_id][0]
+            item = self._load_list_item(
+                root,
+                run_id=run_id,
+                directory=directory,
+                manifest=manifest,
+            )
+            if item is not None:
+                items.append(item)
+        return items
+
+    def _load_list_item(
+        self,
+        root: Path,
+        *,
+        run_id: str,
+        directory: Path,
+        manifest: Mapping[str, Any],
+    ) -> BacktestResultListItemRead | None:
+        schema_version = manifest.get("schema_version")
+        if isinstance(schema_version, bool) or not isinstance(
+            schema_version, int
+        ):
+            _log_skipped_result(
+                root, directory, "manifest.json 的 schema_version 非法"
+            )
+            return None
+        if schema_version not in SUPPORTED_RESULT_SCHEMA_VERSIONS:
+            _log_skipped_result(
+                root,
+                directory,
+                f"结果包 schema 版本 {schema_version} 不受支持",
+            )
+            return None
+        try:
+            _validate_safe_package_directory(directory, root)
+            view = load_result_view(directory)
+            detail = _build_detail(view, expected_run_id=run_id)
+            return _build_list_item(view, detail=detail)
+        except UnsupportedResultSchemaVersionError as exc:
+            _log_skipped_result(
+                root,
+                directory,
+                f"结果包 schema 版本 {exc.schema_version} 不受支持",
+            )
+            return None
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            OSError,
+            ValueError,
+        ) as exc:
+            _log_skipped_result(root, directory, str(exc))
+            return None
 
     def get_result_detail(self, run_id: str) -> BacktestResultDetailRead:
         """按运行标识只读返回一个已发布回测结果包的详情。"""

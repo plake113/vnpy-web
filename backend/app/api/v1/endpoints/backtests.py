@@ -1,4 +1,4 @@
-"""回测结果 API：按运行标识只读查询已发布结果包详情（issue #82）。
+"""回测结果 API：只读查询已发布结果包的列表与单次详情（issue #82 / #83）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
 契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
@@ -11,10 +11,30 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path
 
-from app.api.deps import BacktestResultQueryServiceDep
-from app.schemas.backtest import BacktestResultDetailRead
+from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
+from app.schemas.backtest import (
+    BacktestResultDetailRead,
+    BacktestResultListItemRead,
+)
+from app.schemas.common import Page
 
 router = APIRouter()
+
+
+@router.get(
+    "",
+    response_model=Page[BacktestResultListItemRead],
+    summary="分页查询已发布回测结果列表",
+)
+def list_backtest_results(
+    service: BacktestResultQueryServiceDep,
+    pagination: PaginationDep,
+) -> Page[BacktestResultListItemRead]:
+    """按创建时间降序、同时间按运行标识升序分页返回有效结果摘要。"""
+    return service.list_results(
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
 
 
 @router.get(

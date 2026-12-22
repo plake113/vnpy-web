@@ -61,7 +61,8 @@ class Settings(BaseSettings):
 
     #: 回测结果根目录（只读查询已发布的结果包；不配置时相关 API 返回 503）。
     #: 运行 ``python -m app.cli.backtest run --output-root`` 时结果发布到该根目录的
-    #: 直接子目录；API 不按路径查找，只按运行标识发现，且不写回结果包。
+    #: 直接子目录；列表 / 详情 API 只按 manifest 运行标识发现，不按客户端路径查找，
+    #: 且不写回结果包。
     backtest_result_root: Path | None = None
 
     #: 交易事件持久化失败记录文件（与主库独立的本地 JSON，主库不可用时仍可写）。

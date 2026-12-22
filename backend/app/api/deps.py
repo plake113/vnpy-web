@@ -150,7 +150,7 @@ MarketDataServiceDep = Annotated[
 def get_backtest_result_query_service(
     settings: SettingsDep,
 ) -> BacktestResultQueryService:
-    """按配置的结果根目录构造只读结果查询服务；未配置时由 service 返回 503。"""
+    """按配置的结果根目录构造只读结果查询服务（列表 / 详情共用）；未配置时返回 503。"""
     return BacktestResultQueryService(settings.backtest_result_root)
 
 

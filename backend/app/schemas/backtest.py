@@ -1,9 +1,10 @@
-"""回测结果只读查询 API 的响应契约（issue #82）。
+"""回测结果只读查询 API 的响应契约（issue #82 / #83）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
 数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，不返回逐日 / 持仓 /
 执行 / 交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持 ``null``，
-并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。
+并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。列表项
+只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。
 """
 
 from __future__ import annotations
@@ -19,6 +20,27 @@ class BacktestEngineRead(BaseModel):
 
     id: str
     version: str
+
+
+class BacktestStrategyIdentityRead(BaseModel):
+    """结果列表项中的策略标识与版本（生效参数见单次详情）。"""
+
+    id: str
+    version: str
+
+
+class BacktestResultSummaryRead(BaseModel):
+    """列表项的结果摘要（与 CLI run / show 摘要同源，不做重算）。
+
+    初始资金取自 manifest，期末净值取自已校验的最后一根逐日记录，
+    平仓交易数取 trades.jsonl 行数，成交笔数取执行账本中 open / close /
+    stop_loss 事件数。
+    """
+
+    initial_capital: str = Field(description="初始资金（规范十进制字符串）")
+    final_nav: str = Field(description="期末盯市净值（规范十进制字符串）")
+    closed_trade_count: int = Field(description="平仓交易笔数")
+    fill_count: int = Field(description="成交笔数（开仓 / 平仓 / 保护性止损）")
 
 
 class BacktestStrategyRead(BaseModel):
@@ -56,6 +78,20 @@ class BacktestActualSessionsRead(BaseModel):
     first_session: datetime
     last_session: datetime
     session_count: int
+
+
+class BacktestResultListItemRead(BaseModel):
+    """历史回测列表中的一条已发布运行摘要。"""
+
+    run_id: str
+    created_at: datetime = Field(description="结果包创建时间（UTC）")
+    schema_version: int
+    formula_version: str
+    strategy: BacktestStrategyIdentityRead
+    instrument_key: str
+    requested_date_range: BacktestRequestedDateRangeRead
+    actual_sessions: BacktestActualSessionsRead
+    summary: BacktestResultSummaryRead
 
 
 class BacktestInstrumentSpecSourcesRead(BaseModel):
