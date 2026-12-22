@@ -1,4 +1,6 @@
-"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72、#73、#75）。
+"""回测命令行：真实日线运行、只读结果查看、离线策略列表与结果对比。
+
+涉及 issue #50、#51、#72、#73、#75、#78。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -26,6 +28,11 @@
 ``strategies`` 子命令离线列出本地显式登记的策略、版本、用途、适用周期、最小滚动
 观察窗口与参数声明；不访问数据库或行情库，不执行策略，也不产生任何回测结果。
 
+``compare`` 子命令按基准 A、候选 B 的顺序只读打开两个已发布结果目录，先通过只读
+契约校验，再逐项核对运行输入条件、单列策略标识 / 版本 / 生效参数变化并判定可比性
+与单参数对照；条件不同或关键信息缺失时保留两侧原值并逐项给出原因，不计算差值或
+判断优劣。它不访问行情库、不重跑策略，也不修改结果包。
+
 用法::
 
     cd backend
@@ -44,6 +51,8 @@
     python -m app.cli.backtest show '<result_directory>'
 
     python -m app.cli.backtest strategies
+
+    python -m app.cli.backtest compare '<base_result_directory>' '<candidate_result_directory>'
 
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
@@ -86,6 +95,9 @@ from app.domain.strategy_registry import (
     validate_strategy_parameters,
 )
 from app.services.backtest import (
+    COMPARISON_STATUS_COMPARABLE,
+    COMPARISON_STATUS_CONDITIONS_DIFFER,
+    COMPARISON_STATUS_INSUFFICIENT_INFORMATION,
     DAILY_FILENAME,
     DRAWDOWN_DETAILS_KEY,
     EXECUTION_FILENAME,
@@ -99,12 +111,15 @@ from app.services.backtest import (
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHORT_SAMPLE_KEY,
     TRADE_FILENAME,
+    BacktestComparison,
+    FieldComparison,
     InstrumentMetadata,
     InstrumentSpecPreset,
     ResultView,
     RunInput,
     assemble_instrument_spec,
     build_result_package,
+    compare_result_packages,
     load_instrument_metadata,
     load_result_view,
     publish_result_package,
@@ -114,6 +129,7 @@ from app.services.market_store import MarketStore
 
 __all__ = [
     "build_parser",
+    "compare_result_command",
     "list_strategies_command",
     "main",
     "run_backtest_command",
@@ -136,6 +152,20 @@ _INTERVAL_LABELS: dict[Interval, str] = {
 _PARAMETER_TYPE_LABELS: dict[StrategyParameterType, str] = {
     StrategyParameterType.INTEGER: "整数",
     StrategyParameterType.DECIMAL: "十进制数",
+}
+
+#: 结果包对比的整体可比性状态展示名。
+_COMPARISON_STATUS_LABELS: dict[str, str] = {
+    COMPARISON_STATUS_COMPARABLE: "可比较（全部输入条件一致且关键信息完整）",
+    COMPARISON_STATUS_CONDITIONS_DIFFER: "条件不同（运行条件存在差异）",
+    COMPARISON_STATUS_INSUFFICIENT_INFORMATION: "信息不足（关键信息缺失）",
+}
+
+#: 单个字段对比状态的展示名。
+_FIELD_STATUS_LABELS: dict[str, str] = {
+    "same": "一致",
+    "different": "不同",
+    "missing": "信息不足",
 }
 
 
@@ -297,6 +327,21 @@ def build_parser() -> argparse.ArgumentParser:
         "strategies",
         help="离线列出本地显式登记的策略、版本与参数要求",
     )
+
+    compare = subparsers.add_parser(
+        "compare",
+        help="离线对比两个已发布结果目录（基准 A、候选 B）的输入差异与可比性",
+    )
+    compare.add_argument(
+        "base_directory",
+        type=_parse_path,
+        help="基准运行 A 的结果目录",
+    )
+    compare.add_argument(
+        "candidate_directory",
+        type=_parse_path,
+        help="候选运行 B 的结果目录",
+    )
     return parser
 
 
@@ -314,6 +359,8 @@ async def _run(args: argparse.Namespace) -> int:
             return show_result_command(args)
         if args.command == "strategies":
             return list_strategies_command()
+        if args.command == "compare":
+            return compare_result_command(args)
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
         # 参数之外的校验 / 数据 / 规格 / 发布失败：给可读错误，不打印 traceback
@@ -325,6 +372,16 @@ def show_result_command(args: argparse.Namespace) -> int:
     """执行 ``show`` 子命令：只读结果目录并打印摘要与明细入口。"""
     view = load_result_view(args.result_directory)
     _print_result_view(view)
+    return 0
+
+
+def compare_result_command(args: argparse.Namespace) -> int:
+    """执行 ``compare`` 子命令：只读对比两个结果包的输入差异与可比性。"""
+    comparison = compare_result_packages(
+        args.base_directory,
+        args.candidate_directory,
+    )
+    _print_comparison(comparison)
     return 0
 
 
@@ -886,6 +943,146 @@ def _format_strategy_parameters(manifest: Mapping[str, Any]) -> str:
         )
         parts.append(f"{name}={rendered}")
     return "，".join(parts)
+
+
+def _format_compare_value(value: Any) -> str:
+    """格式化对比中的单个原值，保留字符串原样与 JSON 的零/空/布尔区分。"""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _format_compare_side(value: Any, *, missing: bool) -> str:
+    if missing:
+        return "未记录"
+    return _format_compare_value(value)
+
+
+def _print_compare_field(title: str, item: FieldComparison) -> None:
+    if item.status == "same":
+        print(f"  {title}：一致（{_format_compare_value(item.a_value)}）")
+        return
+    if item.status == "different":
+        print(
+            f"  {title}：不同（A={_format_compare_value(item.a_value)}，"
+            f"B={_format_compare_value(item.b_value)}）"
+        )
+        return
+    print(
+        f"  {title}：信息不足（"
+        f"A={_format_compare_side(item.a_value, missing=item.a_missing)}，"
+        f"B={_format_compare_side(item.b_value, missing=item.b_missing)}）"
+    )
+    if item.reason:
+        print(f"    原因：{item.reason}")
+
+
+def _print_comparison(comparison: BacktestComparison) -> None:
+    """把已校验的离线对比结果格式化为终端文本。"""
+    print("回测对比（基准 A，候选 B）")
+    print("运行身份：")
+    for identity, view in (
+        (comparison.base_identity, comparison.base),
+        (comparison.candidate_identity, comparison.candidate),
+    ):
+        print(f"  {identity.side}：")
+        print(f"    运行标识：{identity.run_id}")
+        print(f"    创建时间：{identity.created_at}")
+        print(f"    结果目录：{identity.directory}")
+        print(
+            f"    结果 schema 版本：{identity.schema_version}"
+            f"（口径/公式版本：{identity.formula_version}）"
+        )
+        print(
+            f"    策略：{identity.strategy_id}"
+            f"（版本 {identity.strategy_version}）"
+        )
+        print(
+            "    策略参数：" + _format_strategy_parameters(view.manifest)
+        )
+
+    print("输入差异与可比性：")
+    same_count = sum(
+        1 for item in comparison.conditions if item.status == "same"
+    )
+    different_count = sum(
+        1 for item in comparison.conditions if item.status == "different"
+    )
+    missing_count = sum(
+        1 for item in comparison.conditions if item.status == "missing"
+    )
+    print(
+        f"  输入条件核对：共 {len(comparison.conditions)} 项，"
+        f"一致 {same_count} 项，不同 {different_count} 项，"
+        f"信息不足 {missing_count} 项"
+    )
+    for item in comparison.conditions:
+        tag = _FIELD_STATUS_LABELS.get(item.status, item.status)
+        print(
+            f"  [{tag}] {item.label}（{item.field}）："
+            f"A={_format_compare_side(item.a_value, missing=item.a_missing)}，"
+            f"B={_format_compare_side(item.b_value, missing=item.b_missing)}"
+        )
+        if item.status != "same" and item.reason:
+            print(f"        原因：{item.reason}")
+    print(
+        "  可比性："
+        + _COMPARISON_STATUS_LABELS.get(
+            comparison.status, comparison.status
+        )
+    )
+
+    print("策略变化：")
+    _print_compare_field("策略标识", comparison.strategy.strategy_id)
+    _print_compare_field("策略版本", comparison.strategy.strategy_version)
+    parameters_item = comparison.strategy.parameters
+    print(
+        "  生效策略参数："
+        + _FIELD_STATUS_LABELS.get(
+            parameters_item.status, parameters_item.status
+        )
+    )
+    print(
+        "    A：" + _format_strategy_parameters(comparison.base.manifest)
+    )
+    print(
+        "    B：" + _format_strategy_parameters(comparison.candidate.manifest)
+    )
+    if parameters_item.status == "missing" and parameters_item.reason:
+        print(f"    原因：{parameters_item.reason}")
+    changes = comparison.strategy.parameter_changes
+    if changes:
+        print("  参数差异：")
+        for change in changes:
+            if change.status == "changed":
+                print(
+                    f"    - {change.name}："
+                    f"A={_format_compare_value(change.a_value)}，"
+                    f"B={_format_compare_value(change.b_value)}"
+                )
+            elif change.status == "added":
+                print(
+                    f"    - {change.name}：新增"
+                    f"（A=未记录，B={_format_compare_value(change.b_value)}）"
+                )
+            else:
+                print(
+                    f"    - {change.name}：移除"
+                    f"（A={_format_compare_value(change.a_value)}，"
+                    "B=未记录）"
+                )
+    elif parameters_item.status == "same":
+        print("  参数差异：无")
+    elif parameters_item.status == "missing":
+        print("  参数差异：无法比较（信息不足）")
+    print(
+        "  单参数对照："
+        + ("是" if comparison.strategy.single_parameter_control else "否")
+    )
 
 
 def _print_result_view(view: ResultView) -> None:

@@ -10,7 +10,7 @@
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
-`python -m app.cli.backtest run|show`（单标的日线首版，结果只落文件，不接 API / 数据库 /
+`python -m app.cli.backtest run|show|strategies|compare`（单标的日线首版，结果只落文件，不接 API / 数据库 /
 页面 / 调度）；行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
 批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；前端只有空白模板；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
@@ -29,7 +29,7 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
-  `python -m app.cli.backtest run|show`；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
+  `python -m app.cli.backtest run|show|strategies|compare`；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
@@ -53,7 +53,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -67,7 +67,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -451,6 +451,9 @@ python -m app.cli.backtest show '<result_directory>'
 
 # 离线列出本地已登记的显式策略与参数要求（不访问数据库 / 行情库）
 python -m app.cli.backtest strategies
+
+# 离线对比两个已发布结果包（只读，不访问行情库/数据库，不重跑策略）
+python -m app.cli.backtest compare '<base_result_directory>' '<candidate_result_directory>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -488,6 +491,15 @@ python -m app.cli.backtest strategies
   先写隐藏临时目录再以不覆盖语义原子改名；已有结果永不覆盖。
 - 成功摘要包含实际使用的策略（标识、版本、生效参数与用途；无专属参数时显示
   “无专属参数（空集合）”）、实际首末区间、初始/期末净值、交易/成交笔数、指标状态与结果目录路径。
+- `compare` 先对两个已发布结果包做只读契约校验（损坏、缺文件、混合或未知版本明确失败且
+  不改写任何文件），再逐项核对标的、请求区间与实际会话、行情快照、复权模式、初始资金与
+  币种、滚动观察窗口、无风险利率、交易规格、风险常量、可交易性、引擎与口径版本；策略
+  标识、版本与生效参数变化单列，不影响输入条件判定。全部输入条件一致且关键信息完整时
+  标为 `可比较`；运行标识、创建时间与目录名不同不影响可比性。存在条件差异时标为
+  `条件不同`，两侧原值逐项保留并给出原因；关键信息缺失（含旧 v1 / v2 未记录生效策略
+  参数，显示“当时未记录”）时标为 `信息不足`。仅在全部条件一致、策略标识与版本一致且恰好
+  一个既有参数取值变化时标为 `单参数对照：是`（参数新增或移除不算）。对比只做输入差异与
+  可比性判定，不计算指标差值、不判断优劣。
 
 ### 结果包与指标
 
@@ -503,7 +515,9 @@ python -m app.cli.backtest strategies
 归属会产生不同 `snapshot_id`，而同一数据仅改变策略参数时 `snapshot_id` 不变。每次重跑生成
 独立 `run_id` 与新结果目录。旧 schema v1 / v2 结果包保持只读兼容、原文件不改写：
 `show` 对其缺失的策略参数显示“当时未记录”，不猜测、不回填，且查看旧包不要求旧策略登记或
-行情库可用；混合版本、未知版本与缺少 v3 必需参数信息的包会被拒绝。
+行情库可用；混合版本、未知版本与缺少 v3 必需参数信息的包会被拒绝。`compare` 沿用同一
+只读校验；旧 v1 / v2 包仍可对比，缺失的生效策略参数或条件字段归入“信息不足”，不推断、
+不回填。
 
 ```text
 manifest.json      运行输入、策略/引擎/口径版本、规格来源、数据快照 ID、未执行验证
