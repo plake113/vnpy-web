@@ -157,6 +157,18 @@ class RunInput:
             raise ValueError(f"policy 必须可调用：{self.policy!r}")
         _require_non_empty_str(self.strategy_id, "strategy_id")
         _require_non_empty_str(self.strategy_version, "strategy_version")
+        policy_id = getattr(self.policy, "strategy_id", None)
+        if policy_id is not None and policy_id != self.strategy_id:
+            raise ValueError(
+                f"strategy_id 与策略实例标识不一致："
+                f"{self.strategy_id!r} != {policy_id!r}"
+            )
+        policy_version = getattr(self.policy, "strategy_version", None)
+        if policy_version is not None and policy_version != self.strategy_version:
+            raise ValueError(
+                f"strategy_version 与策略实例版本不一致："
+                f"{self.strategy_version!r} != {policy_version!r}"
+            )
         if self.metadata is not None and not isinstance(
             self.metadata, InstrumentMetadata
         ):

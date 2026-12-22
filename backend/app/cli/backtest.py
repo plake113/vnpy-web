@@ -1,15 +1,19 @@
-"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72）。
+"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72、#73）。
 
-``run`` 子命令用内置冒烟多头策略（仅用于验证链路，不是可盈利策略）调用服务层
-完成一次真实日线回测并原子发布六类结果产物：
+``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
+真实日线回测并原子发布六类结果产物：
 
 - 全部影响结果的输入必须显式给出：标的、Asia/Shanghai 起止交易日、初始资金、
   ``lookback``、无风险年化利率（0 也必须显式传入）、最小交易单位、每单位滑点、
   每单位费用与结果根目录；``price_tick`` 可缺省，缺省时从 ``instruments`` 元数据取；
+- 策略通过 ``--strategy-id`` 与 ``--strategy-version`` 同时显式指定；完全省略策略选择
+  与专属参数时继续运行默认 smoke-long 版本 1（链路验证），与显式选择该版本行为一致；
+- 只给标识、只给版本、只给参数、未知策略或版本均在读取行情前报错，非零退出且不发布
+  结果，不回退到其他版本；
 - 参数、规格、非交易日、数据对齐或发布任一步失败都给出清晰错误与非零退出码，
   不留下最终结果目录；
-- 成功后打印实际首末区间、初始/期末净值、交易/成交笔数、当前可用指标摘要与
-  最终结果目录；计算和指标不在此重复实现。
+- 成功后打印实际使用的策略、实际首末区间、初始/期末净值、交易/成交笔数、当前可用
+  指标摘要与最终结果目录；计算和指标不在此重复实现。
 
 ``show`` 子命令只读一个已发布结果目录，打印结果 schema、口径/公式版本、运行身份
 与区间、净值摘要、交易摘要、指标状态与明细查看入口；不访问行情库，也不重新计算
@@ -45,6 +49,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import date
@@ -62,17 +67,17 @@ from sqlalchemy.ext.asyncio import (
 from app.core.config import get_settings
 from app.core.exceptions import AppException
 from app.domain.enums import Interval
-from app.domain.smoke_strategy import (
-    SMOKE_LONG_STRATEGY_ID,
-    SMOKE_LONG_STRATEGY_VERSION,
-    SmokeLongStrategy,
+from app.domain.strategy_catalog import (
+    DEFAULT_STRATEGY_ID,
+    DEFAULT_STRATEGY_VERSION,
+    builtin_strategy_registry,
 )
-from app.domain.strategy_catalog import builtin_strategy_registry
 from app.domain.strategy_registry import (
     StrategyDescriptor,
     StrategyParameterSpec,
     StrategyParameterType,
     StrategyRegistry,
+    StrategySelection,
 )
 from app.services.backtest import (
     DAILY_FILENAME,
@@ -178,7 +183,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser(
         "run",
-        help="使用内置冒烟策略运行一条真实日线回测并原子发布结果包",
+        help="使用本地已登记策略运行一条真实日线回测并原子发布结果包",
+    )
+    run.add_argument(
+        "--strategy-id",
+        default=None,
+        help=(
+            "已登记策略标识；必须与 --strategy-version 同时提供，"
+            "完全省略时运行默认 smoke-long 版本 1"
+        ),
+    )
+    run.add_argument(
+        "--strategy-version",
+        default=None,
+        help="已登记策略版本；必须与 --strategy-id 同时提供",
+    )
+    run.add_argument(
+        "--strategy-param",
+        action="append",
+        default=None,
+        metavar="NAME=VALUE",
+        help="策略专属参数（可重复）；须先显式选择策略版本",
     )
     run.add_argument(
         "--instrument-key",
@@ -365,13 +390,124 @@ def list_strategies_command(
     return 0
 
 
+def _parse_strategy_param_assignments(
+    values: Sequence[str] | None,
+) -> dict[str, str]:
+    """把重复的 ``NAME=VALUE`` 策略参数解析为按名称去重的原始字符串映射。"""
+    assignments: dict[str, str] = {}
+    for raw in values or ():
+        if "=" not in raw:
+            raise ValueError(f"策略参数必须是 NAME=VALUE 形式：{raw!r}")
+        name, text = raw.split("=", 1)
+        name = name.strip()
+        text = text.strip()
+        if not name:
+            raise ValueError(f"策略参数名不能为空：{raw!r}")
+        if not text:
+            raise ValueError(f"策略参数 {name} 的值不能为空：{raw!r}")
+        if name in assignments:
+            raise ValueError(f"策略参数重复：{name}")
+        assignments[name] = text
+    return assignments
+
+
+def _convert_strategy_parameters(
+    descriptor: StrategyDescriptor,
+    assignments: Mapping[str, str],
+) -> dict[str, int | Decimal]:
+    """按所选策略描述符校验并转换显式参数（跨参数关联约束留待后续校验）。"""
+    declared = {spec.name: spec for spec in descriptor.parameters}
+    unknown = sorted(set(assignments) - set(declared))
+    if unknown:
+        raise ValueError(
+            f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+            f"未声明参数：{', '.join(unknown)}"
+        )
+    missing = sorted(
+        name
+        for name, spec in declared.items()
+        if spec.required and name not in assignments
+    )
+    if missing:
+        raise ValueError(
+            f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+            f"缺少必填参数：{', '.join(missing)}"
+        )
+    converted: dict[str, int | Decimal] = {}
+    for name, spec in declared.items():
+        if name not in assignments:
+            continue
+        text = assignments[name]
+        value: int | Decimal
+        if spec.value_type is StrategyParameterType.INTEGER:
+            if re.fullmatch(r"[+-]?\d+", text) is None:
+                raise ValueError(f"策略参数 {name} 必须是整数：{text!r}")
+            value = int(text)
+        else:
+            try:
+                value = Decimal(text)
+            except InvalidOperation as exc:
+                raise ValueError(
+                    f"策略参数 {name} 不是合法十进制数：{text!r}"
+                ) from exc
+            if not value.is_finite():
+                raise ValueError(f"策略参数 {name} 必须是有限数值：{text!r}")
+        if spec.minimum is not None and value < spec.minimum:
+            raise ValueError(
+                f"策略参数 {name} 不能小于下限 {spec.minimum}：{value!r}"
+            )
+        if spec.maximum is not None and value > spec.maximum:
+            raise ValueError(
+                f"策略参数 {name} 不能大于上限 {spec.maximum}：{value!r}"
+            )
+        converted[name] = value
+    return converted
+
+
+def _select_strategy(
+    args: argparse.Namespace,
+) -> tuple[StrategySelection, dict[str, int | Decimal]]:
+    """在读行情前解析策略标识/版本与专属参数；失败不回退其他版本。"""
+    strategy_id = getattr(args, "strategy_id", None)
+    version = getattr(args, "strategy_version", None)
+    assignments = _parse_strategy_param_assignments(
+        getattr(args, "strategy_param", None)
+    )
+    if strategy_id is None and version is None:
+        if assignments:
+            raise ValueError(
+                "提供了策略专属参数但未选择策略：必须同时提供 "
+                "--strategy-id 与 --strategy-version，不回退到默认策略"
+            )
+        strategy_id = DEFAULT_STRATEGY_ID
+        version = DEFAULT_STRATEGY_VERSION
+    elif strategy_id is None or version is None:
+        missing = "--strategy-id" if strategy_id is None else "--strategy-version"
+        raise ValueError(
+            f"策略选择不完整：必须同时提供 --strategy-id 与 "
+            f"--strategy-version（缺少 {missing}），不回退到默认策略"
+        )
+    selection = builtin_strategy_registry().select(strategy_id, version)
+    if selection.descriptor.interval is not Interval.DAILY:
+        raise ValueError(
+            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+            f"{selection.descriptor.interval.value}，当前日线运行仅支持 "
+            f"{Interval.DAILY.value}"
+        )
+    parameters = _convert_strategy_parameters(
+        selection.descriptor, assignments
+    )
+    return selection, parameters
+
+
 async def run_backtest_command(
     args: argparse.Namespace,
     *,
     market_store: MarketStore | None = None,
     database_url: str | None = None,
 ) -> int:
-    """执行 ``run`` 子命令：读元数据 → 组装规格 → 运行 → 打包 → 原子发布。"""
+    """执行 ``run`` 子命令：解析策略 → 读元数据 → 组装规格 → 运行 → 打包 → 发布。"""
+    selection, parameters = _select_strategy(args)
     settings = get_settings()
     market_root = (
         Path(args.market_root)
@@ -396,7 +532,11 @@ async def run_backtest_command(
         preset,
         metadata=metadata,
     )
-    strategy = SmokeLongStrategy(args.instrument_key, resolved.spec.price_tick)
+    resolved_strategy = selection.build(
+        instrument_key=args.instrument_key,
+        price_tick=resolved.spec.price_tick,
+        parameters=parameters,
+    )
     run_input = RunInput(
         instrument_key=args.instrument_key,
         start_date=args.start_date,
@@ -405,9 +545,9 @@ async def run_backtest_command(
         lookback_bars=args.lookback_bars,
         risk_free_rate_annual=args.risk_free_rate_annual,
         spec_preset=preset,
-        policy=strategy,
-        strategy_id=SMOKE_LONG_STRATEGY_ID,
-        strategy_version=SMOKE_LONG_STRATEGY_VERSION,
+        policy=resolved_strategy.policy,
+        strategy_id=resolved_strategy.strategy_id,
+        strategy_version=resolved_strategy.version,
         metadata=metadata,
     )
 
@@ -712,6 +852,14 @@ def _print_short_sample(payload: Mapping[str, Any]) -> None:
     )
 
 
+def _strategy_purpose(strategy_id: object, version: object) -> str | None:
+    """按已发布清单中的身份回查本地登记描述符用途；未登记时返回 ``None``。"""
+    if not isinstance(strategy_id, str) or not isinstance(version, str):
+        return None
+    descriptor = builtin_strategy_registry().get(strategy_id, version)
+    return descriptor.purpose if descriptor is not None else None
+
+
 def _print_result_view(view: ResultView) -> None:
     """把已校验的只读结果视图格式化为终端文本。"""
     manifest = view.manifest
@@ -741,6 +889,9 @@ def _print_result_view(view: ResultView) -> None:
         f"策略：{strategy['id']}（版本 {strategy['version']}）"
         f"；引擎：{engine['id']}（版本 {engine['version']}）"
     )
+    purpose = _strategy_purpose(strategy.get("id"), strategy.get("version"))
+    if purpose is not None:
+        print(f"策略用途：{purpose}")
     print(f"标的：{manifest['instrument_key']}")
     print(
         f"请求区间：{requested['start_date']} → {requested['end_date']}"
@@ -797,6 +948,7 @@ def _print_summary(directory: Path) -> None:
         raise ValueError("daily.jsonl 为空，无法给出期末净值摘要")
 
     sessions = manifest["actual_sessions"]
+    strategy = manifest["strategy"]
     fill_count = sum(
         1 for event in executions if event.get("kind") in _FILL_KINDS
     )
@@ -805,6 +957,10 @@ def _print_summary(directory: Path) -> None:
         f"结果 schema 版本：{manifest['schema_version']}"
         f"（口径/公式版本：{manifest['formula_version']}）"
     )
+    print(f"策略：{strategy['id']}（版本 {strategy['version']}）")
+    purpose = _strategy_purpose(strategy.get("id"), strategy.get("version"))
+    if purpose is not None:
+        print(f"策略用途：{purpose}")
     print(
         f"实际区间：{sessions['first_session']} → {sessions['last_session']}"
         f"（{sessions['session_count']} 个交易日）"

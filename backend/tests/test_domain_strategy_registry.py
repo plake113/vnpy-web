@@ -21,17 +21,24 @@ from app.domain.smoke_strategy import (
     SMOKE_LONG_DESCRIPTOR,
     SMOKE_LONG_STRATEGY_ID,
     SMOKE_LONG_STRATEGY_VERSION,
+    SmokeLongStrategy,
 )
+from app.domain.strategy import Action, Observation
 from app.domain.strategy_catalog import (
     BUILTIN_STRATEGY_DESCRIPTORS,
+    DEFAULT_STRATEGY_ID,
+    DEFAULT_STRATEGY_VERSION,
     builtin_strategy_registry,
 )
 from app.domain.strategy_registry import (
+    ResolvedStrategy,
+    StrategyBuildContext,
     StrategyConstraint,
     StrategyDescriptor,
     StrategyParameterSpec,
     StrategyParameterType,
     StrategyRegistry,
+    StrategySelection,
 )
 
 
@@ -371,3 +378,155 @@ def test_builtin_registry_is_explicit_and_fresh_per_call() -> None:
 def test_smoke_descriptor_identity_matches_strategy_constants() -> None:
     assert SMOKE_LONG_DESCRIPTOR.strategy_id == SMOKE_LONG_STRATEGY_ID
     assert SMOKE_LONG_DESCRIPTOR.version == SMOKE_LONG_STRATEGY_VERSION
+
+
+# ------------------------------------------------------------------ 统一解析与默认策略（#73）
+
+
+def test_default_strategy_matches_smoke_long_v1() -> None:
+    assert DEFAULT_STRATEGY_ID == SMOKE_LONG_STRATEGY_ID == "smoke-long"
+    assert DEFAULT_STRATEGY_VERSION == SMOKE_LONG_STRATEGY_VERSION == "1"
+
+
+def test_registry_select_rejects_unknown_id_without_fallback() -> None:
+    registry = builtin_strategy_registry()
+
+    with pytest.raises(ValueError, match="未知策略.*missing"):
+        registry.select("missing", "1")
+    with pytest.raises(ValueError, match="未知策略.*missing"):
+        registry.select("missing", "2")
+
+
+def test_registry_select_rejects_unknown_version_without_switching_version() -> None:
+    registry = builtin_strategy_registry()
+
+    with pytest.raises(ValueError, match=r"未知策略版本.*smoke-long.*9") as exc_info:
+        registry.select("smoke-long", "9")
+    message = str(exc_info.value)
+    assert "已登记版本：1" in message
+    assert "不回退" in message
+
+
+def test_registry_select_requires_bound_factory() -> None:
+    registry = StrategyRegistry()
+    registry.register(make_descriptor("demo", "1"))
+
+    with pytest.raises(ValueError, match="未绑定实例构建器"):
+        registry.select("demo", "1")
+
+
+def test_registry_rejects_non_callable_factory() -> None:
+    registry = StrategyRegistry()
+
+    with pytest.raises(ValueError, match="实例构建器必须可调用"):
+        registry.register(
+            make_descriptor("demo", "1"),
+            factory="not-callable",  # type: ignore[arg-type]
+        )
+    assert len(registry) == 0
+
+
+def test_registry_resolve_builds_policy_with_descriptor_identity_and_context() -> None:
+    seen: list[StrategyBuildContext] = []
+
+    class DemoPolicy:
+        strategy_id = "demo"
+        strategy_version = "2"
+
+        def __call__(self, observation: Observation) -> Action:
+            return Action()
+
+    def factory(context: StrategyBuildContext) -> DemoPolicy:
+        seen.append(context)
+        return DemoPolicy()
+
+    registry = StrategyRegistry()
+    registry.register(make_descriptor("demo", "2"), factory=factory)
+
+    resolved = registry.resolve(
+        "demo",
+        "2",
+        instrument_key="600000.XSHG",
+        price_tick=Decimal("0.01"),
+    )
+
+    assert isinstance(resolved, ResolvedStrategy)
+    assert resolved.strategy_id == "demo"
+    assert resolved.version == "2"
+    assert resolved.descriptor.key == ("demo", "2")
+    assert isinstance(resolved.policy, DemoPolicy)
+    assert seen == [
+        StrategyBuildContext(
+            instrument_key="600000.XSHG",
+            price_tick=Decimal("0.01"),
+        )
+    ]
+
+
+def test_selection_build_rejects_undeclared_or_missing_parameters() -> None:
+    registry = StrategyRegistry()
+    registry.register(
+        make_descriptor(
+            "demo",
+            "1",
+            parameters=(
+                StrategyParameterSpec(
+                    name="fast_period",
+                    value_type=StrategyParameterType.INTEGER,
+                    required=True,
+                    description="快线周期",
+                    minimum=1,
+                ),
+            ),
+        ),
+        factory=lambda context: lambda observation: Action(),
+    )
+    selection = registry.select("demo", "1")
+    assert isinstance(selection, StrategySelection)
+
+    with pytest.raises(ValueError, match="未声明参数：slow_period"):
+        selection.build(
+            instrument_key="600000.XSHG",
+            price_tick=Decimal("0.01"),
+            parameters={"slow_period": 20},
+        )
+    with pytest.raises(ValueError, match="缺少必填参数：fast_period"):
+        selection.build(
+            instrument_key="600000.XSHG",
+            price_tick=Decimal("0.01"),
+        )
+
+
+def test_resolved_strategy_rejects_policy_identity_mismatch() -> None:
+    class MismatchedPolicy:
+        strategy_id = "other"
+        strategy_version = "1"
+
+        def __call__(self, observation: Observation) -> Action:
+            return Action()
+
+    with pytest.raises(ValueError, match="登记标识"):
+        ResolvedStrategy(
+            descriptor=make_descriptor("demo", "1"),
+            policy=MismatchedPolicy(),
+        )
+
+
+def test_builtin_registry_resolves_smoke_long_instance_and_identity() -> None:
+    registry = builtin_strategy_registry()
+
+    resolved = registry.resolve(
+        DEFAULT_STRATEGY_ID,
+        DEFAULT_STRATEGY_VERSION,
+        instrument_key="600000.XSHG",
+        price_tick=Decimal("0.01"),
+    )
+
+    assert isinstance(resolved.policy, SmokeLongStrategy)
+    assert resolved.policy.instrument_key == "600000.XSHG"
+    assert resolved.policy.price_tick == Decimal("0.01")
+    assert resolved.descriptor is SMOKE_LONG_DESCRIPTOR
+    assert resolved.strategy_id == "smoke-long"
+    assert resolved.version == "1"
+    assert "链路验证" in resolved.purpose
+    assert resolved.parameters == {}
