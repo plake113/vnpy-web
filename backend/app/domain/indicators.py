@@ -25,7 +25,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from decimal import Decimal
 from numbers import Integral, Real
 from typing import Literal, cast, overload
 
@@ -34,7 +36,7 @@ import talib
 
 from app.domain.market import BarData
 
-__all__ = ["ArrayManager", "wilder_atr"]
+__all__ = ["ArrayManager", "WilderATRState", "wilder_atr"]
 
 #: TA-Lib 移动平均类型（``matype`` 参数）：0=SMA、1=EMA、2=WMA、
 #: 3=DEMA、4=TEMA、5=TRIMA、6=KAMA、7=MAMA、8=T3。
@@ -110,6 +112,113 @@ def wilder_atr(
     close_array = np.asarray(close, dtype=float)
     result: np.ndarray = talib.ATR(high_array, low_array, close_array, period)
     return float(result[-1])
+
+
+#: Veltkamp 拆分常数（2^27 + 1），用于无 ``math.fma`` 的精确浮点乘加。
+_SPLIT_FACTOR = 134217729.0
+#: 超过该量级时拆分本身可能溢出，改走精确有理数路径。
+_SPLIT_LIMIT = 1e300
+
+
+def _fma(a: float, b: float, c: float) -> float:
+    """计算正确舍入的 ``a * b + c``，与 TA-Lib 0.8.x 使用的 C ``fma`` 一致。
+
+    Python 3.12 没有 ``math.fma``，这里用 Veltkamp 拆分把乘积拆成两个误差项，
+    再用 ``math.fsum`` 一次舍入；非有限值与极端量级走 IEEE / 精确有理数回退。
+    """
+    product = a * b
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
+        return product + c
+    if (
+        abs(a) > _SPLIT_LIMIT
+        or abs(b) > _SPLIT_LIMIT
+        or not math.isfinite(product)
+    ):
+        from fractions import Fraction
+
+        return float(Fraction(a) * Fraction(b) + Fraction(c))
+    split_a = _SPLIT_FACTOR * a
+    a_hi = split_a - (split_a - a)
+    a_lo = a - a_hi
+    split_b = _SPLIT_FACTOR * b
+    b_hi = split_b - (split_b - b)
+    b_lo = b - b_hi
+    error = ((a_hi * b_hi - product) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    return math.fsum((product, error, c))
+
+
+class WilderATRState:
+    """逐根递推的可重置 Wilder ATR 状态。
+
+    TA-Lib 0.8.x 的 ATR 口径：
+
+    - 首根只记录前收，不产生 TR；
+    - 其后每根用**旧前收**计算
+      ``TR = max(H - L, |prevClose - H|, |prevClose - L|)``，再更新前收；
+    - 前 ``period`` 个 TR 顺序累加后除以 ``period`` 作为初值（第 ``period + 1`` 根首次输出）；
+    - 之后按 ``fma(wBeta, prevATR, wAlpha * TR)`` 更新，其中
+      ``wBeta = (period - 1) / period``、``wAlpha = 1 - wBeta``。
+
+    运算顺序与 TA-Lib 保持一致；预热不足或当前 ATR 非有限时对外返回 ``None``，
+    有限值按 ``Decimal(str(raw))`` 输出。与 ``wilder_atr`` 的全历史 TA-Lib 计算
+    逐根等价，但单根更新为 O(1)，额外状态为 O(1)。
+    """
+
+    def __init__(self, period: int = 14) -> None:
+        """校验周期并初始化状态（默认 14）。"""
+        self.period: int = _check_period(period, "period")
+        self._w_beta: float = (self.period - 1) / self.period
+        self._w_alpha: float = 1.0 - self._w_beta
+        self._prev_close: float | None = None
+        self._tr_count: int = 0
+        self._warmup_sum: float = 0.0
+        self._atr: float | None = None
+
+    def reset(self) -> None:
+        """清空前收、TR 计数、预热累加与当前 ATR，回到初始状态。"""
+        self._prev_close = None
+        self._tr_count = 0
+        self._warmup_sum = 0.0
+        self._atr = None
+
+    @property
+    def tr_count(self) -> int:
+        """已处理的 TR 个数（首根不计 TR）。"""
+        return self._tr_count
+
+    @property
+    def value(self) -> Decimal | None:
+        """当前 ATR 的 Decimal 值；预热不足或非有限时为 ``None``。"""
+        raw = self._atr
+        if raw is None or not math.isfinite(raw):
+            return None
+        return Decimal(str(raw))
+
+    def update(self, high: float, low: float, close: float) -> Decimal | None:
+        """推进一根已收盘 K 线并返回当前 ATR（预热不足 / 非有限值为 ``None``）。"""
+        if self._prev_close is None:
+            self._prev_close = close
+            return None
+        prev_close = self._prev_close
+        greatest = high - low
+        candidate = abs(prev_close - high)
+        if candidate > greatest:
+            greatest = candidate
+        candidate = abs(prev_close - low)
+        if candidate > greatest:
+            greatest = candidate
+        self._prev_close = close
+        self._tr_count += 1
+        if self._tr_count <= self.period:
+            self._warmup_sum += greatest
+            if self._tr_count == self.period:
+                self._atr = self._warmup_sum / self.period
+        else:
+            assert self._atr is not None
+            self._atr = _fma(
+                self._w_beta, self._atr, self._w_alpha * greatest
+            )
+        return self.value
 
 
 class ArrayManager:

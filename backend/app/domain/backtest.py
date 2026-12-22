@@ -5,8 +5,9 @@
 时钟逐根推进。
 当前切片建立只读 Observation、固定长度回看窗口与全历史 ATR14（每根观测只纳入可用
 时间不晚于 ``as_of`` 的已收盘 bar，末尾为当根 bar，历史上限为 ``lookback_bars``；
-``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史按 TA-Lib Wilder ATR(14) 计算，
-预热不足或非有限值为空），支持多标的共用同一决策时钟与晚上市标的；上一根收盘的
+``atr14`` 用该标的截至 ``as_of`` 的完整已收盘历史逐根递推计算，与 TA-Lib Wilder
+ATR(14) 全历史口径逐根等价，预热不足或非有限值为空），支持多标的共用同一决策时钟与
+晚上市标的；上一根收盘的
 开仓意图按止损位于决策收盘价的多空侧在紧邻下一根开盘按滑点成交，按 2% 单笔预算、
 可用资金与最小交易单位定量并登记独立批次：同一 Action 的 ``opens`` 按列表顺序逐笔
 处理，后一笔使用此前所有同根成交结算后的可用资金、空头冻结抵押与月风险占用重新
@@ -78,7 +79,6 @@ Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -96,7 +96,7 @@ from app.domain.environment import (
     _validate_tradability,
     validate_instrument_spec,
 )
-from app.domain.indicators import wilder_atr
+from app.domain.indicators import WilderATRState
 from app.domain.market import validate_ohlc_prices
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
@@ -504,16 +504,6 @@ def _decision_month(
     return max(
         exchange_local_month(as_of, exchanges_by_key[key]) for key in current_bars
     )
-
-
-def _decimal_atr14(
-    highs: list[float], lows: list[float], closes: list[float]
-) -> Decimal | None:
-    """用截至当前 bar 的完整历史算 ATR14 并转成 Decimal；非有限值为空。"""
-    raw = wilder_atr(highs, lows, closes, _ATR_PERIOD)
-    if not math.isfinite(raw):
-        return None
-    return Decimal(str(raw))
 
 
 def _align_bar_series_to_calendar(
@@ -1460,8 +1450,8 @@ def run_backtest(
     ledger: list[ExecutionEvent] = []
     snapshots: list[DailySnapshot] = []
     histories: dict[str, list[Bar]] = {key: [] for key in bar_series}
-    atr_history: dict[str, tuple[list[float], list[float], list[float]]] = {
-        key: ([], [], []) for key in bar_series
+    atr_states: dict[str, WilderATRState] = {
+        key: WilderATRState(_ATR_PERIOD) for key in bar_series
     }
     pending_action: Action | None = None
     pending_rejection: ExecutionRecord | None = None
@@ -1478,13 +1468,11 @@ def run_backtest(
             bar = series[step - first_index]
             current_bars[key] = bar
             histories[key].append(bar)
-            highs, lows, closes = atr_history[key]
-            highs.append(float(bar.high))
-            lows.append(float(bar.low))
-            closes.append(float(bar.close))
             # 点时边界：已收盘 bar 的可用时间就是收盘时刻，只纳入不晚于 as_of 的输入。
             window_bars = tuple(histories[key][-lookback_bars:])
-            atr_value = _decimal_atr14(highs, lows, closes)
+            atr_value = atr_states[key].update(
+                float(bar.high), float(bar.low), float(bar.close)
+            )
             features[key] = FeatureWindow(bars=window_bars, atr14=atr_value)
 
         current_month = _decision_month(as_of, current_bars, exchanges_by_key)

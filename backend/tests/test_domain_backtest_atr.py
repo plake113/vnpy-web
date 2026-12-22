@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import random
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
 import numpy as np
@@ -15,8 +16,11 @@ import pytest
 import talib
 
 from app.domain.backtest import BacktestResult, run_backtest
+from app.domain.enums import Direction
 from app.domain.environment import AlwaysTradable, InstrumentSpec, Tradability
-from app.domain.strategy import Action, Bar, Observation
+from app.domain.indicators import WilderATRState
+from app.domain.stop_loss import initial_stop_price
+from app.domain.strategy import Action, Bar, Observation, Open
 from tests.backtest_env import environment_for_bars
 
 TZ = timezone(timedelta(hours=8))
@@ -54,6 +58,50 @@ def make_bar(index: int, *, base: Decimal = Decimal("100")) -> Bar:
 
 def make_series(count: int, *, start: int = 0, base: Decimal = Decimal("100")) -> list[Bar]:
     return [make_bar(index, base=base) for index in range(start, start + count)]
+
+
+def make_seeded_series(
+    count: int,
+    *,
+    seed: int = 20261222,
+    start: int = 0,
+) -> list[Bar]:
+    """构造含跳空、平价与极端振幅的固定种子合法 OHLCVA 序列。"""
+    rng = random.Random(seed)
+    bars: list[Bar] = []
+    price = 100.0
+    for index in range(start, start + count):
+        if index % 19 == 0:
+            price *= 1.45 if index % 38 == 0 else 0.7
+        if index % 13 == 0:
+            open_price = high = low = close = max(price, 0.5)
+        elif index % 17 == 0:
+            open_price = price
+            high = price * 20.0
+            low = max(price * 0.05, 0.01)
+            close = max(price, 0.01)
+        else:
+            open_price = max(price, 0.5)
+            high = open_price + rng.uniform(0.1, 3.0)
+            low = max(open_price - rng.uniform(0.1, 3.0), 0.01)
+            close = rng.uniform(low, high)
+            price = close
+
+        def to_decimal(value: float) -> Decimal:
+            return Decimal(str(round(value, 6)))
+
+        bars.append(
+            Bar(
+                ts=BASE_TS + timedelta(minutes=index),
+                open=to_decimal(open_price),
+                high=to_decimal(high),
+                low=to_decimal(low),
+                close=to_decimal(close),
+                volume=Decimal("1000"),
+                amount=Decimal("100000"),
+            )
+        )
+    return bars
 
 
 def expected_atr(bars: list[Bar]) -> Decimal:
@@ -300,3 +348,101 @@ def test_short_history_yields_none_atr14_on_final_observation(count: int) -> Non
     result = run(make_series(count), lookback_bars=5)
 
     assert result.final_observation.features[KEY_A].atr14 is None
+
+
+def test_atr14_matches_talib_prefixes_on_seeded_gap_flat_extreme_series() -> None:
+    bars = make_seeded_series(120)
+    policy = RecordingPolicy()
+
+    result = run(bars, lookback_bars=7, policy=policy)
+    observations = all_observations(result, policy)
+
+    assert len(observations) == len(bars)
+    for bar_count, observation in enumerate(observations, start=1):
+        atr14 = observation.features[KEY_A].atr14
+        if bar_count < 15:
+            assert atr14 is None
+        else:
+            assert atr14 == expected_atr(bars[:bar_count])
+
+
+def test_atr14_prefix_observations_unchanged_when_appending_future() -> None:
+    prefix = make_series(20)
+    extended = prefix + make_seeded_series(10, start=20)
+    prefix_policy = RecordingPolicy()
+    extended_policy = RecordingPolicy()
+
+    prefix_result = run(prefix, lookback_bars=5, policy=prefix_policy)
+    run(extended, lookback_bars=5, policy=extended_policy)
+
+    prefix_observations = all_observations(prefix_result, prefix_policy)
+    assert extended_policy.observations[: len(prefix_observations)] == prefix_observations
+
+
+def test_backtest_advances_one_atr_update_per_visible_instrument_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bars_a = make_seeded_series(20, seed=1)
+    bars_b = make_seeded_series(17, seed=2, start=3)
+    update_calls = 0
+    original_update = WilderATRState.update
+
+    def counting_update(
+        self: WilderATRState, high: float, low: float, close: float
+    ) -> Decimal | None:
+        nonlocal update_calls
+        update_calls += 1
+        return original_update(self, high, low, close)
+
+    def forbidden_talib_atr(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("热路径不应重新调用 TA-Lib 全历史 ATR")
+
+    monkeypatch.setattr(WilderATRState, "update", counting_update)
+    monkeypatch.setattr(talib, "ATR", forbidden_talib_atr)
+
+    run_multi({KEY_A: bars_a, KEY_B: bars_b}, lookback_bars=5)
+
+    assert update_calls == len(bars_a) + len(bars_b)
+
+
+class InitialStopPolicy:
+    """在 ATR14 首次可用的决策点用真实 helper 计算初始止损并请求开仓。"""
+
+    def __init__(self) -> None:
+        self.observations: list[Observation] = []
+        self.opened = False
+
+    def __call__(self, observation: Observation) -> Action:
+        self.observations.append(observation)
+        if self.opened or observation.positions:
+            return Action()
+        window = observation.features[KEY_A]
+        stop_price = initial_stop_price(
+            window,
+            direction=Direction.LONG,
+            reference_price=window.bars[-1].close,
+            price_tick=Decimal("1"),
+        )
+        if stop_price is None:
+            return Action()
+        self.opened = True
+        return Action(opens=[Open(instrument_key=KEY_A, stop_price=stop_price)])
+
+
+def test_atr14_drives_initial_stop_in_end_to_end_run() -> None:
+    bars = make_series(16)
+    policy = InitialStopPolicy()
+
+    result = run(bars, lookback_bars=5, policy=policy)
+
+    expected_15 = expected_atr(bars[:15])
+    assert policy.observations[14].features[KEY_A].atr14 == expected_15
+    assert policy.observations[14].positions == ()
+    assert len(result.final_observation.positions) == 1
+    lot = result.final_observation.positions[0]
+    expected_stop = (
+        Decimal("114") - Decimal("2") * expected_15
+    ).to_integral_value(rounding=ROUND_FLOOR)
+    assert lot.initial_stop == expected_stop
+    assert lot.initial_stop > 0
+    assert result.final_observation.features[KEY_A].atr14 == expected_atr(bars)

@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 import math
+import random
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import numpy as np
@@ -21,7 +23,7 @@ import pytest
 import talib
 
 from app.domain.enums import Exchange, Interval
-from app.domain.indicators import ArrayManager
+from app.domain.indicators import ArrayManager, WilderATRState, wilder_atr
 from app.domain.market import BarData
 
 
@@ -503,3 +505,152 @@ def test_warmup_values_are_nan(am: ArrayManager) -> None:
     assert np.isnan(am.trange(array=True)[:1]).all()
     assert np.isnan(am.atr(14, array=True)[:14]).all()
     assert not np.isnan(am.atr(14, array=True)[14:]).any()
+
+
+# ----------------------------------------------------------------------
+# 逐根 Wilder ATR 状态
+# ----------------------------------------------------------------------
+
+
+def _atr_input_series(
+    count: int, *, seed: int = 20261222
+) -> tuple[list[float], list[float], list[float]]:
+    """构造含跳空、平价、极端振幅与长序列的合法固定种子 OHLC。"""
+    rng = random.Random(seed)
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    price = 100.0
+    for index in range(count):
+        if index % 19 == 0:
+            price *= 1.45 if index % 38 == 0 else 0.7
+        if index % 13 == 0:
+            high = low = close = max(price, 0.5)
+        elif index % 17 == 0:
+            high = price * 20.0
+            low = max(price * 0.05, 0.01)
+            close = max(price, 0.01)
+        else:
+            anchor = max(price, 0.5)
+            high = anchor + rng.uniform(0.1, 3.0)
+            low = max(anchor - rng.uniform(0.1, 3.0), 0.01)
+            close = rng.uniform(low, high)
+            price = close
+        highs.append(high)
+        lows.append(low)
+        closes.append(close)
+    return highs, lows, closes
+
+
+def _expected_atr_decimal(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    period: int = 14,
+) -> Decimal | None:
+    raw = wilder_atr(highs, lows, closes, period)
+    if not math.isfinite(raw):
+        return None
+    return Decimal(str(raw))
+
+
+@pytest.mark.parametrize("period", [1, 2, 14, 20])
+def test_wilder_atr_state_matches_talib_for_every_prefix(period: int) -> None:
+    highs, lows, closes = _atr_input_series(160)
+    state = WilderATRState(period)
+
+    for index in range(len(closes)):
+        got = state.update(highs[index], lows[index], closes[index])
+        expected = _expected_atr_decimal(
+            highs[: index + 1],
+            lows[: index + 1],
+            closes[: index + 1],
+            period,
+        )
+        assert got == expected, f"prefix={index + 1} period={period}"
+        assert state.value == got
+        assert state.tr_count == index
+
+
+def test_wilder_atr_state_warmup_boundaries_and_first_value() -> None:
+    highs, lows, closes = _atr_input_series(16)
+    state = WilderATRState(14)
+
+    for index in range(14):
+        assert state.update(highs[index], lows[index], closes[index]) is None
+    assert state.value is None
+    assert state.tr_count == 13
+
+    first = state.update(highs[14], lows[14], closes[14])
+    assert first is not None
+    assert first == _expected_atr_decimal(highs[:15], lows[:15], closes[:15])
+    assert state.tr_count == 14
+
+    second = state.update(highs[15], lows[15], closes[15])
+    assert second == _expected_atr_decimal(highs[:16], lows[:16], closes[:16])
+
+
+def test_wilder_atr_state_reset_restarts_from_scratch() -> None:
+    highs, lows, closes = _atr_input_series(30)
+    state = WilderATRState(14)
+    first_values = [
+        state.update(highs[index], lows[index], closes[index])
+        for index in range(len(closes))
+    ]
+
+    state.reset()
+    assert state.tr_count == 0
+    assert state.value is None
+    second_values = [
+        state.update(highs[index], lows[index], closes[index])
+        for index in range(len(closes))
+    ]
+    assert second_values == first_values
+
+
+def test_wilder_atr_state_non_finite_matches_talib() -> None:
+    highs, lows, closes = _atr_input_series(16)
+    variants = [
+        ("last_all_inf", 15, float("inf"), float("inf"), float("inf")),
+        ("last_high_inf", 15, float("inf"), None, None),
+        ("mid_close_inf", 14, None, None, float("inf")),
+        ("mid_close_nan", 14, None, None, float("nan")),
+        ("last_all_nan", 15, float("nan"), float("nan"), float("nan")),
+    ]
+    for variant, mutate_index, high, low, close in variants:
+        h = list(highs)
+        lo = list(lows)
+        c = list(closes)
+        if high is not None:
+            h[mutate_index] = high
+        if low is not None:
+            lo[mutate_index] = low
+        if close is not None:
+            c[mutate_index] = close
+
+        state = WilderATRState(14)
+        for index in range(len(c)):
+            got = state.update(h[index], lo[index], c[index])
+            expected = _expected_atr_decimal(
+                h[: index + 1], lo[: index + 1], c[: index + 1]
+            )
+            assert got == expected, f"variant={variant} prefix={index + 1}"
+
+
+def test_wilder_atr_baseline_rejects_empty_sequences() -> None:
+    with pytest.raises(ValueError):
+        wilder_atr([], [], [])
+    with pytest.raises(ValueError):
+        wilder_atr([1.0], [1.0, 2.0], [1.0])
+
+
+@pytest.mark.parametrize("period", [0, -1])
+def test_wilder_atr_state_rejects_non_positive_period(period: int) -> None:
+    with pytest.raises(ValueError):
+        WilderATRState(period)
+
+
+@pytest.mark.parametrize("period", [True, 1.5, "14"])
+def test_wilder_atr_state_rejects_non_integral_period(period: Any) -> None:
+    with pytest.raises(TypeError):
+        WilderATRState(period)
