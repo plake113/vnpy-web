@@ -97,23 +97,36 @@ async def test_missing_token_raises_config_error(monkeypatch: pytest.MonkeyPatch
 async def test_minute_bar_keeps_source_close_time(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_tushare(
         monkeypatch,
-        [[{
-            "trade_time": "2026-11-17 09:31:00",
-            "open": 3500.0,
-            "high": 3502.0,
-            "low": 3499.0,
-            "close": 3501.0,
-            "vol": 10,
-            "amount": None,
-            "oi": None,
-        }]],
+        [
+            [
+                {
+                    "trade_time": "2026-11-17 09:31:00",
+                    "open": 3500.0,
+                    "high": 3502.0,
+                    "low": 3499.0,
+                    "close": 3501.0,
+                    "vol": 10,
+                    "amount": None,
+                    "oi": None,
+                }
+            ]
+        ],
     )
     feed = TushareDataFeed(token="token", calls_per_minute=60000)
 
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
+    bars = result.bars
 
     assert len(bars) == 1
     assert bars[0].datetime == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
+    assert result.evidence.source == "TUSHARE"
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "provider_parameter"
+    assert dict(result.evidence.parameters) == {
+        "api": "pro_bar",
+        "freq": "1min",
+        "adj": None,
+    }
     # 缺失字段按 0 处理
     assert bars[0].turnover == 0
     assert bars[0].open_interest == 0
@@ -123,35 +136,57 @@ async def test_minute_bar_keeps_source_close_time(monkeypatch: pytest.MonkeyPatc
 async def test_daily_bar_uses_local_1500_close(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_tushare(
         monkeypatch,
-        [[{
-            "trade_date": "20261117",
-            "open": 3500,
-            "high": 3520,
-            "low": 3490,
-            "close": 3510,
-            "vol": 1000,
-            "amount": 3500000,
-            "oi": 5000,
-        }]],
+        [
+            [
+                {
+                    "trade_date": "20261117",
+                    "open": 3500,
+                    "high": 3520,
+                    "low": 3490,
+                    "close": 3510,
+                    "vol": 1000,
+                    "amount": 3500000,
+                    "oi": 5000,
+                }
+            ]
+        ],
     )
     feed = TushareDataFeed(token="token", calls_per_minute=60000)
 
-    bars = await feed.query_bar_history(make_request(interval=Interval.DAILY))
+    result = await feed.query_bar_history(make_request(interval=Interval.DAILY))
+    bars = result.bars
 
     assert bars[0].datetime == datetime(2026, 11, 17, 15, 0, tzinfo=TZ)
+    assert result.evidence.parameters["freq"] == "D"
+    assert result.evidence.parameters["adj"] is None
 
 
 async def test_rows_without_open_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     install_fake_tushare(
         monkeypatch,
-        [[
-            {"trade_time": "2026-11-17 09:31:00", "open": None, "high": 1, "low": 1, "close": 1},
-            {"trade_time": "2026-11-17 09:32:00", "open": 3500, "high": 1, "low": 1, "close": 1},
-        ]],
+        [
+            [
+                {
+                    "trade_time": "2026-11-17 09:31:00",
+                    "open": None,
+                    "high": 1,
+                    "low": 1,
+                    "close": 1,
+                },
+                {
+                    "trade_time": "2026-11-17 09:32:00",
+                    "open": 3500,
+                    "high": 1,
+                    "low": 1,
+                    "close": 1,
+                },
+            ]
+        ],
     )
     feed = TushareDataFeed(token="token", calls_per_minute=60000)
 
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
+    bars = result.bars
 
     assert len(bars) == 1
     assert bars[0].datetime.minute == 32
@@ -171,10 +206,14 @@ async def test_pagination_walks_back_from_oldest_row(monkeypatch: pytest.MonkeyP
     calls = install_fake_tushare(monkeypatch, [page_one, page_two])
 
     feed = SmallPageFeed(token="token", calls_per_minute=60000)
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
+    bars = result.bars
 
     assert len(calls) == 2
+    assert all("adj" in call and call["adj"] is None for call in calls)
     assert calls[1]["end_date"] == "2026-11-17 09:30:00"
+    assert result.evidence.parameters["adj"] is None
+    assert result.evidence.adjustment_mode.value == "none"
     # 翻页回退一个周期只用于避开已取到的 09:31，不把源收盘时刻减 1 分钟
     assert [bar.datetime.minute for bar in bars] == [15, 31, 32]
 
@@ -210,3 +249,66 @@ def test_asset_classification_matches_heuristics() -> None:
     assert feed.to_asset("830799", Exchange.BJSE) == "E"
     assert feed.to_asset("899050", Exchange.BJSE) == "I"
     assert feed.to_asset("rb2410", Exchange.XSGE) == "FT"
+
+
+async def test_retry_attempts_each_pass_explicit_adj_none_and_evidence_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """失败重试时每次实际 SDK 调用都显式传 adj=None，证据与实际实参一致。"""
+    import asyncio
+
+    module = types.ModuleType("tushare")
+    calls: list[dict[str, Any]] = []
+    attempts = 0
+
+    def set_token(token: str) -> None:
+        module.token = token
+
+    def pro_api() -> types.ModuleType:
+        return module
+
+    def pro_bar(**kwargs: Any) -> FakeFrame:
+        nonlocal attempts
+        calls.append(kwargs)
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("transient timeout")
+        return FakeFrame(
+            [
+                {
+                    "trade_time": "2026-11-17 09:31:00",
+                    "open": 3500.0,
+                    "high": 3502.0,
+                    "low": 3499.0,
+                    "close": 3501.0,
+                    "vol": 10,
+                }
+            ]
+        )
+
+    module.set_token = set_token
+    module.pro_api = pro_api
+    module.pro_bar = pro_bar
+    monkeypatch.setitem(sys.modules, "tushare", module)
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+
+    feed = TushareDataFeed(token="token", calls_per_minute=60000)
+    result = await feed.query_bar_history(make_request(interval=Interval.MINUTE))
+
+    assert len(calls) == 2
+    assert attempts == 2
+    assert all(call["adj"] is None for call in calls)
+    assert all("adj" in call for call in calls)
+    assert [call["freq"] for call in calls] == ["1min", "1min"]
+    assert [call["ts_code"] for call in calls] == ["RB2410.SHF", "RB2410.SHF"]
+    assert [call["asset"] for call in calls] == ["FT", "FT"]
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "provider_parameter"
+    assert result.evidence.parameters["api"] == "pro_bar"
+    assert result.evidence.parameters["freq"] == calls[-1]["freq"]
+    assert result.evidence.parameters["adj"] == calls[-1]["adj"]
+    assert len(result.bars) == 1

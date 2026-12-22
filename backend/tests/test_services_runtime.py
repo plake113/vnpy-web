@@ -23,12 +23,20 @@ from app.core.exceptions import BadRequestError
 from app.domain.accounts import AccountData
 from app.domain.contracts import ContractData
 from app.domain.enums import Direction, Exchange, Interval, Offset, OrderType, Product, Status
-from app.domain.market import BarData, HistoryRequest, SubscribeRequest, TickData
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    SubscribeRequest,
+    TickData,
+)
 from app.domain.orders import CancelRequest, OrderData, OrderRequest
 from app.domain.positions import PositionData
 from app.domain.quotes import QuoteRequest
 from app.domain.trades import TradeData
-from app.integrations.datafeed import DataFeed
+from app.integrations.datafeed import BarHistoryResult, DataFeed
 from app.integrations.gateway import EventSink, Gateway, SettingValue
 from app.services.trading.runtime import (
     DataFeedConflictError,
@@ -206,17 +214,25 @@ class FakeDataFeed(DataFeed):
     async def close(self) -> None:
         self.closed = True
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
         self.bar_requests.append(request)
-        return [
-            BarData(
-                gateway_name="FAKE_FEED",
-                symbol=request.symbol,
-                exchange=request.exchange,
-                datetime=datetime(2024, 1, 2, 9, 0),
-                close_price=3500,
-            )
-        ]
+        return BarHistoryResult(
+            bars=(
+                BarData(
+                    gateway_name="FAKE_FEED",
+                    symbol=request.symbol,
+                    exchange=request.exchange,
+                    datetime=datetime(2024, 1, 2, 9, 0),
+                    close_price=3500,
+                ),
+            ),
+            evidence=BarHistoryEvidence(
+                source="FAKE_FEED",
+                adjustment_mode=AdjustmentMode.NONE,
+                evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+                parameters={"adj": None},
+            ),
+        )
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         return [make_tick()]

@@ -4,14 +4,17 @@
 CLI 可以配合系统计划任务（cron / 计划任务）运行，失败可重跑（增量按 key 幂等），
 也不需要为长任务在 API 进程里自造任务表。
 
-导入只写 ``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``；把 delta 并回
-``ts_major`` 是另一件事（``python -m app.cli.market_store merge`` / 见 README）。
+导入只写 ``{market_root}/{1m,d}/_delta/date=YYYY-MM-DD/``，每批带结构化无复权证据与
+行级 ``ingest_batch_id``（schema v3）；把 delta 并回 ``ts_major`` 是另一件事
+（``python -m app.cli.market_store merge`` / 见 README）。
 
 用法::
 
-    # 本地 CSV（零依赖）
+    # 本地 CSV（零依赖）；来源标签与无复权声明必须显式提供，无默认值
     python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \\
-        --symbol rb2410 --exchange XSGE --interval 1m
+        --symbol rb2410 --exchange XSGE --interval 1m \\
+        --source-label '<operator_source_label>' \\
+        --no-adjustment-declaration none
 
     # TuShare（需要 TUSHARE_TOKEN）
     python -m app.cli.market_history sync --source tushare \\
@@ -77,6 +80,17 @@ def build_parser() -> argparse.ArgumentParser:
     import_csv.add_argument("--timezone", default=None, help="CSV 时间列时区，默认取配置")
     import_csv.add_argument("--start", default=None, help="起始时间（含），可省略")
     import_csv.add_argument("--end", default=None, help="结束时间（含），可省略")
+    import_csv.add_argument(
+        "--source-label",
+        required=True,
+        help="操作者提供的 CSV 来源标签（必填，无默认值）",
+    )
+    import_csv.add_argument(
+        "--no-adjustment-declaration",
+        required=True,
+        choices=["none"],
+        help="操作者显式声明这些 K 线不复权（必填，只能是 none）",
+    )
 
     sync = subparsers.add_parser("sync", help="从网络数据源同步 K 线")
     sync.add_argument("--source", required=True, choices=["tushare", "xt"], help="数据源")
@@ -136,7 +150,18 @@ async def run_import_csv(
     exchange = _parse_exchange(args.exchange)
     interval = None if args.kind == "tick" else Interval(args.interval)
 
-    datafeed = CsvDataFeed(args.file, timezone=timezone)
+    source_label = getattr(args, "source_label", None)
+    if not isinstance(source_label, str):
+        raise ValueError("CSV 导入必须显式提供 --source-label")
+    declaration = getattr(args, "no_adjustment_declaration", None)
+    if not isinstance(declaration, str):
+        raise ValueError("CSV 导入必须显式提供 --no-adjustment-declaration")
+    datafeed = CsvDataFeed(
+        args.file,
+        timezone=timezone,
+        source_label=source_label,
+        no_adjustment_declaration=declaration,
+    )
     await datafeed.init()
 
     request = HistoryRequest(
@@ -151,7 +176,11 @@ async def run_import_csv(
     if args.kind == "tick":
         result = await service.ingest_ticks(datafeed, request)
     else:
-        result = await service.ingest_bars(datafeed, request)
+        result = await service.ingest_bars(
+            datafeed,
+            request,
+            entry_point="cli.market_history.import_csv",
+        )
 
     print(
         f"导入完成：{result.instrument_key} "

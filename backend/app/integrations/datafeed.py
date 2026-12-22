@@ -21,17 +21,37 @@
 - ``init`` 负责登录 / 校验凭证 / 建立会话，失败抛异常；``close`` 释放资源且可重复调用；
   无状态（纯 HTTP 查询）的数据源可以不覆盖这两个方法；
 - ``query_bar_history`` 必须有实现，``query_tick_history`` 默认表示不支持；
-- 返回值是**批次**（当前用 ``list``）。tick 体量大时的流式 / 列式传输按
-  行情数据平面的分阶段计划演进，届时再修改端口签名。
+- K 线返回值是结构化批次 :class:`BarHistoryResult`（行 + 来源 / 复权证据）；
+  Tick 仍返回行列表。流式 / 列式传输按行情数据平面的分阶段计划演进。
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
-from app.domain.market import BarData, HistoryRequest, TickData
+from app.domain.market import (
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    TickData,
+)
 
-__all__ = ["DataFeed"]
+__all__ = ["BarHistoryResult", "DataFeed"]
+
+
+@dataclass(frozen=True, slots=True)
+class BarHistoryResult:
+    """结构化 K 线查询结果：本次批次的行 + 与调用绑定的复权证据。
+
+    只需要行的调用方读取 :attr:`bars`；入库链路同时消费 :attr:`evidence`。
+    """
+
+    bars: tuple[BarData, ...]
+    evidence: BarHistoryEvidence
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bars", tuple(self.bars))
 
 
 class DataFeed(ABC):
@@ -57,10 +77,10 @@ class DataFeed(ABC):
         return None
 
     @abstractmethod
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
-        """查询历史 K 线，返回一个批次。
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
+        """查询历史 K 线，返回结构化批次（行 + 本次调用的复权证据）。
 
-        - 查无数据返回空列表，不返回 ``None``；
+        - 查无数据返回空 ``bars`` 的结果，不返回 ``None``；证据仍须完整绑定本次调用；
         - 查询失败抛异常，由 service / API 转换成用户可见错误；
         - ``request.interval`` 为空时由实现决定默认周期，或直接拒绝。
         """

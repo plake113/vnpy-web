@@ -34,8 +34,15 @@ from zoneinfo import ZoneInfo
 
 from app.core.config import get_settings
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, HistoryRequest, TickData
-from app.integrations.datafeed import DataFeed
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    TickData,
+)
+from app.integrations.datafeed import BarHistoryResult, DataFeed
 from app.integrations.datafeeds.common import (
     DAILY_CLOSE_TIME,
     as_float,
@@ -205,15 +212,37 @@ class XtDataFeed(DataFeed):
 
     # ------------------------------------------------------------------ 查询
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
-        """查询 K 线（分钟 / 日线），返回清洗后的升序列表。"""
+    def _bar_evidence(self, interval: Interval) -> BarHistoryEvidence:
+        """按本次实际传给 SDK 的复权实参生成无复权证据（不依赖默认值）。"""
+        actual = _XT_DIVIDEND_TYPE
+        normalized = actual.strip().lower() if isinstance(actual, str) else actual
+        mode = (
+            AdjustmentMode.NONE
+            if normalized == "none"
+            else AdjustmentMode.ADJUSTED
+        )
+        return BarHistoryEvidence(
+            source=self.datafeed_name,
+            adjustment_mode=mode,
+            evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+            parameters={
+                "api": "get_local_data",
+                "period": self.INTERVAL_MAP[interval],
+                "dividend_type": actual,
+                "fill_data": False,
+            },
+        )
+
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
+        """查询 K 线（分钟 / 日线），返回结构化批次（行 + 本次调用证据）。"""
         interval = request.interval
         if interval is None or interval is Interval.TICK:
             raise DataFeedConfigError("XT K 线查询需要分钟 / 日线周期")
 
         frame = await self._load_frame(request)
+        evidence = self._bar_evidence(interval)
         if frame is None:
-            return []
+            return BarHistoryResult(bars=(), evidence=evidence)
 
         bars: list[BarData] = []
         auction_bar: BarData | None = None
@@ -266,7 +295,7 @@ class XtDataFeed(DataFeed):
             auction_bar = None
             bars.append(bar)
 
-        return dedupe_bars(bars)
+        return BarHistoryResult(bars=tuple(dedupe_bars(bars)), evidence=evidence)
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         """查询 Tick 历史（含五档盘口），返回清洗后的升序列表。"""
@@ -366,6 +395,8 @@ class XtDataFeed(DataFeed):
         end_text = end.strftime("%Y%m%d%H%M%S")
 
         self._xtdata.download_history_data(xt_symbol, xt_interval, start_text, end_text)
+        # 复权参数显式传入实际变量，证据从同一变量生成。
+        dividend_type = _XT_DIVIDEND_TYPE
         payload = self._xtdata.get_local_data(
             [],
             [xt_symbol],
@@ -373,7 +404,7 @@ class XtDataFeed(DataFeed):
             start_text,
             end_text,
             -1,
-            _XT_DIVIDEND_TYPE,
+            dividend_type,
             False,
         )
 

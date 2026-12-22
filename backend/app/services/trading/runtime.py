@@ -245,8 +245,9 @@ class TradingRuntime(EventSink):
         datafeed_name: str,
         request: HistoryRequest,
     ) -> list[BarData]:
-        """通过数据源查询历史 K 线（不回到网关）。"""
-        return await self.get_datafeed(datafeed_name).query_bar_history(request)
+        """通过数据源查询历史 K 线（不回到网关）；只取结构化结果中的行。"""
+        result = await self.get_datafeed(datafeed_name).query_bar_history(request)
+        return list(result.bars)
 
     async def query_tick_history(
         self,

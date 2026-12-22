@@ -20,21 +20,65 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime as Datetime
 from decimal import Decimal
+from enum import StrEnum
 from math import isfinite
+from types import MappingProxyType
 
 from app.domain.base import BaseData, InstrumentKeyMixin
 from app.domain.enums import Exchange, Interval
 
 __all__ = [
+    "AdjustmentEvidenceType",
+    "AdjustmentMode",
     "BarData",
+    "BarHistoryEvidence",
     "HistoryRequest",
     "SubscribeRequest",
     "TickData",
     "validate_ohlc_prices",
 ]
+
+
+class AdjustmentMode(StrEnum):
+    """K 线复权状态；只有 ``NONE`` 允许作为新写入的提交证据。"""
+
+    NONE = "none"
+    ADJUSTED = "adjusted"
+    UNKNOWN = "unknown"
+    MIXED = "mixed"
+
+
+class AdjustmentEvidenceType(StrEnum):
+    """无复权证据的来源类型。"""
+
+    PROVIDER_PARAMETER = "provider_parameter"
+    OPERATOR_ASSERTION = "operator_assertion"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class BarHistoryEvidence:
+    """一次 K 线查询返回的结构化来源与复权证据。
+
+    ``parameters`` 必须记录本次调用实际传给数据源 SDK 的参数（或 CSV 导入时操作者
+    的声明），不得根据数据源名称反推。仅需 K 线行的调用方可直接读取
+    :attr:`app.integrations.datafeed.BarHistoryResult.bars`；入库链路消费完整证据。
+    """
+
+    source: str
+    adjustment_mode: AdjustmentMode
+    evidence_type: AdjustmentEvidenceType
+    parameters: Mapping[str, object] = field(default_factory=dict)
+    source_label: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "parameters", MappingProxyType(dict(self.parameters))
+        )
 
 
 def validate_ohlc_prices(

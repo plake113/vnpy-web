@@ -31,7 +31,11 @@ from datetime import datetime
 from app.core.exceptions import AppException, BadRequestError
 from app.domain.enums import Interval
 from app.domain.market import BarData, HistoryRequest, validate_ohlc_prices
-from app.integrations.datafeed import DataFeed
+from app.integrations.datafeed import BarHistoryResult, DataFeed
+from app.services.market_ledger import (
+    IngestAttribution,
+    validate_evidence,
+)
 from app.services.market_store import MarketStore
 
 __all__ = ["HistoryIngestService", "IngestResult", "SyncReport"]
@@ -52,6 +56,7 @@ class IngestResult:
     fetched: int
     start: datetime | None
     end: datetime | None
+    batch_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,13 +79,37 @@ class HistoryIngestService:
 
     # ------------------------------------------------------------------ 单批导入
 
-    async def ingest_bars(self, datafeed: DataFeed, request: HistoryRequest) -> IngestResult:
+    async def ingest_bars(
+        self,
+        datafeed: DataFeed,
+        request: HistoryRequest,
+        *,
+        entry_point: str = "history.ingest_bars",
+    ) -> IngestResult:
         """查询并写入一个合约的 K 线批次（``bar.datetime`` 为 aware 收盘时刻，
         落到 ``_delta/{1m|d}/date=.../``）。
 
+        写入前强制校验结构化结果中的来源 / 复权证据、每行标的与周期；任何缺失、
+        冲突、未知或已复权证据都整批拒绝，不产生分区文件或批次账本记录。
+
+        ``entry_point`` 会原样写入批次账本，标识实际调用入口（如 CLI CSV 导入）。
+
         :raises BadRequestError: 请求周期非法 / 没有对应布局、请求时间不是 aware、
-            或适配器返回了无时区 / 周期不符的数据
+            证据非法、或适配器返回了无时区 / 标的或周期不符 / OHLC 非法数据
         """
+        return await self._ingest_bars(
+            datafeed,
+            request,
+            entry_point=entry_point,
+        )
+
+    async def _ingest_bars(
+        self,
+        datafeed: DataFeed,
+        request: HistoryRequest,
+        *,
+        entry_point: str,
+    ) -> IngestResult:
         interval = request.interval
         if interval is None or interval is Interval.TICK:
             raise BadRequestError("K 线导入需要分钟 / 小时 / 日线周期")
@@ -92,8 +121,23 @@ class HistoryIngestService:
 
         self._require_aware(request)
 
-        bars = await datafeed.query_bar_history(request)
+        result = await datafeed.query_bar_history(request)
+        if not isinstance(result, BarHistoryResult):
+            raise BadRequestError(
+                "K 线查询必须返回结构化 BarHistoryResult（行 + 来源与复权证据）",
+                code="INVALID_EVIDENCE",
+            )
+        try:
+            validate_evidence(
+                result.evidence,
+                expected_source=datafeed.datafeed_name,
+            )
+        except ValueError as exc:
+            raise BadRequestError(str(exc), code="INVALID_EVIDENCE") from exc
+
+        bars = list(result.bars)
         if not bars:
+            # 空结果不创建批次、不写账本；证据仍须绑定本次调用并通过校验。
             return IngestResult(
                 datafeed_name=datafeed.datafeed_name,
                 instrument_key=request.instrument_key,
@@ -101,15 +145,25 @@ class HistoryIngestService:
                 fetched=0,
                 start=None,
                 end=None,
+                batch_id=None,
             )
 
         for index, bar in enumerate(bars):
-            self._prepare_bar(bar, interval, datafeed.datafeed_name)
+            self._prepare_bar(bar, request, interval, datafeed.datafeed_name)
             self._validate_prices(bar, request.instrument_key, index)
 
+        attribution = IngestAttribution(
+            evidence=result.evidence,
+            entry_point=entry_point,
+            request_start=request.start,
+            request_end=request.end,
+        )
         try:
             written = await asyncio.to_thread(
-                self._store.append_delta, bars, interval=interval
+                self._store.append_delta,
+                bars,
+                interval=interval,
+                attribution=attribution,
             )
         except ValueError as exc:
             raise BadRequestError(str(exc), code="INVALID_BAR") from exc
@@ -121,6 +175,7 @@ class HistoryIngestService:
             fetched=written,
             start=min(bar.datetime for bar in bars),
             end=max(bar.datetime for bar in bars),
+            batch_id=getattr(written, "batch_id", None),
         )
 
     async def ingest_ticks(self, datafeed: DataFeed, request: HistoryRequest) -> IngestResult:
@@ -148,7 +203,11 @@ class HistoryIngestService:
 
         for request in requests:
             try:
-                result = await self.ingest_bars(datafeed, request)
+                result = await self._ingest_bars(
+                    datafeed,
+                    request,
+                    entry_point="history.sync_bars",
+                )
             except AppException as exc:
                 failures.append((request.instrument_key, exc.message))
                 logger.warning("同步失败：%s %s", request.instrument_key, exc.message)
@@ -172,10 +231,22 @@ class HistoryIngestService:
                 )
 
     @staticmethod
-    def _prepare_bar(bar: BarData, interval: Interval, datafeed_name: str) -> None:
+    def _prepare_bar(
+        bar: BarData,
+        request: HistoryRequest,
+        interval: Interval,
+        datafeed_name: str,
+    ) -> None:
         if bar.datetime.tzinfo is None:
             raise BadRequestError(
                 f"数据源 {datafeed_name} 返回了无时区的 K 线时间：{bar.datetime.isoformat()}"
+            )
+
+        if bar.instrument_key != request.instrument_key:
+            raise BadRequestError(
+                f"数据源 {datafeed_name} 返回的标的 {bar.instrument_key!r} "
+                f"与请求 {request.instrument_key!r} 不一致",
+                code="INVALID_BAR",
             )
 
         if bar.interval is None:
@@ -183,7 +254,8 @@ class HistoryIngestService:
         elif bar.interval is not interval:
             raise BadRequestError(
                 f"数据源 {datafeed_name} 返回的周期 {bar.interval.value} "
-                f"与请求 {interval.value} 不符"
+                f"与请求 {interval.value} 不符",
+                code="INVALID_BAR",
             )
 
         if not bar.gateway_name:

@@ -47,9 +47,7 @@ class LocalDataCall:
         self.args = args
         self.kwargs = kwargs
         self.period: Any = args[2] if len(args) > 2 else kwargs.get("period")
-        self.dividend_type: Any = (
-            args[6] if len(args) > 6 else kwargs.get("dividend_type")
-        )
+        self.dividend_type: Any = args[6] if len(args) > 6 else kwargs.get("dividend_type")
 
 
 def install_fake_xt(
@@ -74,9 +72,7 @@ def install_fake_xt(
         def get_instrument_detail(self, symbol: str) -> dict[str, str]:
             return {"symbol": symbol}
 
-        def download_history_data(
-            self, symbol: str, interval: str, start: str, end: str
-        ) -> None:
+        def download_history_data(self, symbol: str, interval: str, start: str, end: str) -> None:
             self.downloaded.append((symbol, interval, start, end))
 
         def get_local_data(self, *args: Any, **kwargs: Any) -> dict[str, FakeFrame]:
@@ -157,11 +153,17 @@ async def test_minute_bar_keeps_source_close_time(monkeypatch: pytest.MonkeyPatc
     )
     feed = XtDataFeed(username="client")
 
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
+    bars = result.bars
 
     assert len(bars) == 1
     assert bars[0].datetime == datetime(2026, 11, 17, 9, 31, tzinfo=TZ)
     assert bars[0].gateway_name == "XT"
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "provider_parameter"
+    assert result.evidence.source == "XT"
+    assert result.evidence.parameters["dividend_type"] == "none"
+    assert result.evidence.parameters["period"] == "1m"
 
 
 async def test_incomplete_daily_bar_is_filtered(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,7 +178,8 @@ async def test_incomplete_daily_bar_is_filtered(monkeypatch: pytest.MonkeyPatch)
         now_provider=lambda: datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
     )
 
-    bars = await feed.query_bar_history(make_request(interval=Interval.DAILY))
+    result = await feed.query_bar_history(make_request(interval=Interval.DAILY))
+    bars = result.bars
 
     assert len(bars) == 1
     assert bars[0].datetime == datetime(2026, 11, 16, 15, 0, tzinfo=TZ)
@@ -209,9 +212,8 @@ async def test_stock_auction_bar_is_merged_into_first_bar(
     install_fake_xt(monkeypatch, FakeFrame(rows))
     feed = XtDataFeed(username="client")
 
-    bars = await feed.query_bar_history(
-        make_request(symbol="600000", exchange=Exchange.XSHG)
-    )
+    result = await feed.query_bar_history(make_request(symbol="600000", exchange=Exchange.XSHG))
+    bars = result.bars
 
     assert len(bars) == 1
     bar = bars[0]
@@ -319,7 +321,7 @@ async def test_minute_bar_requests_none_and_returns_raw_ohlc(
     xtd = install_fake_xt(monkeypatch, raw, adjusted_frame=adjusted)
     feed = XtDataFeed(username="client")
 
-    bars = await feed.query_bar_history(
+    result = await feed.query_bar_history(
         make_request(
             symbol="600000",
             exchange=Exchange.XSHG,
@@ -328,16 +330,18 @@ async def test_minute_bar_requests_none_and_returns_raw_ohlc(
             end=datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
         )
     )
+    bars = result.bars
 
-    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
-        ("1m", "none")
-    ]
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "provider_parameter"
+    assert result.evidence.parameters["api"] == "get_local_data"
+    assert result.evidence.parameters["dividend_type"] == "none"
+    assert result.evidence.parameters["period"] == "1m"
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [("1m", "none")]
     assert [b.symbol for b in bars] == ["600000", "600000"]
     assert [b.exchange for b in bars] == [Exchange.XSHG, Exchange.XSHG]
     assert [b.datetime for b in bars] == [pre, post]
-    assert [
-        (b.open_price, b.high_price, b.low_price, b.close_price) for b in bars
-    ] == [
+    assert [(b.open_price, b.high_price, b.low_price, b.close_price) for b in bars] == [
         (10.50, 10.80, 10.40, 10.60),
         (9.20, 9.40, 9.10, 9.30),
     ]
@@ -368,7 +372,7 @@ async def test_daily_bar_requests_none_and_returns_raw_ohlc(
         now_provider=lambda: datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
     )
 
-    bars = await feed.query_bar_history(
+    result = await feed.query_bar_history(
         make_request(
             symbol="600000",
             exchange=Exchange.XSHG,
@@ -377,19 +381,21 @@ async def test_daily_bar_requests_none_and_returns_raw_ohlc(
             end=datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
         )
     )
+    bars = result.bars
 
-    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
-        ("1d", "none")
-    ]
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [("1d", "none")]
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "provider_parameter"
+    assert result.evidence.parameters["api"] == "get_local_data"
+    assert result.evidence.parameters["period"] == xtd.local_data_calls[0].period
+    assert result.evidence.parameters["dividend_type"] == xtd.local_data_calls[0].dividend_type
     assert [b.symbol for b in bars] == ["600000", "600000"]
     assert [b.exchange for b in bars] == [Exchange.XSHG, Exchange.XSHG]
     assert [b.datetime for b in bars] == [
         datetime(2026, 11, 13, 15, 0, tzinfo=TZ),
         datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
     ]
-    assert [
-        (b.open_price, b.high_price, b.low_price, b.close_price) for b in bars
-    ] == [
+    assert [(b.open_price, b.high_price, b.low_price, b.close_price) for b in bars] == [
         (10.50, 10.80, 10.40, 10.60),
         (9.20, 9.40, 9.10, 9.30),
     ]
@@ -435,9 +441,7 @@ async def test_tick_requests_none_and_keeps_parsing_and_filtering(
 
     ticks = await feed.query_tick_history(make_request(interval=None))
 
-    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
-        ("tick", "none")
-    ]
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [("tick", "none")]
     assert len(ticks) == 1
     tick = ticks[0]
     assert tick.datetime == moment

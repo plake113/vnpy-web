@@ -36,8 +36,15 @@ from zoneinfo import ZoneInfo
 
 from app.core.config import get_settings
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, HistoryRequest, TickData
-from app.integrations.datafeed import DataFeed
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    TickData,
+)
+from app.integrations.datafeed import BarHistoryResult, DataFeed
 from app.integrations.datafeeds.common import (
     as_float,
     dedupe_bars,
@@ -109,13 +116,34 @@ class CsvDataFeed(DataFeed):
         "last_price",
     )
 
-    def __init__(self, path: str | Path, *, timezone: str | None = None) -> None:
-        """绑定文件路径与时区；不读文件，``init`` 时才校验存在性。
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        timezone: str | None = None,
+        source_label: str,
+        no_adjustment_declaration: str,
+    ) -> None:
+        """绑定文件路径、时区与操作者提供的无复权声明。
+
+        ``source_label`` 与 ``no_adjustment_declaration`` 必须由操作者显式给出，
+        两者均无默认值；声明只能是精确的 ``"none"``（不复权）。
 
         :param timezone: 时间列时区；为空时读 ``Settings.datafeed_timezone``
         """
+        if not isinstance(source_label, str) or not source_label.strip():
+            raise DataFeedConfigError("CSV 导入必须显式提供非空的来源标签（source_label）")
+        if not isinstance(no_adjustment_declaration, str) or not (
+            no_adjustment_declaration.strip().lower() == "none"
+        ):
+            raise DataFeedConfigError(
+                "CSV 导入必须显式声明不复权（no_adjustment_declaration='none'）；"
+                f"实际为 {no_adjustment_declaration!r}"
+            )
         self._path = Path(path)
         self._tz = ZoneInfo(timezone or get_settings().datafeed_timezone)
+        self._source_label = source_label.strip()
+        self._no_adjustment_declaration = "none"
         self._headers: list[str] | None = None
 
     # ------------------------------------------------------------------ 生命周期
@@ -136,8 +164,8 @@ class CsvDataFeed(DataFeed):
 
     # ------------------------------------------------------------------ 查询
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
-        """读取 K 线行并返回目标合约在请求区间内的数据（升序、去重）。"""
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
+        """读取 K 线行并返回目标合约在请求区间内的结构化批次（升序、去重）。"""
         self._require_columns(self.bar_columns)
 
         rows = await asyncio.to_thread(self._read_rows)
@@ -153,7 +181,16 @@ class CsvDataFeed(DataFeed):
 
             bars.append(bar)
 
-        return dedupe_bars(bars)
+        evidence = BarHistoryEvidence(
+            source=self.datafeed_name,
+            source_label=self._source_label,
+            adjustment_mode=AdjustmentMode.NONE,
+            evidence_type=AdjustmentEvidenceType.OPERATOR_ASSERTION,
+            parameters={
+                "declaration": self._no_adjustment_declaration,
+            },
+        )
+        return BarHistoryResult(bars=tuple(dedupe_bars(bars)), evidence=evidence)
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         """读取 Tick 行并返回目标合约在请求区间内的数据（升序、去重）。"""

@@ -55,11 +55,20 @@ def make_request(
 
 
 async def test_bar_query_is_sorted_deduped_and_aware(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, BAR_CSV), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
 
+    bars = result.bars
+
+    assert result.evidence.source == "CSV"
+    assert result.evidence.source_label == "manual-csv"
+    assert result.evidence.adjustment_mode.value == "none"
+    assert result.evidence.evidence_type.value == "operator_assertion"
+    assert dict(result.evidence.parameters) == {"declaration": "none"}
     assert [bar.datetime for bar in bars] == [
         datetime(2026, 11, 17, 9, 30, tzinfo=TZ),
         datetime(2026, 11, 17, 9, 32, tzinfo=TZ),
@@ -73,45 +82,66 @@ async def test_bar_query_is_sorted_deduped_and_aware(tmp_path: Path) -> None:
 
 
 async def test_bar_query_filters_by_time_range(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, BAR_CSV), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
-    bars = await feed.query_bar_history(
+    result = await feed.query_bar_history(
         make_request(start=datetime(2026, 11, 17, 9, 31, tzinfo=TZ))
     )
+    bars = result.bars
 
     assert [bar.datetime.minute for bar in bars] == [32]
 
 
 async def test_bar_query_ignores_other_symbols(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, BAR_CSV), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
-    bars = await feed.query_bar_history(make_request())
+    result = await feed.query_bar_history(make_request())
+
+    bars = result.bars
 
     assert {bar.instrument_key for bar in bars} == {"rb2410.XSGE"}
 
 
 async def test_interval_column_is_used_when_request_has_no_interval(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, BAR_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, BAR_CSV), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
-    bars = await feed.query_bar_history(make_request(interval=None))
+    result = await feed.query_bar_history(make_request(interval=None))
+
+    bars = result.bars
 
     assert bars[0].interval is Interval.MINUTE
 
 
 async def test_interval_falls_back_to_request(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, NO_INTERVAL_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, NO_INTERVAL_CSV),
+        source_label="manual-csv",
+        no_adjustment_declaration="none",
+    )
     await feed.init()
 
-    bars = await feed.query_bar_history(make_request(interval=Interval.HOUR))
+    result = await feed.query_bar_history(make_request(interval=Interval.HOUR))
+
+    bars = result.bars
 
     assert bars[0].interval is Interval.HOUR
 
 
 async def test_missing_interval_raises(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, NO_INTERVAL_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, NO_INTERVAL_CSV),
+        source_label="manual-csv",
+        no_adjustment_declaration="none",
+    )
     await feed.init()
 
     with pytest.raises(DataFeedConfigError, match="interval"):
@@ -120,7 +150,9 @@ async def test_missing_interval_raises(tmp_path: Path) -> None:
 
 async def test_missing_required_column_raises(tmp_path: Path) -> None:
     broken = BAR_CSV.replace("close,volume", "volume")
-    feed = CsvDataFeed(write_csv(tmp_path, broken))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, broken), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
     with pytest.raises(DataFeedConfigError, match="缺少必需列"):
@@ -128,14 +160,18 @@ async def test_missing_required_column_raises(tmp_path: Path) -> None:
 
 
 async def test_missing_file_raises(tmp_path: Path) -> None:
-    feed = CsvDataFeed(tmp_path / "nope.csv")
+    feed = CsvDataFeed(
+        tmp_path / "nope.csv", source_label="manual-csv", no_adjustment_declaration="none"
+    )
 
     with pytest.raises(DataFeedConfigError, match="不存在"):
         await feed.init()
 
 
 async def test_tick_query_parses_prices_and_dedupes(tmp_path: Path) -> None:
-    feed = CsvDataFeed(write_csv(tmp_path, TICK_CSV))
+    feed = CsvDataFeed(
+        write_csv(tmp_path, TICK_CSV), source_label="manual-csv", no_adjustment_declaration="none"
+    )
     await feed.init()
 
     ticks = await feed.query_tick_history(make_request(interval=None))
@@ -145,3 +181,35 @@ async def test_tick_query_parses_prices_and_dedupes(tmp_path: Path) -> None:
     assert ticks[0].bid_price_1 == 3502
     assert ticks[0].ask_volume_1 == 8
     assert ticks[0].datetime == datetime(2026, 11, 17, 9, 30, 0, 500_000, tzinfo=TZ)
+
+
+@pytest.mark.parametrize(
+    ("source_label", "declaration", "match"),
+    [
+        ("", "none", "来源标签"),
+        ("   ", "none", "来源标签"),
+        (None, "none", "来源标签"),
+        ("manual-csv", "", "不复权"),
+        ("manual-csv", "qfq", "不复权"),
+        ("manual-csv", None, "不复权"),
+    ],
+)
+def test_constructor_requires_explicit_source_label_and_no_adjustment_declaration(
+    tmp_path: Path,
+    source_label: object,
+    declaration: object,
+    match: str,
+) -> None:
+    """CSV 无默认来源标签与声明；非法参数在打开文件前拒绝。"""
+    path = write_csv(tmp_path, BAR_CSV)
+    before = path.read_bytes()
+
+    with pytest.raises(DataFeedConfigError, match=match):
+        CsvDataFeed(
+            path,
+            source_label=source_label,  # type: ignore[arg-type]
+            no_adjustment_declaration=declaration,  # type: ignore[arg-type]
+        )
+
+    assert path.read_bytes() == before
+    assert not (tmp_path / "_meta").exists()

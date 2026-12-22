@@ -29,6 +29,10 @@ def import_args(path: Path, exchange: str = "XSGE") -> list[str]:
         exchange,
         "--interval",
         "1m",
+        "--source-label",
+        "test-csv",
+        "--no-adjustment-declaration",
+        "none",
     ]
 
 
@@ -66,6 +70,29 @@ def test_parser_rejects_unsupported_intervals_for_sync(interval: str) -> None:
         )
 
 
+def test_parser_requires_csv_source_label_and_no_adjustment_declaration(tmp_path: Path) -> None:
+    path = tmp_path / "bars.csv"
+    path.write_text(BAR_CSV, encoding="utf-8")
+    base = [
+        "import-csv",
+        "--file",
+        str(path),
+        "--symbol",
+        "rb2410",
+        "--exchange",
+        "XSGE",
+        "--interval",
+        "1m",
+    ]
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(base)
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--source-label", "x"])
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--source-label", "x", "--no-adjustment-declaration", "qfq"])
+
+
 async def test_import_csv_writes_delta(market_root: Path, tmp_path: Path) -> None:
     path = tmp_path / "bars.csv"
     path.write_text(BAR_CSV, encoding="utf-8")
@@ -83,18 +110,26 @@ async def test_import_csv_writes_delta(market_root: Path, tmp_path: Path) -> Non
 
         # 合并后才在 ts_major 里可见：2 根，按 UTC 存储
         store.merge("2026-11")
-        stored = store.bars(
+        stored = store.bars_with_attribution(
             "rb2410.XSGE",
             Interval.MINUTE,
             datetime(2026, 11, 17, 1, 0, tzinfo=UTC),
             datetime(2026, 11, 17, 2, 0, tzinfo=UTC),
         )
+        record = store._ledger.lookup([stored[0].ingest_batch_id])[stored[0].ingest_batch_id]
     finally:
         store.close()
 
-    assert [bar.close_price for bar in stored] == [3500.5, 3501.0]
+    assert [item.bar.close_price for item in stored] == [3500.5, 3501.0]
+    assert len({item.ingest_batch_id for item in stored}) == 1
+    assert record.source == "CSV"
+    assert record.source_label == "test-csv"
+    assert record.entry_point == "cli.market_history.import_csv"
+    assert record.adjustment_mode.value == "none"
+    assert record.evidence_type.value == "operator_assertion"
+    assert record.evidence_parameters["declaration"] == "none"
     # CSV 的 datetime 是收盘时刻：09:31 上海 → 01:31 UTC，不再回退 1 分钟
-    assert [bar.datetime for bar in stored] == [
+    assert [item.bar.datetime for item in stored] == [
         datetime(2026, 11, 17, 1, 31, tzinfo=UTC),
         datetime(2026, 11, 17, 1, 32, tzinfo=UTC),
     ]

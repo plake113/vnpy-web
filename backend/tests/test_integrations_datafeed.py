@@ -16,8 +16,15 @@ from datetime import datetime
 import pytest
 
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, HistoryRequest, TickData
-from app.integrations.datafeed import DataFeed
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    TickData,
+)
+from app.integrations.datafeed import BarHistoryResult, DataFeed
 
 
 class FakeDataFeed(DataFeed):
@@ -37,11 +44,22 @@ class FakeDataFeed(DataFeed):
     async def close(self) -> None:
         self.closed = True
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
         if not self.initialized:
             raise RuntimeError("数据源未初始化")
         self.requests.append(request)
-        return [bar for bar in self.bars if bar.instrument_key == request.instrument_key]
+        bars = tuple(
+            bar for bar in self.bars if bar.instrument_key == request.instrument_key
+        )
+        return BarHistoryResult(
+            bars=bars,
+            evidence=BarHistoryEvidence(
+                source="FAKE",
+                adjustment_mode=AdjustmentMode.NONE,
+                evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+                parameters={"adj": None},
+            ),
+        )
 
 
 class BarOnlyDataFeed(DataFeed):
@@ -49,8 +67,16 @@ class BarOnlyDataFeed(DataFeed):
 
     datafeed_name = "BAR_ONLY"
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
-        return []
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
+        return BarHistoryResult(
+            bars=(),
+            evidence=BarHistoryEvidence(
+                source="BAR_ONLY",
+                adjustment_mode=AdjustmentMode.NONE,
+                evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+                parameters={"adj": None},
+            ),
+        )
 
 
 def make_request(symbol: str = "rb2410") -> HistoryRequest:
@@ -89,9 +115,14 @@ async def test_query_bar_history_returns_batch_and_forwards_request() -> None:
     await datafeed.init()
     request = make_request()
 
-    bars = await datafeed.query_bar_history(request)
+    result = await datafeed.query_bar_history(request)
+    bars = result.bars
 
     assert [bar.close_price for bar in bars] == [3500, 3501]
+    assert result.evidence.source == "FAKE"
+    assert result.evidence.adjustment_mode is AdjustmentMode.NONE
+    assert result.evidence.evidence_type is AdjustmentEvidenceType.PROVIDER_PARAMETER
+    assert result.evidence.parameters["adj"] is None
     assert datafeed.requests == [request]
     assert datafeed.requests[0].instrument_key == "rb2410.XSGE"
 
@@ -100,16 +131,19 @@ async def test_query_bar_history_filters_by_instrument() -> None:
     datafeed = FakeDataFeed([make_bar("rb2410"), make_bar("IF2412")])
     await datafeed.init()
 
-    bars = await datafeed.query_bar_history(make_request("rb2410"))
+    result = await datafeed.query_bar_history(make_request("rb2410"))
+    bars = result.bars
 
     assert [bar.symbol for bar in bars] == ["rb2410"]
 
 
-async def test_query_without_data_returns_empty_list() -> None:
+async def test_query_without_data_returns_empty_structured_result() -> None:
     datafeed = FakeDataFeed()
     await datafeed.init()
 
-    assert await datafeed.query_bar_history(make_request()) == []
+    result = await datafeed.query_bar_history(make_request())
+    assert result.bars == ()
+    assert result.evidence.source == "FAKE"
 
 
 async def test_query_before_init_raises() -> None:

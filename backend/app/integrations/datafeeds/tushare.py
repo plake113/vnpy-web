@@ -34,8 +34,15 @@ from zoneinfo import ZoneInfo
 
 from app.core.config import get_settings
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, HistoryRequest, TickData
-from app.integrations.datafeed import DataFeed
+from app.domain.market import (
+    AdjustmentEvidenceType,
+    AdjustmentMode,
+    BarData,
+    BarHistoryEvidence,
+    HistoryRequest,
+    TickData,
+)
+from app.integrations.datafeed import BarHistoryResult, DataFeed
 from app.integrations.datafeeds.common import (
     INTERVAL_DELTA,
     RateLimiter,
@@ -54,6 +61,9 @@ from app.integrations.datafeeds.errors import (
 __all__ = ["TushareDataFeed"]
 
 logger = logging.getLogger(__name__)
+
+#: 显式传给 ``pro_bar`` 的复权参数；每一页、每次重试都传，不依赖 SDK 默认值。
+_TUSHARE_ADJUSTMENT: str | None = None
 
 
 class TushareDataFeed(DataFeed):
@@ -154,8 +164,27 @@ class TushareDataFeed(DataFeed):
 
     # ------------------------------------------------------------------ 查询
 
-    async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
-        """查询 K 线；分页取全后统一清洗、去重、升序返回。
+    def _bar_evidence(self, interval: Interval) -> BarHistoryEvidence:
+        actual = _TUSHARE_ADJUSTMENT
+        normalized = actual.strip().lower() if isinstance(actual, str) else actual
+        mode = (
+            AdjustmentMode.NONE
+            if actual is None or normalized == "none"
+            else AdjustmentMode.ADJUSTED
+        )
+        return BarHistoryEvidence(
+            source=self.datafeed_name,
+            adjustment_mode=mode,
+            evidence_type=AdjustmentEvidenceType.PROVIDER_PARAMETER,
+            parameters={
+                "api": "pro_bar",
+                "freq": self.INTERVAL_MAP[interval],
+                "adj": actual,
+            },
+        )
+
+    async def query_bar_history(self, request: HistoryRequest) -> BarHistoryResult:
+        """查询 K 线；分页取全后返回结构化批次（行 + 本次调用证据）。
 
         :raises DataFeedConfigError: 周期或交易所不受支持
         """
@@ -180,7 +209,10 @@ class TushareDataFeed(DataFeed):
         rows = await self._fetch_pages(ts_code, asset, freq, request)
         bars = [bar for row in rows if (bar := self._to_bar(row, request)) is not None]
 
-        return dedupe_bars(bars)
+        return BarHistoryResult(
+            bars=tuple(dedupe_bars(bars)),
+            evidence=self._bar_evidence(interval),
+        )
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         """TuShare 不提供 Tick 历史。"""
@@ -251,12 +283,14 @@ class TushareDataFeed(DataFeed):
         date_format = "%Y%m%d" if freq == "D" else "%Y-%m-%d %H:%M:%S"
 
         def invoke() -> Any:
+            # 每页、每次重试都显式传 adj，不省略也不依赖 SDK 默认值。
             return self._ts.pro_bar(
                 ts_code=ts_code,
                 start_date=start.strftime(date_format),
                 end_date=end.strftime(date_format),
                 asset=asset,
                 freq=freq,
+                adj=_TUSHARE_ADJUSTMENT,
             )
 
         def convert() -> list[dict[str, Any]]:
