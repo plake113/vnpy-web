@@ -52,6 +52,34 @@ _Avoid_: `valid_from`、有效期起点
 **回测环境 (`BacktestEnvironment`)**：
 引擎显式依赖的运行环境，拥有 **交易日历**、按标的的 **合约交易规格** 与 **可交易性**；缺失、为空或键与规格不一致时在推进前拒绝。
 
+## 行情归属与批次账本
+
+**复权模式 (`AdjustmentMode`)**：
+行情价格是否经过公司行为调整的声明，取值为 `none`（无复权）/ `adjusted`（已复权）/ `unknown`（未知）；新提交只接受 `none`，`mixed` 仅用于范围分类。
+
+**归属证据 (`BarHistoryEvidence`)**：
+与一次数据源 K 线查询绑定的结构化证明：来源 `source`、操作者来源标签 `source_label`、复权模式 `adjustment_mode`、证据类型 `evidence_type` 与实际调用参数 `parameters`。证据由适配器按真实请求生成，不能从数据源名称推断；缺失、冲突、未知或非 `none` 一律拒绝。
+
+**证据类型 (`AdjustmentEvidenceType`)**：
+- `provider_parameter`：由数据源请求参数直接证明（如 TuShare `pro_bar` 的 `adj=None`、XT 的 `dividend_type="none"`）；
+- `operator_assertion`：操作者显式声明（CSV 导入必须提供来源标签与无复权声明，无默认值），与 `provider_parameter` 分开报告；
+- `unknown`：没有可靠证据（旧行 / 迁移行），回测严格拒绝。
+
+**批次 ID (`ingest_batch_id`)**：
+标识一次非空 K 线写入批次的全局唯一不可变 ID，行级落盘在分钟 / 日线 Parquet 的可空列中（schema v3）。同一批新值与新批次 ID 一起覆盖；旧行与 v2 迁移行为 `NULL`（语义 `unknown`），只有离线迁移路径会写 `NULL`。`ingest_bars` 的一次非空调用对应一个批次，`sync_bars` 每个标的各一个批次。
+
+**批次账本 (`MarketLedger`)**：
+行情库 `_meta/ingest_ledger` 下独立于 PostgreSQL 的追加式批次记录，按 UTC 记账月分段（`records-YYYY-MM.jsonl`）并维护可重建的 `index-YYYY-MM.jsonl`。记录包含批次 ID、来源 / 来源标签、入口、周期、标的、请求窗口、实际首末时间与写入行数（同键去重前 / 后）、复权模式、证据类型与参数 / 声明、记录时间，以及绑定批次身份与规范化证据的摘要和内容摘要。提交后不可变；记录不代表行情连续性保证。
+
+**pending 事务 / 恢复**：
+跨日期 K 线写入先在写锁内准备全部临时分区与 pending 记录并备份被替换旧分区，全部发布就绪后才提交账本；中途失败回滚 / 恢复旧版本，已提交后的清理中断保留结果。重启、重试或下次合并前先处理遗留状态，重试必须使用新批次 ID。
+
+**归属校验 (`AttributionValidation`)**：
+回测在策略调用与结果发布前，按候选日线实际使用的批次批量查询账本，核验每行批次 ID、已提交、完整性、标的、周期、实际时间范围与无复权模式；任一缺失 / `NULL` / 未知 / 已复权 / 悬挂 / 未提交 / 篡改 / 不一致都拒绝整次运行并报告标的、日期范围与原因。规则版本固定为 `ATTRIBUTION_VALIDATION_RULE_VERSION = "1"`，并写入结果包 `manifest.validation`。
+
+**旧行 (`NULL` 归属)**：
+schema v2 迁移或未经过新写入管道的行，`ingest_batch_id = NULL`，无法证明来源与无复权；不得在回测中跳过、截断、补标签或放宽校验来使用，只能通过新管道重新写入合格批次。
+
 ## 仓位批次
 
 **仓位批次 (lot)**：

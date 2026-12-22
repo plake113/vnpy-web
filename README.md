@@ -11,7 +11,10 @@
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
 `python -m app.cli.backtest run|show`（单标的日线首版，结果只落文件，不接 API / 数据库 /
-页面 / 调度）；前端只有空白模板；纸面 / 回放网关尚未开始。
+页面 / 调度）；行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
+批次账本，回测严格校验归属后才运行（结果包 schema v2，旧 v1 只读兼容）；前端只有空白模板；
+纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
+[归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
 验收与覆盖矩阵见 [回测 V2 全量验收与覆盖矩阵](docs/design/2026-12-21-回测V2全量验收与覆盖矩阵.md)，
 术语见 [GLOSSARY.md](GLOSSARY.md)，协作约定见 [AGENTS.md](AGENTS.md)。
@@ -42,12 +45,12 @@ vnpy/                            # 仓库根目录
 ├── GLOSSARY.md                  # 领域术语
 ├── MIGRATION.md                 # 历史迁移台账（已归档，不再维护）
 ├── docs/
-│   ├── adr/                     # 决策记录（0001–0005）
+│   ├── adr/                     # 决策记录（0001–0006）
 │   ├── design/                  # 设计文档（含回测 V2 设计与指标口径）
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
 │   ├── schema.sql               # 当前数据库结构（唯一事实）
-│   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局与时间迁移等）
+│   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
 │   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show
@@ -64,7 +67,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、结果包、发布、指标、只读查看）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -238,9 +241,11 @@ asyncio.run(service.confirm_failure(records[0].failure_id))
 ```bash
 cd backend
 
-# 1) CSV：零依赖，先把管道跑通
+# 1) CSV：零依赖，先把管道跑通；来源标签与无复权声明必须由操作者显式提供（无默认值）
 python -m app.cli.market_history import-csv --file data/rb2410_1m.csv \
-    --symbol rb2410 --exchange XSGE --interval 1m
+    --symbol rb2410 --exchange XSGE --interval 1m \
+    --source-label '<operator_source_label>' \
+    --no-adjustment-declaration none
 
 # 2) 网络数据源：按区间同步（delta 按 key 幂等，重拉安全）
 python -m app.cli.market_history sync --source tushare \
@@ -251,6 +256,13 @@ python -m app.cli.market_history sync --source tushare \
 
 约定：
 
+- **适配器返回结构化证据，写入前严格校验无复权**：`query_bar_history` 返回
+  `BarHistoryResult`（bars + 来源 / 来源标签 / 复权模式 / 证据类型 / 实际调用参数）；
+  XT 显式传 `dividend_type="none"`，TuShare 每页 / 每次重试显式传 `adj=None`，CSV 仅接受
+  操作者声明的 `--no-adjustment-declaration none`（证据类型 `operator_assertion`，与
+  `provider_parameter` 分开报告）。缺失、冲突、未知、已复权、行级标的 / 周期不匹配都在
+  写入前拒绝；空结果不产生批次；`ingest_bars` 一次非空调用对应一个批次，`sync_bars`
+  每个标的各一个批次；公开 K 线写入口都显式接受归属，不根据数据源名称推断参数；
 - **周期只有 1m / d**：小时线由 1m 聚合得到，入库链路不生成；`--interval 1h` 会被拒绝；
 - **所有 K 线时间戳都是收盘时刻**（与策略契约 `Bar.ts` 一致，UTC aware 输出）；
   CSV 的 `datetime` 直接按收盘时刻解释，日线需写完整时刻（例如 `15:00:00`）；
@@ -260,8 +272,10 @@ python -m app.cli.market_history sync --source tushare \
   delta 按收盘时刻的 UTC 日期分区；
 - **按 `(mic, symbol, ts)` 增量更新**：增量区按周期与 UTC 日期分区，同一分区内
   upsert；同一天重导 / 局部补采只覆盖同名键（其他标的、其他分钟、其他 MIC 保持不变），
-  同一批内重复键以最后一条为准；写入先落临时文件、校验后原子替换分区文件，
-  替换成功后才清理旧版 `part-<uuid>.parquet`；
+  同一批内重复键以最后一条为准；同一批新值与新的 `ingest_batch_id` 一起覆盖，未涉及的
+  行原归属不变，派生布局原样复制；写入先落临时文件、校验后原子替换分区文件（跨日期写入
+  作为一个批次事务：全部临时分区 / 校验 / pending 记录就绪后发布，全部就绪才提交账本，
+  中途失败回滚旧分区，重试使用新批次 ID），替换成功后才清理旧版 `part-<uuid>.parquet`；
 - `sync` 不再有「按已入库水位续跑」：水位原来存在 PostgreSQL 概览查询里，行情链路离开 PG
   后没有这个便宜入口；delta 按 key 幂等，重拉整段是安全的；
 - Tick（`--kind tick`）落盘尚未实现，会明确报错，不会写进半成品结构；
@@ -280,13 +294,22 @@ DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta�
 ├── 1m/_delta/date=YYYY-MM-DD/data.parquet        # 增量区（按 key upsert；兼容旧 part-<uuid>.parquet）
 ├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日收盘（上海 15:00 = 07:00 UTC）
 ├── d/_delta/date=YYYY-MM-DD/data.parquet
+├── _meta/ingest_ledger/records-YYYY-MM.jsonl   # 批次账本（按月追加、不可变；UTC 记账月）
+├── _meta/ingest_ledger/index-YYYY-MM.jsonl     # 可重建的批次 ID → 记录位置索引
+├── _meta/ingest_txn/                           # 跨日期写入的 pending 事务与旧分区备份
 └── _meta/{schema.json, symbol_layout.json, month=YYYY-MM.json, symbols.json} # 结构说明、分桶版本状态、行数与首末收盘时刻
 ```
 
-当前结构是 **`schema_version: 2`**：所有 `ts` 都是 UTC **收盘时刻**（naive UTC 墙钟存储，
-`MarketStore` 边界转 aware UTC 返回）。旧行情库是 v1「开始时刻」口径，新代码会直接拒绝，
-不会把旧数据当新口径读。v1 → v2 的一次性迁移（先完整备份 SHA-256 对账，再逐文件原地
-`os.replace`，支持断点续跑与全量逐行验证）：
+当前结构是 **`schema_version: 3`**：所有 `ts` 都是 UTC **收盘时刻**（naive UTC 墙钟存储，
+`MarketStore` 边界转 aware UTC 返回）；分钟 / 日线末尾追加可空 `ingest_batch_id`。新写入的
+每一行都带非空批次 ID，并与 `_meta/ingest_ledger` 中已提交的批次记录（来源、入口、周期、
+标的、请求 / 实际窗口、去重前后行数、复权模式、证据类型与参数、记录时间、证据 / 内容摘要）
+对应；记录不可变、按 UTC 记账月分段，查询走可重建索引，索引损坏 / 尾行异常可在打开或追加
+前修复。旧行（含 v2 迁移行）`ingest_batch_id = NULL`，只有离线迁移路径会写 `NULL`，回测
+严格拒绝；运行时拒绝 v2 目录，不混用版本。
+
+旧行情库 v1 → v2 的一次性迁移（先完整备份 SHA-256 对账，再逐文件原地 `os.replace`，支持
+断点续跑与全量逐行验证）：
 
 ```bash
 cd backend
@@ -298,6 +321,23 @@ python scripts/migrate_market_time.py verify   --backup-root D:/data/market.v1-b
 
 迁移只做 `1m` 两份布局 + 日线 + 两类 `_delta` 的时间平移和 `_meta` 重建；详见
 [ADR-0004](docs/adr/0004-行情库ts统一为收盘时刻.md)。备份目录不自动删除，验收后再由维护者决定。
+
+v2 → v3 的离线迁移工具只写独立目标目录，源目录只读、拒绝原地覆盖，先盘点容量 / 备份恢复点，
+旧行与未合并 delta 写 `NULL` 并保留，重建分钟分桶，逐列 / 键集 / OHLCVA 验证通过后才发布
+`_meta/migration_v3.json` 的 `complete` 标记；中断或校验失败不产生正式 v3：
+
+```bash
+cd backend
+python scripts/migrate_market_attribution.py inventory --source '<v2_source>' --target '<v3_target>'
+python scripts/migrate_market_attribution.py migrate   --source '<v2_source>' --target '<v3_target>'
+python scripts/migrate_market_attribution.py verify    --source '<v2_source>' --target '<v3_target>'
+```
+
+**真实库尚未迁移 / 切换**：真实迁移与 rollout 必须先等 #69 完成盘点与方案、获得维护者
+明确批准，再在独立目录用有代表性的日线 / 分钟数据试点并确认常用回测区间、容量与回滚，
+详见 [ADR-0006](docs/adr/0006-行情批次归属与无复权证据.md) 与
+[隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)。旧行缺失归属时回测严格
+拒绝，不得用迁移或放宽校验绕过。
 
 **为什么两份布局**：同一份文件不可能同时对「按时间的横截面」和「按标的的时序」都快。
 `ts_major` 文件内按 `(ts, symbol)` 排，单日横截面只扫 5/10,140 个 row group（0.14 秒），
@@ -341,6 +381,7 @@ python -m app.cli.market_store merge --month 2026-09
 - **按月份挑文件**：先按时间区间算出候选月文件，再作为参数交给 `read_parquet`，
   不会为了过滤打开全部 273 个文件；
 - **合并**：先写 `.tmp` 再 `os.replace` 原子替换；去重键 `(mic, symbol, ts)`、delta 优先。
+  合并只消费已提交版本，保留每行 `ingest_batch_id`，并在动盘前处理遗留 pending 事务；
   合并**不自动刷新 `_meta`**（重算走 `python scripts/build_meta.py`，几秒），
   也不删 delta 文件（合并幂等，保留便于追溯）；
 - **查询超时 5 秒**（`MarketStore(timeout_s=...)`）：超时用 `conn.interrupt()` 中断，
@@ -354,8 +395,12 @@ python -m app.cli.market_store merge --month 2026-09
 
 回测 V2 是当前唯一的回测实现，直接在 v1 领域实现上原地升级，不保留并行 v1 引擎或兼容开关。
 首版交付的是**单标的日线**：真实日线从 `MarketStore` 读取，以 `000300.XSHG` 日线作为参考
-交易日历校验请求区间和候选品种逐会话完整性；交易规格由 `instruments` 元数据与显式参数组装
-（缺失即报错，不默认手数、费用、滑点或最小变动）；可交易性只显式使用 `AlwaysTradable`
+交易日历校验请求区间和候选品种逐会话完整性；同时从同一次读取取得行级归属，在策略调用与
+结果发布前批量查询批次账本，校验全部候选日线（含 lookback）的批次 ID、已提交、完整性、
+标的、周期、实际范围与无复权模式；任一缺失 / `NULL` / 未知 / 已复权 / 断链 / 未提交 / 篡改 /
+不一致都拒绝整次运行并报告标的、日期范围与原因，不跳过、不截断、不换源、不补标签；跨来源
+但各自合格可以通过；交易规格由 `instruments` 元数据与显式参数组装（缺失即报错，不默认
+手数、费用、滑点或最小变动）；可交易性只显式使用 `AlwaysTradable`
 overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
 
 完整契约、事件顺序、结果 schema 与 A–E 全部指标公式见
@@ -366,8 +411,9 @@ overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
 
 ### 前置条件
 
-- 行情库为 `schema_version: 2`，含目标标的的 `d` 日线和参考日历标的 `000300.XSHG` 日线
-  （默认 `MARKET_ROOT`，可用 `--market-root` 覆盖）；
+- 行情库为 `schema_version: 3`，含目标标的的 `d` 日线与行级归属（非 `NULL` 且账本已提交），
+  以及参考日历标的 `000300.XSHG` 日线（默认 `MARKET_ROOT`，可用 `--market-root` 覆盖）；
+  旧 v2 目录或迁移后仍为 `NULL` 的旧行会被拒绝；
 - 目标标的区间两端是参考日历会话（`Asia/Shanghai` 本地日期、两端包含），区间内该标的自首个
   有效会话起到区间末逐会话有且仅有一根日线；平台不补行、不换标的、不做标的筛选；
 - 后端数据库可连接以读取 `instruments` 元数据（`tick_size` / `lot_size` / `currency`）；
@@ -409,8 +455,13 @@ python -m app.cli.backtest show '<result_directory>'
 
 ### 结果包与指标
 
-每个结果目录固定包含六个文件，schema 版本为 `1`、口径版本 `formula_version = "1"`、
-引擎标识 `backtest-v2` / `1`：
+每个结果目录固定包含六个文件，当前 schema 版本为 `2`、口径版本 `formula_version = "1"`、
+引擎标识 `backtest-v2` / `1`。schema v2 的 `manifest.json` 新增 `validation` 块，由通过归属
+校验的运行上下文生成（校验行数、批次列表及来源 / 证据类型、规则版本
+`ATTRIBUTION_VALIDATION_RULE_VERSION = "1"`），发布时不重扫行情库；`price_adjustment.mode`
+仍为 `"none"`。数据快照身份在原有价格 / 日历外加入有序
+`(instrument_key, ts, ingest_batch_id)` 与批次证据 / 内容摘要，因此相同 OHLCVA、不同来源
+归属会产生不同 `snapshot_id`。旧 schema v1 结果包保持只读兼容、原文件不改写：
 
 ```text
 manifest.json      运行输入、策略/引擎/口径版本、规格来源、数据快照 ID、未执行验证
@@ -421,7 +472,8 @@ trades.jsonl       逐笔平仓交易（含费用、净盈亏、持仓跨度）
 metrics.json       A–E 指标、单位、无定义原因、不适用/未执行项与明细结构
 ```
 
-`metrics.json` 中 A–E 共 72 个指标只从落盘的 `trades.jsonl` / `daily.jsonl` 派生：A 基础交易
+`metrics.json` 中 A–E 共 72 个指标只从落盘的 `trades.jsonl` / `daily.jsonl` 派生
+（`formula_version` 仍为 `"1"`，公式口径未变）：A 基础交易
 统计与已平仓盈亏、B 账户收益/复利年化/实际月度与双曲线回撤及补偿比率、C 利润集中度/连续
 盈亏/持仓周期/去离群辅助/月历季节桶、D 日频风险调整指标与日度分布、E 仓位/时间/占用。收益率与
 比率统一用小数形式（`0.05` = 5%），派生值 `ROUND_HALF_UP` 保留 10 位小数；无定义输出 `null`

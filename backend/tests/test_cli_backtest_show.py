@@ -158,7 +158,7 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
     trades = _read_jsonl(published_directory / TRADE_FILENAME)
     metrics = _read_json(published_directory / METRICS_FILENAME)
 
-    assert "结果 schema 版本：1（口径/公式版本：1）" in output
+    assert "结果 schema 版本：2（口径/公式版本：1）" in output
     assert f"运行标识：{manifest['run_id']}" in output
     assert f"创建时间：{manifest['created_at']}" in output
     assert "策略：smoke-long（版本 1）" in output
@@ -461,15 +461,15 @@ def test_show_rejects_corrupted_jsonl_line(
     [
         (
             MANIFEST_FILENAME,
-            lambda payload: payload.update({"schema_version": 2}),
+            lambda payload: payload.update({"schema_version": 3}),
         ),
         (
             METRICS_FILENAME,
-            lambda payload: payload.update({"schema_version": 2}),
+            lambda payload: payload.update({"schema_version": 3}),
         ),
         (
             DAILY_FILENAME,
-            lambda payload: payload.update({"schema_version": 2}),
+            lambda payload: payload.update({"schema_version": 3}),
         ),
     ],
 )
@@ -506,7 +506,7 @@ def test_show_rejects_unsupported_schema_version(
     error = capsys.readouterr().err
     assert filename in error
     assert "不支持" in error
-    assert "2" in error
+    assert "3" in error
 
 
 def test_show_rejects_manifest_record_count_mismatch(

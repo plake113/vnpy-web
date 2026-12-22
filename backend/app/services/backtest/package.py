@@ -59,7 +59,7 @@ __all__ = [
 ]
 
 #: 结果包与六类产物的 schema 版本（字段或编码契约变化时递增）。
-RESULT_SCHEMA_VERSION = 1
+RESULT_SCHEMA_VERSION = 2
 
 #: 指标口径 / 公式版本；随 manifest 与 metrics 留痕。
 FORMULA_VERSION = "1"
@@ -420,6 +420,16 @@ def _manifest_payload(
             f"{spec.instrument_key!r} 不一致"
         )
     currency, currency_reason = _resolve_currency(context)
+    validation = context.attribution_validation
+    if validation is None:
+        raise ValueError(
+            "运行上下文缺少候选日线归属校验结果，禁止发布结果包"
+        )
+    if validation.checked_rows != len(context.bar_attribution):
+        raise ValueError(
+            "运行上下文校验行数与归属行数不一致："
+            f"{validation.checked_rows} != {len(context.bar_attribution)}"
+        )
     return {
         "schema": MANIFEST_SCHEMA,
         "schema_version": RESULT_SCHEMA_VERSION,
@@ -484,11 +494,15 @@ def _manifest_payload(
             "schema_version": context.market_schema_version,
             "snapshot_id": context.data_snapshot_id,
             "snapshot_id_algorithm": "sha256",
-            "snapshot_id_basis": "instrument_key、参考交易日历会话与适配后的日线 OHLCVA",
+            "snapshot_id_basis": (
+                "校验规则版本、instrument_key、参考交易日历会话、适配后的日线 "
+                "OHLCVA、有序 (instrument_key, ts, ingest_batch_id) 与批次证据摘要"
+            ),
         },
         "currency": currency,
         "currency_unavailable_reason": currency_reason,
         "price_adjustment": {"mode": "none", "description": "无复权"},
+        "validation": validation.to_payload(),
         "unexecuted_validations": {
             stage: {"status": "not_executed", "description": "未执行"}
             for stage in _UNEXECUTED_VALIDATION_STAGES

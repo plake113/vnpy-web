@@ -59,9 +59,13 @@ from app.services.backtest import (
     build_result_package,
     run_daily_backtest,
 )
+from app.services.backtest.attribution import (
+    ATTRIBUTION_VALIDATION_RULE_VERSION,
+    AttributionValidation,
+)
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 from app.services.market_store import MARKET_SCHEMA_VERSION, MarketStore
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 CANDIDATE_KEY = "600000.XSHG"
 
@@ -136,7 +140,7 @@ def write_store_rows(
                 amount=close_price * 500,
             )
         )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
 
 
 def make_store(root: Path, **overrides: Any) -> MarketStore:
@@ -310,7 +314,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
 
     manifest = parse_json_file(package.files[MANIFEST_FILENAME])
     assert manifest["schema"] == "backtest.manifest"
-    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 1
+    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 2
     assert manifest["formula_version"] == FORMULA_VERSION
     assert manifest["run_id"] == FIXED_RUN_ID
     assert manifest["created_at"] == "2024-01-05T08:30:15.123456+00:00"
@@ -352,7 +356,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
         "per_trade_risk_ratio": "0.02",
         "monthly_risk_limit_ratio": "0.06",
     }
-    assert manifest["market_data"]["schema_version"] == MARKET_SCHEMA_VERSION == 2
+    assert manifest["market_data"]["schema_version"] == MARKET_SCHEMA_VERSION == 3
     assert manifest["market_data"]["snapshot_id"] == result.context.data_snapshot_id
     assert manifest["market_data"]["snapshot_id"].startswith("sha256:")
     assert manifest["currency"] == "CNY"
@@ -370,28 +374,28 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     for stage in manifest["unexecuted_validations"].values():
         assert stage == {"status": "not_executed", "description": "未执行"}
     assert manifest["artifacts"] == {
-        MANIFEST_FILENAME: {"schema": "backtest.manifest", "schema_version": 1},
+        MANIFEST_FILENAME: {"schema": "backtest.manifest", "schema_version": 2},
         DAILY_FILENAME: {
             "schema": "backtest.daily",
-            "schema_version": 1,
+            "schema_version": 2,
             "record_count": 4,
         },
         POSITION_FILENAME: {
             "schema": "backtest.position",
-            "schema_version": 1,
+            "schema_version": 2,
             "record_count": 2,
         },
         EXECUTION_FILENAME: {
             "schema": "backtest.execution",
-            "schema_version": 1,
+            "schema_version": 2,
             "record_count": 3,
         },
         TRADE_FILENAME: {
             "schema": "backtest.trade",
-            "schema_version": 1,
+            "schema_version": 2,
             "record_count": 2,
         },
-        METRICS_FILENAME: {"schema": "backtest.metrics", "schema_version": 1},
+        METRICS_FILENAME: {"schema": "backtest.metrics", "schema_version": 2},
     }
 
     daily = parse_jsonl_file(package.files[DAILY_FILENAME])
@@ -400,7 +404,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
         zip(daily, result.context.sessions, strict=True)
     ):
         assert record["schema"] == "backtest.daily"
-        assert record["schema_version"] == 1
+        assert record["schema_version"] == 2
         assert record["as_of"] == session.isoformat()
         assert "positions" not in record
         assert record["initial_capital"] == "100000"
@@ -430,7 +434,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert [record["remaining_qty"] for record in positions] == [2800, 1400]
     for record in positions:
         assert record["schema"] == "backtest.position"
-        assert record["schema_version"] == 1
+        assert record["schema_version"] == 2
         assert record["instrument_key"] == CANDIDATE_KEY
         assert record["direction"] == "LONG"
         assert_utc_text(record["entry_time"])
@@ -455,7 +459,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert [record["qty"] for record in executions] == [2800, 1400, 1400]
     for record, event in zip(executions, result.execution_ledger, strict=True):
         assert record["schema"] == "backtest.execution"
-        assert record["schema_version"] == 1
+        assert record["schema_version"] == 2
         assert record["instrument_key"] == event.instrument_key
         assert record["reason"] == event.reason
         assert record["price"] == canonical_decimal(event.price)
@@ -469,7 +473,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert len(trades) == len(result.trades) == 2
     for record, trade in zip(trades, result.trades, strict=True):
         assert record["schema"] == "backtest.trade"
-        assert record["schema_version"] == 1
+        assert record["schema_version"] == 2
         assert record["lot_id"] == trade.lot_id == 1
         assert record["instrument_key"] == CANDIDATE_KEY
         assert record["direction"] == "LONG"
@@ -495,7 +499,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
 
     metrics = parse_json_file(package.files[METRICS_FILENAME])
     assert metrics["schema"] == "backtest.metrics"
-    assert metrics["schema_version"] == 1
+    assert metrics["schema_version"] == 2
     assert metrics["formula_version"] == FORMULA_VERSION
     trade_pnls = [Decimal(record["realized_pnl"]) for record in trades]
     wins = [pnl for pnl in trade_pnls if pnl > 0]
@@ -765,6 +769,13 @@ def _synthetic_result(
         tradability_version=ALWAYS_TRADABLE_VERSION,
         market_schema_version=MARKET_SCHEMA_VERSION,
         data_snapshot_id="sha256:synthetic",
+        bar_attribution=(),
+        attribution_validation=AttributionValidation(
+            rule_version=ATTRIBUTION_VALIDATION_RULE_VERSION,
+            checked_rows=0,
+            batches=(),
+            bar_attribution=(),
+        ),
     )
     last = snapshots[-1]
     observation = Observation(

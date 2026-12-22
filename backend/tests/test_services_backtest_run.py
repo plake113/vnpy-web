@@ -40,7 +40,7 @@ from app.services.backtest import (
     run_daily_backtest,
 )
 from app.services.market_store import MarketStore
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 CANDIDATE_KEY = "600000.XSHG"
 
@@ -112,7 +112,7 @@ def write_store_rows(
                 amount=close_price * 500,
             )
         )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
 
 
 def make_store(root: Path, **overrides: Any) -> MarketStore:
@@ -566,7 +566,7 @@ def test_invalid_ohlc_in_market_store_is_rejected_before_policy_call(
                 amount=close_price * 500,
             )
         )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
     bad_store = MarketStore(root)
     policy = PassivePolicy()
     try:

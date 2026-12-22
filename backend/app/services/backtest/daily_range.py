@@ -21,7 +21,16 @@ from zoneinfo import ZoneInfo
 from app.domain.environment import TradingCalendar
 from app.domain.strategy import Bar
 from app.domain.symbols import parse_instrument_key
-from app.services.backtest.daily import load_daily_bars, load_reference_calendar
+from app.services.backtest.attribution import (
+    AttributionValidation,
+    BarAttribution,
+    validate_candidate_attribution,
+)
+from app.services.backtest.daily import (
+    REFERENCE_CALENDAR_INSTRUMENT_KEY,
+    load_daily_bars_with_attribution,
+    load_reference_calendar,
+)
 from app.services.market_store import MarketStore
 
 __all__ = [
@@ -90,6 +99,8 @@ class ValidatedDailyInput:
     end_date: date
     calendar: TradingCalendar
     bars: tuple[Bar, ...]
+    attribution: tuple[BarAttribution, ...] = ()
+    validation: AttributionValidation | None = None
 
     @property
     def sessions(self) -> tuple[datetime, ...]:
@@ -245,11 +256,40 @@ def load_validated_daily_input(
         )
 
     query_start, query_end = _local_date_query_bounds(checked_start, checked_end)
-    reference_calendar = load_reference_calendar(store, query_start, query_end)
+    try:
+        reference_calendar = load_reference_calendar(store, query_start, query_end)
+    except ValueError as exc:
+        raise ValueError(
+            f"参考日历 {REFERENCE_CALENDAR_INSTRUMENT_KEY} 日期范围 "
+            f"{checked_start.isoformat()}..{checked_end.isoformat()} 读取失败：{exc}"
+        ) from exc
     date_range = resolve_date_range(reference_calendar, checked_start, checked_end)
-    bars = load_daily_bars(store, instrument_key, query_start, query_end)
+    try:
+        attributed = load_daily_bars_with_attribution(
+            store, instrument_key, query_start, query_end
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"标的 {instrument_key} 日期范围 {checked_start.isoformat()}.."
+            f"{checked_end.isoformat()} 候选日线读取或归属列校验失败：{exc}"
+        ) from exc
     validated_bars = validate_candidate_bars(
-        instrument_key, bars, date_range.calendar
+        instrument_key, attributed.bars, date_range.calendar
+    )
+    id_by_ts = {
+        bar.ts: batch_id
+        for bar, batch_id in zip(
+            attributed.bars, attributed.ingest_batch_ids, strict=True
+        )
+    }
+    aligned_ids = tuple(id_by_ts[bar.ts] for bar in validated_bars)
+    validation = validate_candidate_attribution(
+        store.ledger,
+        instrument_key=instrument_key,
+        start_date=checked_start,
+        end_date=checked_end,
+        bars=validated_bars,
+        ingest_batch_ids=aligned_ids,
     )
     return ValidatedDailyInput(
         instrument_key=instrument_key,
@@ -257,4 +297,6 @@ def load_validated_daily_input(
         end_date=checked_end,
         calendar=date_range.calendar,
         bars=validated_bars,
+        attribution=validation.bar_attribution,
+        validation=validation,
     )

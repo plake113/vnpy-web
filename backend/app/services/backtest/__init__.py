@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from app.services.backtest.attribution import (
+    ATTRIBUTION_VALIDATION_RULE_VERSION,
+    AttributionBatchSummary,
+    AttributionValidation,
+    BarAttribution,
+    validate_candidate_attribution,
+)
 from app.services.backtest.daily import (
     REFERENCE_CALENDAR_INSTRUMENT_KEY,
+    AttributedDailyBars,
     adapt_daily_bar,
     adapt_daily_bars,
     load_daily_bars,
+    load_daily_bars_with_attribution,
     load_reference_calendar,
     reference_calendar_from_bars,
 )
@@ -101,10 +110,15 @@ from app.services.backtest.spec import (
     load_instrument_metadata,
     load_instrument_spec,
 )
-from app.services.backtest.view import ResultView, load_result_view
+from app.services.backtest.view import (
+    SUPPORTED_RESULT_SCHEMA_VERSIONS,
+    ResultView,
+    load_result_view,
+)
 
 __all__ = [
     "ALWAYS_TRADABLE_NAME",
+    "ATTRIBUTION_VALIDATION_RULE_VERSION",
     "ALWAYS_TRADABLE_VERSION",
     "ARTIFACT_FILENAMES",
     "AVERAGE_EXPOSURE_NOTE",
@@ -188,5 +202,12 @@ __all__ = [
     "resolve_date_range",
     "result_directory_name",
     "run_daily_backtest",
+    "SUPPORTED_RESULT_SCHEMA_VERSIONS",
+    "AttributedDailyBars",
+    "AttributionBatchSummary",
+    "AttributionValidation",
+    "BarAttribution",
+    "load_daily_bars_with_attribution",
+    "validate_candidate_attribution",
     "validate_candidate_bars",
 ]

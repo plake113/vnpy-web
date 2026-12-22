@@ -32,7 +32,7 @@ import app.services.backtest.publish as publish_module
 from app.cli import backtest as cli
 from app.crud.instruments import ensure_instrument
 from app.models import Base
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 KEY = "600000.XSHG"
 
@@ -87,7 +87,7 @@ def write_market_fixture(
                     3,
                 )
             )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
 
 
 async def _seed_database_async(
@@ -338,7 +338,7 @@ def test_run_success_prints_summary_and_publishes_complete_package(
 
     # 摘要来自已落盘产物，不重复计算。
     assert "运行完成" in output
-    assert "结果 schema 版本：1（口径/公式版本：1）" in output
+    assert "结果 schema 版本：2（口径/公式版本：1）" in output
     assert (
         "实际区间：2024-01-01T07:00:00+00:00 → 2024-01-18T07:00:00+00:00"
         "（18 个交易日）"

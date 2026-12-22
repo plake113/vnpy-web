@@ -33,6 +33,10 @@ from app.domain.backtest import (
 from app.domain.environment import AlwaysTradable, BacktestEnvironment, InstrumentSpec
 from app.domain.strategy import Bar, ExecutionRecord, Policy
 from app.domain.symbols import parse_instrument_key
+from app.services.backtest.attribution import (
+    AttributionValidation,
+    BarAttribution,
+)
 from app.services.backtest.daily_range import load_validated_daily_input
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 from app.services.backtest.spec import (
@@ -183,12 +187,15 @@ class RunContext:
     tradability_version: str
     market_schema_version: int
     data_snapshot_id: str
+    bar_attribution: tuple[BarAttribution, ...] = ()
+    attribution_validation: AttributionValidation | None = None
 
     def __post_init__(self) -> None:
         sessions = tuple(self.sessions)
         if not sessions:
             raise ValueError("sessions 不能为空")
         object.__setattr__(self, "sessions", sessions)
+        object.__setattr__(self, "bar_attribution", tuple(self.bar_attribution))
         if (
             isinstance(self.market_schema_version, bool)
             or not isinstance(self.market_schema_version, int)
@@ -249,17 +256,28 @@ class RunResult:
         return self.backtest_result.trades
 
 
-_DATA_SNAPSHOT_PREFIX = b"vnpy-web:backtest-daily-data-snapshot:v1\n"
+_DATA_SNAPSHOT_PREFIX = b"vnpy-web:backtest-daily-data-snapshot:v2\n"
 
 
 def _compute_data_snapshot_id(
     instrument_key: str,
     sessions: tuple[datetime, ...],
     bars: tuple[Bar, ...],
+    *,
+    attribution: tuple[BarAttribution, ...],
+    validation: AttributionValidation,
 ) -> str:
-    """对本次运行实际消费的参考日历会话与适配后日线计算确定性内容摘要。"""
+    """对实际消费的日历、适配后 OHLCVA、有序逐行归属与批次证据计算确定性摘要。"""
+    if len(attribution) != len(bars):
+        raise ValueError(
+            "快照归属数量与日线数量不一致："
+            f"{len(attribution)} != {len(bars)}"
+        )
     digest = hashlib.sha256()
     digest.update(_DATA_SNAPSHOT_PREFIX)
+    digest.update(b"validation_rule_version:")
+    digest.update(validation.rule_version.encode("utf-8"))
+    digest.update(b"\n")
     digest.update(instrument_key.encode("utf-8"))
     for moment in sessions:
         digest.update(b"\nsession:")
@@ -279,6 +297,20 @@ def _compute_data_snapshot_id(
             digest.update(
                 canonical_decimal(value, name=f"bar.{label}").encode("utf-8")
             )
+    for item in attribution:
+        digest.update(b"\nattribution:")
+        digest.update(item.instrument_key.encode("utf-8"))
+        digest.update(b",")
+        digest.update(format_utc_datetime(item.ts, name="attribution.ts").encode("utf-8"))
+        digest.update(b",")
+        digest.update((item.ingest_batch_id or "").encode("utf-8"))
+    for batch in validation.batches:
+        digest.update(b"\nbatch_evidence:")
+        digest.update(batch.batch_id.encode("utf-8"))
+        digest.update(b",")
+        digest.update(batch.evidence_digest.encode("utf-8"))
+        digest.update(b",")
+        digest.update(batch.content_digest.encode("utf-8"))
     return f"sha256:{digest.hexdigest()}"
 
 
@@ -300,6 +332,9 @@ def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
         run_input.start_date,
         run_input.end_date,
     )
+    validation = validated.validation
+    if validation is None:
+        raise ValueError("候选日线缺少归属校验结果，拒绝运行")
     resolved_spec = assemble_instrument_spec(
         run_input.instrument_key,
         run_input.spec_preset,
@@ -337,7 +372,13 @@ def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
         tradability_version=ALWAYS_TRADABLE_VERSION,
         market_schema_version=MARKET_SCHEMA_VERSION,
         data_snapshot_id=_compute_data_snapshot_id(
-            run_input.instrument_key, validated.sessions, validated.bars
+            run_input.instrument_key,
+            validated.sessions,
+            validated.bars,
+            attribution=validated.attribution,
+            validation=validation,
         ),
+        bar_attribution=validated.attribution,
+        attribution_validation=validation,
     )
     return RunResult(context=context, backtest_result=backtest_result)

@@ -46,12 +46,18 @@ from app.services.backtest.package import (
     METRICS_SCHEMA,
     POSITION_FILENAME,
     POSITION_SCHEMA,
-    RESULT_SCHEMA_VERSION,
     TRADE_FILENAME,
     TRADE_SCHEMA,
 )
 
-__all__ = ["ResultView", "load_result_view"]
+__all__ = [
+    "SUPPORTED_RESULT_SCHEMA_VERSIONS",
+    "ResultView",
+    "load_result_view",
+]
+
+#: 只读查看兼容的结果包版本；v1 旧包保持原样可读，新发布写 v2。
+SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
 
 _EXPECTED_ARTIFACT_SCHEMAS: dict[str, str] = {
     MANIFEST_FILENAME: MANIFEST_SCHEMA,
@@ -195,23 +201,35 @@ def _check_schema(
         )
 
 
-def _check_version(payload: Mapping[str, Any], *, name: str) -> None:
+def _check_version(
+    payload: Mapping[str, Any],
+    *,
+    name: str,
+    expected: int | None = None,
+) -> int:
     version = payload.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
         raise ValueError(
             f"{name} 缺少合法的 schema_version：{version!r}"
         )
-    if version != RESULT_SCHEMA_VERSION:
+    if version not in SUPPORTED_RESULT_SCHEMA_VERSIONS:
+        supported = ", ".join(str(item) for item in SUPPORTED_RESULT_SCHEMA_VERSIONS)
         raise ValueError(
             f"不支持的结果 schema 版本：{name} 为 {version}，"
-            f"当前仅支持 {RESULT_SCHEMA_VERSION}"
+            f"当前仅支持 {supported}"
         )
+    if expected is not None and version != expected:
+        raise ValueError(
+            "包内结果 schema 版本不一致："
+            f"{name} 为 {version}，manifest 为 {expected}"
+        )
+    return version
 
 
-def _validate_manifest(manifest: Mapping[str, Any]) -> None:
+def _validate_manifest(manifest: Mapping[str, Any]) -> int:
     name = MANIFEST_FILENAME
     _check_schema(manifest, MANIFEST_SCHEMA, name=name)
-    _check_version(manifest, name=name)
+    version = _check_version(manifest, name=name)
     _require_str(manifest, "formula_version", name=name)
     _require_str(manifest, "run_id", name=name)
     _require_str(manifest, "created_at", name=name)
@@ -253,7 +271,28 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> None:
         _check_schema(
             ref, _EXPECTED_ARTIFACT_SCHEMAS[filename], name=label
         )
-        _check_version(ref, name=label)
+        _check_version(ref, name=label, expected=version)
+
+    if version >= 2:
+        validation = _require_mapping(manifest, "validation", name=name)
+        _require_str(validation, "rule_version", name=f"{name}.validation")
+        checked_rows = _require_int(
+            validation, "checked_rows", name=f"{name}.validation"
+        )
+        if checked_rows < 0:
+            raise ValueError(
+                f"{name}.validation.checked_rows 不能为负数：{checked_rows}"
+            )
+        batches = validation.get("batches")
+        if not isinstance(batches, list):
+            raise ValueError(f"{name}.validation.batches 必须是列表")
+        for index, batch in enumerate(batches):
+            label = f"{name}.validation.batches[{index}]"
+            if not isinstance(batch, dict):
+                raise ValueError(f"{label} 必须是对象")
+            for key in ("batch_id", "source", "evidence_type"):
+                _require_str(batch, key, name=label)
+    return version
 
 
 def _validate_records(
@@ -261,11 +300,12 @@ def _validate_records(
     *,
     filename: str,
     schema: str,
+    expected_version: int,
 ) -> None:
     for index, record in enumerate(records, start=1):
         label = f"{filename} 第 {index} 条记录"
         _check_schema(record, schema, name=label)
-        _check_version(record, name=label)
+        _check_version(record, name=label, expected=expected_version)
 
 
 def _validate_daily_rows(
@@ -619,10 +659,11 @@ def _validate_metrics(
     payload: Mapping[str, Any],
     *,
     manifest_formula_version: str,
+    expected_version: int,
 ) -> None:
     name = METRICS_FILENAME
     _check_schema(payload, METRICS_SCHEMA, name=name)
-    _check_version(payload, name=name)
+    _check_version(payload, name=name, expected=expected_version)
     formula_version = _require_str(payload, "formula_version", name=name)
     if formula_version != manifest_formula_version:
         raise ValueError(
@@ -784,7 +825,7 @@ def load_result_view(directory: Path | str) -> ResultView:
         _read_text(root, MANIFEST_FILENAME),
         filename=MANIFEST_FILENAME,
     )
-    _validate_manifest(manifest)
+    manifest_version = _validate_manifest(manifest)
 
     records: dict[str, tuple[dict[str, Any], ...]] = {}
     for filename, schema in _RECORD_FILES:
@@ -792,7 +833,12 @@ def load_result_view(directory: Path | str) -> ResultView:
             _read_text(root, filename),
             filename=filename,
         )
-        _validate_records(parsed, filename=filename, schema=schema)
+        _validate_records(
+            parsed,
+            filename=filename,
+            schema=schema,
+            expected_version=manifest_version,
+        )
         records[filename] = parsed
 
     metrics = _parse_json_object(
@@ -802,6 +848,7 @@ def load_result_view(directory: Path | str) -> ResultView:
     _validate_metrics(
         metrics,
         manifest_formula_version=manifest["formula_version"],
+        expected_version=manifest_version,
     )
 
     daily = records[DAILY_FILENAME]

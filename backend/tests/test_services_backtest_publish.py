@@ -40,7 +40,7 @@ from app.services.backtest import (
     run_daily_backtest,
 )
 from app.services.market_store import MarketStore
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 CANDIDATE_KEY = "600000.XSHG"
 FIXED_RUN_ID = "run-20240105-0001"
@@ -64,7 +64,7 @@ def _real_package(tmp_path: Path) -> ResultPackage:
         rows.append(
             ("XSHG", "600000", moment, 10.0, 10.2, 9.9, 10.1, 500, 5050.0, 1)
         )
-    write_daily(market_root, rows)
+    write_daily_attributed(market_root, rows)
     store = MarketStore(market_root)
     try:
         result = run_daily_backtest(

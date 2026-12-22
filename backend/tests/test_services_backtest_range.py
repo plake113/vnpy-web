@@ -32,7 +32,7 @@ from app.services.backtest.daily_range import (
     validate_candidate_bars,
 )
 from app.services.market_store import MarketStore
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 REF_KEY = "000300.XSHG"
 CANDIDATE_KEY = "600000.XSHG"
@@ -113,7 +113,7 @@ def make_store(
                 amount=5600.0,
             )
         )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
     return MarketStore(root)
 
 

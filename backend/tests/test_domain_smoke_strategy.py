@@ -44,7 +44,7 @@ from app.services.backtest import (
     run_daily_backtest,
 )
 from app.services.market_store import MarketStore
-from tests.market_seed import write_daily
+from tests.market_seed import write_daily_attributed
 
 KEY = "600000.XSHG"
 TZ = timezone(timedelta(hours=8))
@@ -356,7 +356,7 @@ def write_daily_fixture(root: Path, sessions: int) -> None:
                 3,
             )
         )
-    write_daily(root, rows)
+    write_daily_attributed(root, rows)
 
 
 def make_input(

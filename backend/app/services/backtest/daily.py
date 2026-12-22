@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from math import isfinite
@@ -30,10 +31,12 @@ from app.domain.symbols import parse_instrument_key
 from app.services.market_store import MarketStore
 
 __all__ = [
+    "AttributedDailyBars",
     "REFERENCE_CALENDAR_INSTRUMENT_KEY",
     "adapt_daily_bar",
     "adapt_daily_bars",
     "load_daily_bars",
+    "load_daily_bars_with_attribution",
     "load_reference_calendar",
     "reference_calendar_from_bars",
 ]
@@ -222,6 +225,48 @@ def _require_range(start: datetime, end: datetime) -> None:
         raise ValueError(f"查询区间必须 start < end：{start!r} >= {end!r}")
 
 
+@dataclass(frozen=True, slots=True)
+class AttributedDailyBars:
+    """同一次读取得到的适配日线与其逐行批次归属（顺序严格一致）。"""
+
+    instrument_key: str
+    bars: tuple[Bar, ...]
+    ingest_batch_ids: tuple[str | None, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.bars) != len(self.ingest_batch_ids):
+            raise ValueError(
+                "日线数量与批次归属数量不一致："
+                f"{len(self.bars)} != {len(self.ingest_batch_ids)}"
+            )
+
+
+def load_daily_bars_with_attribution(
+    store: MarketStore,
+    instrument_key: str,
+    start: datetime,
+    end: datetime,
+) -> AttributedDailyBars:
+    """读取并适配日线，同时返回同一行的 ``ingest_batch_id``（不另行查询）。"""
+    parse_instrument_key(instrument_key)
+    _require_range(start, end)
+    raw_items = store.bars_with_attribution(
+        instrument_key, Interval.DAILY, start, end
+    )
+    if not raw_items:
+        raise ValueError(
+            f"行情库没有 {instrument_key} 在区间 [{start.isoformat()}, "
+            f"{end.isoformat()}) 内的日线"
+        )
+    raw_bars = [item.bar for item in raw_items]
+    bars = adapt_daily_bars(raw_bars, instrument_key=instrument_key)
+    return AttributedDailyBars(
+        instrument_key=instrument_key,
+        bars=bars,
+        ingest_batch_ids=tuple(item.ingest_batch_id for item in raw_items),
+    )
+
+
 def load_daily_bars(
     store: MarketStore,
     instrument_key: str,
@@ -230,17 +275,14 @@ def load_daily_bars(
 ) -> tuple[Bar, ...]:
     """从行情库读取并适配某个品种的日线，查询区间为半开 ``[start, end)``。
 
+    仅返回适配后的价格序列；回测链路应使用
+    :func:`load_daily_bars_with_attribution` 保留同一读取的归属列。
+
     :raises ValueError: 合约键非法、区间非法或为空、行情库无数据、日线契约非法
     """
-    parse_instrument_key(instrument_key)
-    _require_range(start, end)
-    raw_bars = store.bars(instrument_key, Interval.DAILY, start, end)
-    if not raw_bars:
-        raise ValueError(
-            f"行情库没有 {instrument_key} 在区间 [{start.isoformat()}, "
-            f"{end.isoformat()}) 内的日线"
-        )
-    return adapt_daily_bars(raw_bars, instrument_key=instrument_key)
+    return load_daily_bars_with_attribution(
+        store, instrument_key, start, end
+    ).bars
 
 
 def load_reference_calendar(
