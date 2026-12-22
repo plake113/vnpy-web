@@ -18,7 +18,9 @@
 - K 线时间戳是毫秒且为**结束时刻**，保留源时刻；日线零点补成交易所本地 15:00；
 - 未走完的当日日线要过滤；
 - 集合竞价（09:29 / 08:59 / 20:59）那一根要合并进开盘后第一根；
-- Tick 的 2–5 档只在买二价非零时才填充。
+- Tick 的 2–5 档只在买二价非零时才填充；
+- 读取分钟 / 日线 K 线与 tick 时显式传复权参数 ``"none"``（不复权），
+  保持原始 OHLC；不传等比前复权参数，也不依赖 SDK 默认值。
 """
 
 from __future__ import annotations
@@ -57,6 +59,10 @@ _STOCK_AUCTION_TIME: time = time(hour=9, minute=29)
 _FUTURE_AUCTION_TIMES: frozenset[time] = frozenset(
     {time(hour=8, minute=59), time(hour=20, minute=59)}
 )
+
+#: xtquant ``get_local_data`` 的复权参数：显式不复权，保持原始 OHLC。
+#: 分钟 / 日线 / tick 共用读取路径，不得改为等比前复权或省略该参数。
+_XT_DIVIDEND_TYPE: str = "none"
 
 class XtDataFeed(DataFeed):
     """迅投研的 K 线 / Tick 数据源。"""
@@ -367,7 +373,7 @@ class XtDataFeed(DataFeed):
             start_text,
             end_text,
             -1,
-            "front_ratio",
+            _XT_DIVIDEND_TYPE,
             False,
         )
 

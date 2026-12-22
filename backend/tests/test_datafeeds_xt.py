@@ -1,6 +1,9 @@
 """迅投研（XT）适配器测试：毫秒时间戳、集合竞价合并、五档与过滤规则。
 
-用假 ``xtquant`` 模块替代 SDK，不联网、不需要客户端。
+用假 ``xtquant`` 模块替代 SDK，不联网、不需要客户端。假 SDK 记录每次
+``get_local_data`` 的周期与复权实参，并按实参返回两套可区分的行情，
+用于证明分钟 / 日线 / tick 共享读取路径都显式请求不复权（``"none"``），
+不会返回等比前复权价。
 """
 
 from __future__ import annotations
@@ -37,12 +40,36 @@ class FakeFrame:
         return list(self._rows)
 
 
-def install_fake_xt(monkeypatch: pytest.MonkeyPatch, frame: FakeFrame) -> Any:
+class LocalDataCall:
+    """记录一次 ``get_local_data`` 调用的周期与复权实参（位置或关键字传参均可）。"""
+
+    def __init__(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        self.period: Any = args[2] if len(args) > 2 else kwargs.get("period")
+        self.dividend_type: Any = (
+            args[6] if len(args) > 6 else kwargs.get("dividend_type")
+        )
+
+
+def install_fake_xt(
+    monkeypatch: pytest.MonkeyPatch,
+    frame: FakeFrame,
+    *,
+    adjusted_frame: FakeFrame | None = None,
+) -> Any:
+    """安装假 ``xtquant``；仅当复权实参为 ``"none"`` 时返回原始价。
+
+    其余复权实参（包括缺失该参数）都返回 ``adjusted_frame``（未提供时退回
+    原始 frame），让错误请求同时暴露在实参断言与价格断言上。
+    """
+
     class FakeXtd:
         enable_hello = True
 
         def __init__(self) -> None:
             self.downloaded: list[tuple[str, str, str, str]] = []
+            self.local_data_calls: list[LocalDataCall] = []
 
         def get_instrument_detail(self, symbol: str) -> dict[str, str]:
             return {"symbol": symbol}
@@ -53,8 +80,15 @@ def install_fake_xt(monkeypatch: pytest.MonkeyPatch, frame: FakeFrame) -> Any:
             self.downloaded.append((symbol, interval, start, end))
 
         def get_local_data(self, *args: Any, **kwargs: Any) -> dict[str, FakeFrame]:
+            call = LocalDataCall(args, kwargs)
+            self.local_data_calls.append(call)
             symbols = args[1] if len(args) > 1 else kwargs.get("symbols", [])
-            return {symbols[0]: frame}
+            payload = (
+                frame
+                if call.dividend_type == "none"
+                else (adjusted_frame if adjusted_frame is not None else frame)
+            )
+            return {symbols[0]: payload}
 
     xtd = FakeXtd()
     module = types.ModuleType("xtquant")
@@ -261,3 +295,154 @@ async def test_tick_interval_rejected_for_bar_query(
 
     with pytest.raises(DataFeedConfigError, match="周期"):
         await feed.query_bar_history(make_request(interval=Interval.TICK))
+
+
+async def test_minute_bar_requests_none_and_returns_raw_ohlc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """除权日前后分钟样本：显式传 ``none``，返回原始 OHLC 而非前复权价。"""
+    patch_settings(monkeypatch)
+    pre = datetime(2026, 11, 13, 14, 59, tzinfo=TZ)
+    post = datetime(2026, 11, 16, 9, 31, tzinfo=TZ)
+    raw = FakeFrame(
+        [
+            bar_row(pre, open_price=10.50, high=10.80, low=10.40, close=10.60),
+            bar_row(post, open_price=9.20, high=9.40, low=9.10, close=9.30),
+        ]
+    )
+    adjusted = FakeFrame(
+        [
+            bar_row(pre, open_price=9.45, high=9.72, low=9.36, close=9.54),
+            bar_row(post, open_price=9.20, high=9.40, low=9.10, close=9.30),
+        ]
+    )
+    xtd = install_fake_xt(monkeypatch, raw, adjusted_frame=adjusted)
+    feed = XtDataFeed(username="client")
+
+    bars = await feed.query_bar_history(
+        make_request(
+            symbol="600000",
+            exchange=Exchange.XSHG,
+            interval=Interval.MINUTE,
+            start=datetime(2026, 11, 13, 9, 30, tzinfo=TZ),
+            end=datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
+        )
+    )
+
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
+        ("1m", "none")
+    ]
+    assert [b.symbol for b in bars] == ["600000", "600000"]
+    assert [b.exchange for b in bars] == [Exchange.XSHG, Exchange.XSHG]
+    assert [b.datetime for b in bars] == [pre, post]
+    assert [
+        (b.open_price, b.high_price, b.low_price, b.close_price) for b in bars
+    ] == [
+        (10.50, 10.80, 10.40, 10.60),
+        (9.20, 9.40, 9.10, 9.30),
+    ]
+
+
+async def test_daily_bar_requests_none_and_returns_raw_ohlc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """除权日前后日线样本：显式传 ``none``，补齐收盘时刻且保留原始 OHLC。"""
+    patch_settings(monkeypatch)
+    pre = datetime(2026, 11, 13, tzinfo=TZ)
+    post = datetime(2026, 11, 16, tzinfo=TZ)
+    raw = FakeFrame(
+        [
+            bar_row(pre, open_price=10.50, high=10.80, low=10.40, close=10.60),
+            bar_row(post, open_price=9.20, high=9.40, low=9.10, close=9.30),
+        ]
+    )
+    adjusted = FakeFrame(
+        [
+            bar_row(pre, open_price=9.45, high=9.72, low=9.36, close=9.54),
+            bar_row(post, open_price=9.20, high=9.40, low=9.10, close=9.30),
+        ]
+    )
+    xtd = install_fake_xt(monkeypatch, raw, adjusted_frame=adjusted)
+    feed = XtDataFeed(
+        username="client",
+        now_provider=lambda: datetime(2026, 11, 17, 10, 0, tzinfo=TZ),
+    )
+
+    bars = await feed.query_bar_history(
+        make_request(
+            symbol="600000",
+            exchange=Exchange.XSHG,
+            interval=Interval.DAILY,
+            start=datetime(2026, 11, 13, 0, 0, tzinfo=TZ),
+            end=datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
+        )
+    )
+
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
+        ("1d", "none")
+    ]
+    assert [b.symbol for b in bars] == ["600000", "600000"]
+    assert [b.exchange for b in bars] == [Exchange.XSHG, Exchange.XSHG]
+    assert [b.datetime for b in bars] == [
+        datetime(2026, 11, 13, 15, 0, tzinfo=TZ),
+        datetime(2026, 11, 16, 15, 0, tzinfo=TZ),
+    ]
+    assert [
+        (b.open_price, b.high_price, b.low_price, b.close_price) for b in bars
+    ] == [
+        (10.50, 10.80, 10.40, 10.60),
+        (9.20, 9.40, 9.10, 9.30),
+    ]
+
+
+async def test_tick_requests_none_and_keeps_parsing_and_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tick 共用读取路径同样显式传 ``none``，五档、时间与过滤行为不变。"""
+    patch_settings(monkeypatch)
+    moment = datetime(2026, 11, 17, 9, 30, tzinfo=TZ)
+    raw_row = SimpleNamespace(
+        time=ms(moment),
+        lastPrice=3501,
+        lastVolume=2,
+        volume=100,
+        amount=350000,
+        openInt=500,
+        open=3490,
+        high=3510,
+        low=3480,
+        lastClose=3495,
+        bidPrice=[3500, 3499, 3498, 3497, 3496],
+        askPrice=[3501, 3502, 3503, 3504, 3505],
+        bidVol=[5, 4, 3, 2, 1],
+        askVol=[6, 7, 8, 9, 10],
+    )
+    bad_row = SimpleNamespace(time=0, lastPrice=9999)
+    adjusted_row = SimpleNamespace(
+        time=ms(moment),
+        lastPrice=3150,
+        bidPrice=[3149, 3148, 3147, 3146, 3145],
+        askPrice=[3151, 3152, 3153, 3154, 3155],
+        bidVol=[1, 1, 1, 1, 1],
+        askVol=[1, 1, 1, 1, 1],
+    )
+    xtd = install_fake_xt(
+        monkeypatch,
+        FakeFrame([bad_row, raw_row]),
+        adjusted_frame=FakeFrame([adjusted_row]),
+    )
+    feed = XtDataFeed(username="client")
+
+    ticks = await feed.query_tick_history(make_request(interval=None))
+
+    assert [(c.period, c.dividend_type) for c in xtd.local_data_calls] == [
+        ("tick", "none")
+    ]
+    assert len(ticks) == 1
+    tick = ticks[0]
+    assert tick.datetime == moment
+    assert tick.last_price == 3501
+    assert tick.bid_price_1 == 3500
+    assert tick.bid_price_5 == 3496
+    assert tick.ask_price_1 == 3501
+    assert tick.ask_volume_5 == 10
