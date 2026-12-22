@@ -10,9 +10,11 @@
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标、
-`python -m app.cli.backtest run|show|strategies|compare` 与执行前实验预览
-`python -m app.cli.backtest experiment preview`（独立实验根目录发布不可变实验记录，
-只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；单标的日线首版，结果以文件为唯一事实来源，
+`python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
+`python -m app.cli.backtest experiment preview` 与样本内批量执行
+`python -m app.cli.backtest experiment run`（独立实验根目录发布不可变预览与运行记录；
+预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；运行按预览顺序执行样本内
+有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；单标的日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
 不写数据库；页面与调度尚未交付）；
@@ -36,8 +38,10 @@ P0 策略研究与回测对比验收见
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
-  `python -m app.cli.backtest run|show|strategies|compare` 与执行前实验预览
-  `python -m app.cli.backtest experiment preview`（只核对配置与参考日历并发布不可变实验记录），以及只读结果查询
+  `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
+  `python -m app.cli.backtest experiment preview` 与样本内批量执行
+  `python -m app.cli.backtest experiment run`（预览只核对配置与参考日历，运行按预览顺序执行样本内
+  有效组合并原子发布结果包与独立运行记录），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -70,7 +74,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -84,7 +88,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览与留痕）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行与留痕）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -490,6 +494,12 @@ python -m app.cli.backtest experiment preview \
     --out-of-sample-start '<YYYY-MM-DD>' --out-of-sample-end '<YYYY-MM-DD>' \
     --target-metric '<metric_id>' --sort-direction '<asc|desc>' \
     --experiment-root '<experiment_root>'
+
+# 样本内批量执行：按已发布预览记录的稳定顺序运行有效组合并发布结果包与运行记录
+python -m app.cli.backtest experiment run \
+    --experiment-id '<preview_experiment_id>' \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -571,6 +581,23 @@ python -m app.cli.backtest experiment preview \
   实验根与回测结果根分开，记录不回写、不覆盖，已有实验记录与已发布结果包保持不变。
   失败时非零退出且不留下实验记录或半成品。设计决策见
   [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
+- `experiment run` 读取 `--experiment-root` 下与 `--experiment-id` 匹配的唯一已发布预览记录
+  （跳过隐藏临时目录与无法解析文件；未知标识、重复标识、不支持 schema 版本或重算校验不一致
+  均拒绝且不写新记录或结果包）。执行前按当前策略声明、固定运行条件与固定回看窗口重算校验
+  预览内容，并只校验样本内参考交易日历；整个样本内阶段不读取样本外参考日历或价格。
+- 按预览稳定顺序处理全部组合：无效组合保留字段原因并标记为 `not_executed`，不运行；有效组合
+  每组独立构建策略实例与运行上下文（独立账户与观察状态），复用单标的日线运行、逐行归属校验
+  与原子发布规则，把六文件结果包发布到 `--output-root` 下的唯一新目录。单组在策略、归属、
+  打包或发布阶段失败时只记录该组 `failed` 与可读失败原因、清理临时目录与半成品，继续执行
+  后续组合，不覆盖或丢弃其他已完成结果；成功组合保留 `run_id`、`data_snapshot_id`（行情快照）
+  与完整指标内容，失败组合不保留运行标识、快照或指标。只要存在失败组合，仍会发布运行记录
+  但返回非零退出。
+- 运行结束后在实验根下唯一新目录原子发布不可变运行记录 `experiment-run.json`
+  （`schema = "backtest.experiment_run"`、`schema_version = 1`），独立保存 `experiment_run_id`、
+  `preview_experiment_id`、UTC 创建时间、阶段 `in_sample`、策略身份、固定运行条件、样本内区间、
+  目标指标 / 排序方向、逐组合参数 / 阶段 / 状态 / 无效原因 / 成功运行标识 / 行情快照 / 指标 /
+  失败原因与汇总计数；未执行与失败可区分，所有组合均可按预览序号追溯。运行记录发布失败会
+  清理临时目录并保留此前已发布的结果包，预览记录与已有结果包从不改写。
 
 ### 结果包与指标
 

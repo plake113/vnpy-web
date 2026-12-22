@@ -1,6 +1,7 @@
-"""实验记录的原子发布（issue #90）。
+"""实验记录的原子发布与发现（issue #90、#91）。
 
-实验根目录独立于回测结果根目录；每个实验目录只包含不可变的 ``experiment.json``。
+实验根目录独立于回测结果根目录；每个实验预览目录只包含不可变的
+``experiment.json``，每个样本内批量运行目录只包含不可变的 ``experiment-run.json``。
 发布时先写入实验根下的隐藏临时目录，完整写入后以不覆盖语义原子改名到唯一最终
 目录；失败时清理临时目录，不留下半成品，也不覆盖已有实验记录或结果包。
 """
@@ -13,59 +14,118 @@ import json
 import re
 import shutil
 import tempfile
-from datetime import UTC
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 from app.services.backtest.experiment import ExperimentRecord
+from app.services.backtest.experiment_run import ExperimentRunRecord
 from app.services.backtest.publish import _rename_noreplace, _write_artifact
 
 __all__ = [
     "EXPERIMENT_FILENAME",
+    "EXPERIMENT_RUN_FILENAME",
+    "EXPERIMENT_RUN_TEMP_DIR_PREFIX",
     "EXPERIMENT_TEMP_DIR_PREFIX",
     "experiment_directory_name",
+    "experiment_run_directory_name",
+    "find_experiment_preview",
     "publish_experiment_record",
+    "publish_experiment_run_record",
 ]
 
-#: 单个实验目录内的唯一记录文件名；发布后不可改写。
+#: 单个实验预览目录内的唯一记录文件名；发布后不可改写。
 EXPERIMENT_FILENAME = "experiment.json"
 
-#: 实验根下的隐藏临时目录前缀。
+#: 单个实验运行目录内的唯一记录文件名；发布后不可改写。
+EXPERIMENT_RUN_FILENAME = "experiment-run.json"
+
+#: 实验预览根下的隐藏临时目录前缀。
 EXPERIMENT_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-"
+
+#: 实验运行根下的隐藏临时目录前缀。
+EXPERIMENT_RUN_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-run-"
 
 _MAX_COLLISION_ATTEMPTS = 10_000
 _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+_EXPERIMENT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 
 
-def experiment_directory_name(record: ExperimentRecord, *, attempt: int = 0) -> str:
-    """生成实验目录名：UTC 时间戳 + 策略标识片段 + 实验标识短哈希。"""
-    if not isinstance(record, ExperimentRecord):
-        raise ValueError(f"record 必须是 ExperimentRecord：{record!r}")
+def _normalize_experiment_root(experiment_root: Path | str) -> Path:
+    if isinstance(experiment_root, str):
+        if not experiment_root.strip():
+            raise ValueError("experiment_root 不能为空")
+        return Path(experiment_root)
+    if isinstance(experiment_root, Path):
+        return experiment_root
+    raise ValueError(
+        f"experiment_root 必须是 Path 或字符串：{experiment_root!r}"
+    )
+
+
+def _record_directory_name(
+    *,
+    created_at: datetime,
+    strategy_id: str,
+    record_id: str,
+    attempt: int,
+    fallback_slug: str,
+) -> str:
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
         raise ValueError(f"attempt 必须是非负整数：{attempt!r}")
-    stamp = record.created_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    slug = _SLUG_PATTERN.sub("-", record.strategy_id).strip("-._")
-    slug = slug[:40] or "experiment"
-    digest = hashlib.sha256(record.experiment_id.encode("utf-8")).hexdigest()[:8]
+    stamp = created_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    slug = _SLUG_PATTERN.sub("-", strategy_id).strip("-._")
+    slug = slug[:40] or fallback_slug
+    digest = hashlib.sha256(record_id.encode("utf-8")).hexdigest()[:8]
     base = f"{stamp}-{slug}-{digest}"
     return base if attempt == 0 else f"{base}-{attempt}"
 
 
+def experiment_directory_name(record: ExperimentRecord, *, attempt: int = 0) -> str:
+    """生成实验预览目录名：UTC 时间戳 + 策略标识片段 + 实验标识短哈希。"""
+    if not isinstance(record, ExperimentRecord):
+        raise ValueError(f"record 必须是 ExperimentRecord：{record!r}")
+    return _record_directory_name(
+        created_at=record.created_at,
+        strategy_id=record.strategy_id,
+        record_id=record.experiment_id,
+        attempt=attempt,
+        fallback_slug="experiment",
+    )
+
+
+def experiment_run_directory_name(
+    record: ExperimentRunRecord, *, attempt: int = 0
+) -> str:
+    """生成实验运行目录名：UTC 时间戳 + 策略标识片段 + 运行标识短哈希。"""
+    if not isinstance(record, ExperimentRunRecord):
+        raise ValueError(f"record 必须是 ExperimentRunRecord：{record!r}")
+    return _record_directory_name(
+        created_at=record.created_at,
+        strategy_id=record.strategy_id,
+        record_id=record.experiment_run_id,
+        attempt=attempt,
+        fallback_slug="experiment-run",
+    )
+
+
 def _prepare_experiment_root(experiment_root: Path | str) -> Path:
-    if isinstance(experiment_root, str):
-        if not experiment_root.strip():
-            raise ValueError("experiment_root 不能为空")
-        root = Path(experiment_root)
-    elif isinstance(experiment_root, Path):
-        root = experiment_root
-    else:
-        raise ValueError(
-            f"experiment_root 必须是 Path 或字符串：{experiment_root!r}"
-        )
+    root = _normalize_experiment_root(experiment_root)
     if root.exists():
         if not root.is_dir():
             raise NotADirectoryError(f"实验根路径不是目录：{root}")
     else:
         root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _existing_experiment_root(experiment_root: Path | str) -> Path:
+    root = _normalize_experiment_root(experiment_root)
+    if not root.exists():
+        raise ValueError(f"实验根目录不存在：{root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"实验根路径不是目录：{root}")
     return root
 
 
@@ -89,7 +149,41 @@ def _publish_experiment_directory(
     )
 
 
+def _publish_experiment_run_directory(
+    temp_dir: Path,
+    root: Path,
+    record: ExperimentRunRecord,
+) -> Path:
+    for attempt in range(_MAX_COLLISION_ATTEMPTS):
+        target = root / experiment_run_directory_name(record, attempt=attempt)
+        try:
+            _rename_noreplace(temp_dir, target)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                continue
+            raise
+        return target
+    raise FileExistsError(
+        f"无法为实验运行 {record.experiment_run_id!r} 生成不冲突的实验目录："
+        f"已尝试 {_MAX_COLLISION_ATTEMPTS} 个目录名"
+    )
+
+
 def _serialize_experiment_record(record: ExperimentRecord) -> str:
+    payload = record.to_payload()
+    return (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def _serialize_experiment_run_record(record: ExperimentRunRecord) -> str:
     payload = record.to_payload()
     return (
         json.dumps(
@@ -126,3 +220,86 @@ def publish_experiment_record(
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
+
+
+def publish_experiment_run_record(
+    record: ExperimentRunRecord,
+    experiment_root: Path | str,
+) -> Path:
+    """把样本内批量运行记录原子发布到实验根下的唯一新目录并返回目录路径。
+
+    :raises ValueError: ``record`` 或根目录参数非法
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    :raises OSError: 写文件或发布失败（临时目录已清理）
+    """
+    if not isinstance(record, ExperimentRunRecord):
+        raise ValueError(f"record 必须是 ExperimentRunRecord：{record!r}")
+    root = _prepare_experiment_root(experiment_root)
+    content = _serialize_experiment_run_record(record)
+    temp_dir = Path(
+        tempfile.mkdtemp(prefix=EXPERIMENT_RUN_TEMP_DIR_PREFIX, dir=root)
+    )
+    try:
+        _write_artifact(temp_dir / EXPERIMENT_RUN_FILENAME, content)
+        return _publish_experiment_run_directory(temp_dir, root, record)
+    except BaseException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+def _read_json_object(path: Path) -> Mapping[str, Any] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+        payload = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return cast(Mapping[str, Any], payload)
+
+
+def find_experiment_preview(
+    experiment_root: Path | str,
+    experiment_id: str,
+) -> tuple[Path, Mapping[str, Any]]:
+    """按实验标识在实验根下发现唯一的已发布预览记录。
+
+    只扫描实验根的非隐藏直接子目录及其 ``experiment.json``；隐藏临时目录与
+    损坏到无法解析的文件跳过。找不到是未知标识，多个匹配是标识冲突，均拒绝。
+
+    :raises ValueError: 实验标识非法、实验根不存在或未找到/冲突匹配记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    if (
+        not isinstance(experiment_id, str)
+        or _EXPERIMENT_ID_PATTERN.fullmatch(experiment_id) is None
+    ):
+        raise ValueError(
+            "experiment_id 必须是 32 位小写十六进制 UUID："
+            f"{experiment_id!r}"
+        )
+    root = _existing_experiment_root(experiment_root)
+    matches: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / EXPERIMENT_FILENAME
+        if not record_path.is_file():
+            continue
+        payload = _read_json_object(record_path)
+        if payload is None:
+            continue
+        if payload.get("experiment_id") == experiment_id:
+            matches.append((entry, payload))
+    if not matches:
+        raise ValueError(
+            f"未知实验标识：{experiment_id}；实验根 {root} 下未找到匹配的 "
+            f"{EXPERIMENT_FILENAME}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(directory.name for directory, _ in matches)
+        raise ValueError(
+            f"实验标识冲突：{experiment_id} 对应 {len(matches)} 个实验记录目录"
+            f"（{names}），已停止"
+        )
+    return matches[0]

@@ -1,6 +1,6 @@
-"""回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验预览。
+"""回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -47,6 +47,15 @@
 与 ``instruments`` 元数据，不执行策略、不读取候选或样本外价格；没有有效组合时停止且
 不写记录；成功时把不可变预览记录原子发布到独立实验根目录，不改动已发布结果包。
 
+``experiment run`` 子命令读取实验根下已发布的不可变预览记录，按预览顺序执行
+样本内有效参数组合：每组独立构建策略实例与运行上下文，复用单标的日线运行、逐行
+归属校验与原子发布规则，把成功结果包发布到结果根目录；单组失败保留可读原因并继续
+后续组合，不留下半成品，也不覆盖或丢弃其他已完成结果。预览判定无效的组合保留字段
+原因并标记为未执行，与失败状态区分；执行前只校验样本内参考日历，不读取样本外参考
+日历或价格。运行结束后把含每组合参数、阶段、状态、成功运行标识、行情快照、指标与
+失败原因的不可变运行记录原子发布到实验根的新目录，不改动预览记录或其他结果包；
+存在失败组合时仍发布运行记录与非零退出。
+
 用法::
 
     cd backend
@@ -82,6 +91,11 @@
         --out-of-sample-start '<YYYY-MM-DD>' --out-of-sample-end '<YYYY-MM-DD>' \\
         --target-metric '<metric_id>' --sort-direction '<asc|desc>' \\
         --experiment-root '<experiment_root>'
+
+    python -m app.cli.backtest experiment run \
+        --experiment-id '<preview_experiment_id>' \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
 
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
@@ -139,6 +153,7 @@ from app.services.backtest import (
     EXECUTION_DIFF_STATUS_IDENTICAL,
     EXECUTION_FILENAME,
     EXPERIMENT_FILENAME,
+    EXPERIMENT_RUN_FILENAME,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
     METRIC_STATUS_MISSING,
@@ -147,6 +162,9 @@ from app.services.backtest import (
     MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
     POSITION_TIME_DETAILS_KEY,
+    RUN_STATUS_COMPLETED,
+    RUN_STATUS_FAILED,
+    RUN_STATUS_NOT_EXECUTED,
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHORT_SAMPLE_KEY,
@@ -156,9 +174,11 @@ from app.services.backtest import (
     ExecutionEventRecord,
     ExperimentConditions,
     ExperimentRecord,
+    ExperimentRunRecord,
     FieldComparison,
     InstrumentMetadata,
     InstrumentSpecPreset,
+    LoadedExperimentPreview,
     MetricsComparison,
     MetricSide,
     ResultView,
@@ -166,12 +186,17 @@ from app.services.backtest import (
     ShortSampleInfo,
     assemble_instrument_spec,
     build_experiment_record,
+    build_experiment_run_record,
     build_parameter_preview,
     build_result_package,
     compare_result_packages,
+    execute_in_sample_combinations,
+    find_experiment_preview,
     load_instrument_metadata,
     load_result_view,
+    parse_experiment_preview_payload,
     publish_experiment_record,
+    publish_experiment_run_record,
     publish_result_package,
     run_daily_backtest,
     serialize_parameter_value,
@@ -186,6 +211,7 @@ __all__ = [
     "build_parser",
     "compare_result_command",
     "experiment_preview_command",
+    "experiment_run_command",
     "list_strategies_command",
     "main",
     "run_backtest_command",
@@ -283,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     """构造命令行解析器（独立函数便于测试参数）。"""
     parser = argparse.ArgumentParser(
         prog="python -m app.cli.backtest",
-        description="回测命令行：真实日线运行、结果查看、策略列表、对比与实验预览",
+        description="回测命令行：真实日线运行、结果查看、策略列表、对比与实验执行",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -415,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     experiment = subparsers.add_parser(
         "experiment",
-        help="策略研究实验（当前提供执行前参数组合与区间预览，不执行策略）",
+        help="策略研究实验（执行前参数组合与区间预览，以及样本内批量执行）",
     )
     experiment_subparsers = experiment.add_subparsers(
         dest="experiment_command", required=True
@@ -540,6 +566,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="行情库根目录（默认取 Settings.market_root）",
     )
+    run = experiment_subparsers.add_parser(
+        "run",
+        help=(
+            "按已发布实验预览记录的稳定顺序执行样本内有效参数组合，"
+            "为每组原子发布结果包并独立发布运行状态记录"
+        ),
+    )
+    run.add_argument(
+        "--experiment-id",
+        required=True,
+        help="已发布实验预览记录的 32 位小写十六进制实验标识",
+    )
+    run.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（按实验标识发现预览记录，并原子发布唯一新运行记录目录）",
+    )
+    run.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（每组结果包独立原子发布，不覆盖已有结果）",
+    )
+    run.add_argument(
+        "--market-root",
+        default=None,
+        type=_parse_path,
+        help="行情库根目录（默认取 Settings.market_root）",
+    )
     return parser
 
 
@@ -562,6 +618,8 @@ async def _run(args: argparse.Namespace) -> int:
         if args.command == "experiment":
             if args.experiment_command == "preview":
                 return await experiment_preview_command(args)
+            if args.experiment_command == "run":
+                return await experiment_run_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -1007,6 +1065,184 @@ async def experiment_preview_command(
     )
     directory = publish_experiment_record(record, args.experiment_root)
     _print_experiment_preview(record, directory)
+    return 0
+
+
+_RUN_STATUS_LABELS: dict[str, str] = {
+    RUN_STATUS_COMPLETED: "已完成",
+    RUN_STATUS_FAILED: "失败",
+    RUN_STATUS_NOT_EXECUTED: "未执行（预览判定无效）",
+}
+
+_RUN_METRIC_KEYS = (
+    "nav_total_return",
+    "max_asset_drawdown_pct",
+    "trade_count",
+    "win_rate",
+    "payoff_ratio",
+    "sharpe",
+)
+
+
+def _format_run_metric_value(metrics: Mapping[str, Any], key: str) -> str:
+    values = metrics.get("metrics")
+    if isinstance(values, Mapping):
+        value = values.get(key)
+        if value is not None:
+            return str(value)
+    unavailable = metrics.get("unavailable")
+    if isinstance(unavailable, Mapping):
+        reason = unavailable.get(key)
+        if isinstance(reason, str) and reason.strip():
+            return f"null（{reason}）"
+    return "null（未记录原因）"
+
+
+def _print_experiment_run(
+    preview: LoadedExperimentPreview,
+    preview_directory: Path,
+    record: ExperimentRunRecord,
+    directory: Path,
+) -> None:
+    """打印样本内批量执行的稳定中文摘要。"""
+    conditions = record.conditions
+    completed = sum(
+        1
+        for item in record.combinations
+        if item.status == RUN_STATUS_COMPLETED
+    )
+    failed = sum(
+        1 for item in record.combinations if item.status == RUN_STATUS_FAILED
+    )
+    not_executed = sum(
+        1
+        for item in record.combinations
+        if item.status == RUN_STATUS_NOT_EXECUTED
+    )
+    print("实验运行（样本内批量执行；仅读取样本内参考日历与候选价格）")
+    print(f"运行记录标识：{record.experiment_run_id}")
+    print(f"预览实验标识：{preview.experiment_id}")
+    print(f"预览记录：{preview_directory / EXPERIMENT_FILENAME}")
+    print(f"创建时间：{format_utc_datetime(record.created_at)}")
+    print(f"策略：{record.strategy_id}（版本 {record.strategy_version}）")
+    print(f"阶段：{record.stage}")
+    print(
+        "固定运行条件：标的 "
+        f"{conditions.instrument_key}；初始资金 "
+        f"{canonical_decimal(conditions.initial_capital, name='initial_capital')}；"
+        f"lookback_bars={conditions.lookback_bars}；年化无风险利率="
+        f"{canonical_decimal(conditions.risk_free_rate_annual, name='risk_free_rate_annual')}"
+    )
+    print(
+        "样本内区间：请求 "
+        f"{record.interval.start_date.isoformat()} → "
+        f"{record.interval.end_date.isoformat()}；实际 "
+        f"{format_utc_datetime(record.interval.first_session)} → "
+        f"{format_utc_datetime(record.interval.last_session)}"
+        f"（{record.interval.session_count} 个交易日）"
+    )
+    print(f"目标指标：{record.target_metric}")
+    print(f"排序方向：{record.sort_direction}")
+    print(
+        f"组合统计：共 {len(record.combinations)} 个；已完成 {completed} 个，"
+        f"失败 {failed} 个，未执行 {not_executed} 个"
+    )
+    print("逐组合状态（按预览序号）：")
+    for combination in record.combinations:
+        print(
+            f"  序号 {combination.ordinal}："
+            f"{_format_experiment_parameters(combination.parameters)} → "
+            f"{_RUN_STATUS_LABELS[combination.status]}"
+        )
+        if combination.status == RUN_STATUS_COMPLETED:
+            print(f"    运行标识：{combination.run_id}")
+            print(f"    行情快照：{combination.data_snapshot_id}")
+            metrics = combination.metrics or {}
+            rendered = "；".join(
+                f"{key}={_format_run_metric_value(metrics, key)}"
+                for key in _RUN_METRIC_KEYS
+            )
+            print(f"    指标：{rendered}")
+            print(
+                f"    目标指标 {record.target_metric}："
+                f"{_format_run_metric_value(metrics, record.target_metric)}"
+            )
+        elif combination.status == RUN_STATUS_FAILED:
+            print(f"    失败原因：{combination.failure_reason}")
+        else:
+            for issue in combination.issues:
+                print(f"    字段 {issue.field}：{issue.reason}")
+    print(f"实验运行记录：{directory / EXPERIMENT_RUN_FILENAME}")
+
+
+def _preview_strategy_identity(payload: Mapping[str, Any]) -> tuple[str, str]:
+    strategy_payload = payload.get("strategy")
+    if not isinstance(strategy_payload, Mapping):
+        raise ValueError("实验预览记录缺少策略身份：strategy 必须是对象")
+    strategy_id = strategy_payload.get("id")
+    strategy_version = strategy_payload.get("version")
+    if not isinstance(strategy_id, str) or not strategy_id.strip():
+        raise ValueError(f"实验预览记录策略标识非法：{strategy_id!r}")
+    if not isinstance(strategy_version, str) or not strategy_version.strip():
+        raise ValueError(f"实验预览记录策略版本非法：{strategy_version!r}")
+    return strategy_id, strategy_version
+
+
+async def experiment_run_command(
+    args: argparse.Namespace,
+    *,
+    market_store: MarketStore | None = None,
+    registry: StrategyRegistry | None = None,
+) -> int:
+    """执行 ``experiment run``：发现预览 → 重算校验 → 样本内逐组合执行 → 发布记录。"""
+    preview_directory, payload = find_experiment_preview(
+        args.experiment_root, args.experiment_id
+    )
+    strategy_id, strategy_version = _preview_strategy_identity(payload)
+    active_registry = (
+        builtin_strategy_registry() if registry is None else registry
+    )
+    selection = active_registry.select(strategy_id, strategy_version)
+    if selection.descriptor.interval is not Interval.DAILY:
+        raise ValueError(
+            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+            f"{selection.descriptor.interval.value}，样本内批量执行仅支持 "
+            f"{Interval.DAILY.value}"
+        )
+    preview = parse_experiment_preview_payload(
+        payload, descriptor=selection.descriptor
+    )
+    if preview.experiment_id != args.experiment_id:
+        raise ValueError(
+            "实验预览记录标识与请求不一致："
+            f"{preview.experiment_id!r} != {args.experiment_id!r}"
+        )
+    settings = get_settings()
+    market_root = (
+        Path(args.market_root)
+        if args.market_root is not None
+        else settings.market_root
+    )
+    if not market_root.is_dir():
+        raise ValueError(f"行情库目录不存在：{market_root}")
+    owns_store = market_store is None
+    store = market_store or MarketStore(market_root)
+    try:
+        combinations = execute_in_sample_combinations(
+            store, selection, preview, args.output_root
+        )
+    finally:
+        if owns_store:
+            store.close()
+    record = build_experiment_run_record(
+        preview=preview, combinations=combinations
+    )
+    directory = publish_experiment_run_record(record, args.experiment_root)
+    _print_experiment_run(preview, preview_directory, record, directory)
+    if any(
+        item.status == RUN_STATUS_FAILED for item in record.combinations
+    ):
+        return 1
     return 0
 
 
