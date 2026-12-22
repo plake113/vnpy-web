@@ -184,28 +184,30 @@ class _OverrideLedger(MarketLedger):
         return records
 
 
-def make_run_input(policy: object) -> RunInput:
-    return RunInput(
-        instrument_key=CANDIDATE_KEY,
-        start_date=START_DATE,
-        end_date=END_DATE,
-        initial_capital=Decimal("100000"),
-        lookback_bars=3,
-        risk_free_rate_annual=Decimal("0.015"),
-        spec_preset=InstrumentSpecPreset(
+def make_run_input(policy: object, **overrides: object) -> RunInput:
+    values: dict[str, object] = {
+        "instrument_key": CANDIDATE_KEY,
+        "start_date": START_DATE,
+        "end_date": END_DATE,
+        "initial_capital": Decimal("100000"),
+        "lookback_bars": 3,
+        "risk_free_rate_annual": Decimal("0.015"),
+        "spec_preset": InstrumentSpecPreset(
             price_tick=None,
             min_trade_unit=100,
             slippage=Decimal("0.001"),
             fee_per_unit=Decimal("0.0003"),
         ),
-        policy=policy,  # type: ignore[arg-type]
-        strategy_id="passive",
-        strategy_version="1.0.0",
-        metadata=InstrumentMetadata(
+        "policy": policy,
+        "strategy_id": "passive",
+        "strategy_version": "1.0.0",
+        "metadata": InstrumentMetadata(
             tick_size=Decimal("0.01"),
             lot_size=None,
         ),
-    )
+    }
+    values.update(overrides)
+    return RunInput(**values)  # type: ignore[arg-type]
 
 
 def _read_ids(store: MarketStore) -> dict[tuple[str, datetime], str | None]:
@@ -750,7 +752,7 @@ def test_package_v2_validation_block_comes_from_run_context_without_rescan(
         created_at=datetime(2024, 1, 5, 9, 0, tzinfo=UTC),
     )
     manifest = json.loads(package.files[MANIFEST_FILENAME])
-    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 2
+    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 3
     assert manifest["formula_version"] == FORMULA_VERSION == "1"
     assert manifest["price_adjustment"] == {
         "mode": "none",
@@ -796,7 +798,7 @@ def test_package_v2_validation_block_comes_from_run_context_without_rescan(
     directory = publish_result_package(package, tmp_path / "results")
     before = {name: (directory / name).read_bytes() for name in ARTIFACT_FILENAMES}
     view = load_result_view(directory)
-    assert view.manifest["schema_version"] == 2
+    assert view.manifest["schema_version"] == 3
     assert view.manifest["validation"] == validation
     assert {name: (directory / name).read_bytes() for name in ARTIFACT_FILENAMES} == before
 
@@ -842,7 +844,7 @@ def _write_directory(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-def _build_v2_directory(tmp_path: Path) -> Path:
+def _build_v3_directory(tmp_path: Path) -> Path:
     root = tmp_path / "market"
     _seed_valid(root)
     store = MarketStore(root)
@@ -852,16 +854,57 @@ def _build_v2_directory(tmp_path: Path) -> Path:
         store.close()
     package = build_result_package(
         result,
-        run_id="run-view-v2",
+        run_id="run-view-v3",
         created_at=datetime(2024, 1, 5, 9, 0, tzinfo=UTC),
     )
-    return _write_directory(tmp_path / "package-v2", dict(package.files))
+    return _write_directory(tmp_path / "package-v3", dict(package.files))
+
+
+def _downgrade_to_v2(files: dict[str, str]) -> dict[str, str]:
+    manifest = json.loads(files[MANIFEST_FILENAME])
+    manifest["schema_version"] = 2
+    strategy = manifest.get("strategy")
+    if isinstance(strategy, dict):
+        strategy.pop("parameters", None)
+    for ref in manifest["artifacts"].values():
+        ref["schema_version"] = 2
+    metrics = json.loads(files[METRICS_FILENAME])
+    metrics["schema_version"] = 2
+    result: dict[str, str] = {
+        MANIFEST_FILENAME: json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2)
+        + "\n",
+        METRICS_FILENAME: json.dumps(metrics, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+    }
+    for name in (
+        DAILY_FILENAME,
+        POSITION_FILENAME,
+        EXECUTION_FILENAME,
+        TRADE_FILENAME,
+    ):
+        records = [json.loads(line) for line in files[name].splitlines() if line.strip()]
+        for record in records:
+            record["schema_version"] = 2
+        result[name] = "".join(
+            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in records
+        )
+    return result
+
+
+def _build_v2_directory(tmp_path: Path) -> Path:
+    v3 = _build_v3_directory(tmp_path)
+    files = _downgrade_to_v2(
+        {name: (v3 / name).read_text(encoding="utf-8") for name in ARTIFACT_FILENAMES}
+    )
+    return _write_directory(tmp_path / "package-v2", files)
 
 
 def _downgrade_to_v1(files: dict[str, str]) -> dict[str, str]:
     manifest = json.loads(files[MANIFEST_FILENAME])
     manifest["schema_version"] = 1
     manifest.pop("validation", None)
+    strategy = manifest.get("strategy")
+    if isinstance(strategy, dict):
+        strategy.pop("parameters", None)
     for ref in manifest["artifacts"].values():
         ref["schema_version"] = 1
     metrics = json.loads(files[METRICS_FILENAME])
@@ -893,32 +936,46 @@ def _rewrite_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
-def test_view_accepts_v1_and_v2_without_modifying_files(
+def test_view_accepts_v1_v2_and_v3_without_modifying_files(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert SUPPORTED_RESULT_SCHEMA_VERSIONS == (1, 2)
-    v2 = _build_v2_directory(tmp_path)
-    v2_files = {name: (v2 / name).read_bytes() for name in ARTIFACT_FILENAMES}
-    v1_files = _downgrade_to_v1(
-        {name: (v2 / name).read_text(encoding="utf-8") for name in ARTIFACT_FILENAMES}
+    assert SUPPORTED_RESULT_SCHEMA_VERSIONS == (1, 2, 3)
+    v3 = _build_v3_directory(tmp_path)
+    v3_files = {name: (v3 / name).read_bytes() for name in ARTIFACT_FILENAMES}
+    v2_files = _downgrade_to_v2(
+        {name: (v3 / name).read_text(encoding="utf-8") for name in ARTIFACT_FILENAMES}
     )
+    v2 = _write_directory(tmp_path / "package-v2", v2_files)
+    v2_before = {name: (v2 / name).read_bytes() for name in ARTIFACT_FILENAMES}
+    v1_files = _downgrade_to_v1(v2_files)
     v1 = _write_directory(tmp_path / "package-v1", v1_files)
     v1_before = {name: (v1 / name).read_bytes() for name in ARTIFACT_FILENAMES}
 
     view_v1 = load_result_view(v1)
     view_v2 = load_result_view(v2)
+    view_v3 = load_result_view(v3)
 
     assert view_v1.manifest["schema_version"] == 1
     assert "validation" not in view_v1.manifest
+    assert "parameters" not in view_v1.manifest["strategy"]
     assert view_v2.manifest["schema_version"] == 2
     assert "validation" in view_v2.manifest
+    assert "parameters" not in view_v2.manifest["strategy"]
+    assert view_v3.manifest["schema_version"] == 3
+    assert view_v3.manifest["strategy"]["parameters"] == {}
     assert {name: (v1 / name).read_bytes() for name in ARTIFACT_FILENAMES} == v1_before
-    assert {name: (v2 / name).read_bytes() for name in ARTIFACT_FILENAMES} == v2_files
-    # 旧包不重写，CLI show 仍可只读展示。
-    assert cli.main(["show", str(v1)]) == 0
-    capsys.readouterr()
-    assert {name: (v1 / name).read_bytes() for name in ARTIFACT_FILENAMES} == v1_before
+    assert {name: (v2 / name).read_bytes() for name in ARTIFACT_FILENAMES} == v2_before
+    assert {name: (v3 / name).read_bytes() for name in ARTIFACT_FILENAMES} == v3_files
+    # 旧包不重写，CLI show 仍可只读展示；参数栏如实标注未记录。
+    for old in (v1, v2):
+        before = {name: (old / name).read_bytes() for name in ARTIFACT_FILENAMES}
+        assert cli.main(["show", str(old)]) == 0
+        output = capsys.readouterr().out
+        assert "策略参数：当时未记录" in output
+        assert {name: (old / name).read_bytes() for name in ARTIFACT_FILENAMES} == before
+    assert cli.main(["show", str(v3)]) == 0
+    assert "策略参数：无专属参数（空集合）" in capsys.readouterr().out
 
 
 def test_view_rejects_mixed_intra_package_versions(tmp_path: Path) -> None:
@@ -994,3 +1051,111 @@ def test_view_rejects_v2_missing_validation_fields(
     with pytest.raises(ValueError, match=message):
         load_result_view(directory)
     assert {name: (directory / name).read_bytes() for name in ARTIFACT_FILENAMES} == before
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda manifest: manifest["strategy"].pop("parameters"),
+            "缺少必需字段 'parameters'",
+        ),
+        (
+            lambda manifest: manifest["strategy"].update({"parameters": []}),
+            "parameters 必须是对象",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({"x": True}),
+            "不能是布尔值",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({"x": 1.5}),
+            "整数或规范十进制字符串",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({"x": "1.50"}),
+            "不是规范十进制字符串",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({"x": "NaN"}),
+            "整数或规范十进制字符串",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({"  ": 1}),
+            "非空字符串",
+        ),
+        (
+            lambda manifest: manifest["strategy"]["parameters"].update({" x": 1}),
+            "首尾空白",
+        ),
+    ],
+)
+def test_view_rejects_v3_with_invalid_strategy_parameters(
+    tmp_path: Path,
+    mutate: Any,
+    message: str,
+) -> None:
+    v3 = _build_v3_directory(tmp_path)
+    files = {name: (v3 / name).read_text(encoding="utf-8") for name in ARTIFACT_FILENAMES}
+    manifest = json.loads(files[MANIFEST_FILENAME])
+    mutate(manifest)
+    files[MANIFEST_FILENAME] = (
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    )
+    directory = _write_directory(tmp_path / "invalid-params", files)
+    with pytest.raises(ValueError, match=message):
+        load_result_view(directory)
+
+
+def test_view_accepts_v3_non_empty_parameters_and_rejects_mixed_v2_v3(
+    tmp_path: Path,
+) -> None:
+    # v3 中整数与规范十进制字符串被接受。
+    root = tmp_path / "market"
+    _seed_valid(root)
+    store = MarketStore(root)
+    try:
+        result = run_daily_backtest(
+            store,
+            make_run_input(
+                PassivePolicy(),
+                strategy_parameters={"window": 20, "ratio": Decimal("0.015")},
+            ),
+        )
+    finally:
+        store.close()
+    package = build_result_package(
+        result,
+        run_id="run-view-v3-params",
+        created_at=datetime(2024, 1, 5, 9, 0, tzinfo=UTC),
+    )
+    directory = _write_directory(tmp_path / "package-v3-params", dict(package.files))
+    view = load_result_view(directory)
+    assert view.manifest["schema_version"] == 3
+    assert view.manifest["strategy"]["parameters"] == {
+        "ratio": "0.015",
+        "window": 20,
+    }
+    assert cli.main(["show", str(directory)]) == 0
+    # CLI 输出顺序按参数名稳定排序。
+
+    files = {name: (directory / name).read_text(encoding="utf-8") for name in ARTIFACT_FILENAMES}
+    mixed = dict(files)
+    manifest = json.loads(mixed[MANIFEST_FILENAME])
+    manifest["artifacts"][DAILY_FILENAME]["schema_version"] = 2
+    mixed[MANIFEST_FILENAME] = (
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    )
+    mixed_dir = _write_directory(tmp_path / "mixed-v2-v3", mixed)
+    with pytest.raises(ValueError, match="不一致"):
+        load_result_view(mixed_dir)
+
+    mixed_record = dict(files)
+    record = json.loads(mixed_record[DAILY_FILENAME].splitlines()[0])
+    record["schema_version"] = 2
+    mixed_record[DAILY_FILENAME] = (
+        json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    )
+    mixed_record_dir = _write_directory(tmp_path / "mixed-v3-record", mixed_record)
+    with pytest.raises(ValueError, match="不一致"):
+        load_result_view(mixed_record_dir)

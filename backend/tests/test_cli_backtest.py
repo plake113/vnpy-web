@@ -316,7 +316,7 @@ def test_run_success_prints_summary_and_publishes_complete_package(
         .splitlines()
     ]
 
-    assert manifest["strategy"] == {"id": "smoke-long", "version": "1"}
+    assert manifest["strategy"] == {"id": "smoke-long", "version": "1", "parameters": {}}
     assert manifest["instrument_key"] == KEY
     assert manifest["risk_free_rate_annual"] == "0"
     assert manifest["initial_capital"] == "100000"
@@ -338,7 +338,7 @@ def test_run_success_prints_summary_and_publishes_complete_package(
 
     # 摘要来自已落盘产物，不重复计算。
     assert "运行完成" in output
-    assert "结果 schema 版本：2（口径/公式版本：1）" in output
+    assert "结果 schema 版本：3（口径/公式版本：1）" in output
     assert (
         "实际区间：2024-01-01T07:00:00+00:00 → 2024-01-18T07:00:00+00:00"
         "（18 个交易日）"

@@ -171,7 +171,10 @@ _Avoid_: 把它称为移动止损算法本身
 分别对逐日盯市 `nav` 与逐日 `realized_equity` 两条曲线独立计算的峰值、回撤金额与幅度、最长回撤持续期和回撤事件明细；两条曲线都以 `initial_capital` 为起点，互不混用。
 
 **结果包 (`ResultPackage`)**：
-一次回测发布的版本化六文件目录：`manifest.json`、`daily.jsonl`、`positions.jsonl`、`executions.jsonl`、`trades.jsonl`、`metrics.json`。目录名含 UTC 时间、运行标识 slug 与哈希；先写临时目录再以不覆盖语义原子改名发布，已有结果永不被覆盖。
+一次回测发布的版本化六文件目录：`manifest.json`、`daily.jsonl`、`positions.jsonl`、`executions.jsonl`、`trades.jsonl`、`metrics.json`。目录名含 UTC 时间、运行标识 slug 与哈希；先写临时目录再以不覆盖语义原子改名发布，已有结果永不被覆盖。每个产物与对象都带结果 schema 版本：v1 为初始六文件契约，v2 增加归属校验块 `manifest.validation`，v3 增加生效策略参数 `manifest.strategy.parameters`；新运行只发布最新版本，旧 v1 / v2 结果包只读兼容、不改写不补猜。
+
+**生效策略参数 (`strategy.parameters`)**：
+schema v3 结果包 manifest 中记录的本次运行实际生效的策略专属参数对象，按参数名稳定排序；整数保持整数，十进制使用规范十进制字符串；没有专属参数时显式写空对象 `{}`。旧 v1 / v2 结果包没有该字段，查看时显示“当时未记录”，不推断或不填默认值。策略参数不参与数据快照标识，同一数据仅改变参数时 `snapshot_id` 不变。
 
 **口径版本 (`formula_version`)**：
 结果包 manifest 与 `metrics.json` 共同声明并与 schema 版本分开的指标口径/公式版本；当前为 `"1"`。指标公式或口径变更必须提升版本并同步实现与文档。

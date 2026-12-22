@@ -548,6 +548,7 @@ async def run_backtest_command(
         policy=resolved_strategy.policy,
         strategy_id=resolved_strategy.strategy_id,
         strategy_version=resolved_strategy.version,
+        strategy_parameters=resolved_strategy.parameters,
         metadata=metadata,
     )
 
@@ -860,6 +861,33 @@ def _strategy_purpose(strategy_id: object, version: object) -> str | None:
     return descriptor.purpose if descriptor is not None else None
 
 
+def _format_strategy_parameters(manifest: Mapping[str, Any]) -> str:
+    """格式化清单中的生效策略参数；旧包缺失时明确标为“当时未记录”。"""
+    schema_version = manifest.get("schema_version")
+    strategy = manifest.get("strategy")
+    if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+        return "当时未记录"
+    if schema_version < 3:
+        return "当时未记录"
+    parameters = (
+        strategy.get("parameters") if isinstance(strategy, Mapping) else None
+    )
+    if not isinstance(parameters, Mapping):
+        return "当时未记录"
+    if not parameters:
+        return "无专属参数（空集合）"
+    parts: list[str] = []
+    for name in sorted(parameters):
+        value = parameters[name]
+        rendered = (
+            ("true" if value else "false")
+            if isinstance(value, bool)
+            else str(value)
+        )
+        parts.append(f"{name}={rendered}")
+    return "，".join(parts)
+
+
 def _print_result_view(view: ResultView) -> None:
     """把已校验的只读结果视图格式化为终端文本。"""
     manifest = view.manifest
@@ -889,6 +917,7 @@ def _print_result_view(view: ResultView) -> None:
         f"策略：{strategy['id']}（版本 {strategy['version']}）"
         f"；引擎：{engine['id']}（版本 {engine['version']}）"
     )
+    print(f"策略参数：{_format_strategy_parameters(manifest)}")
     purpose = _strategy_purpose(strategy.get("id"), strategy.get("version"))
     if purpose is not None:
         print(f"策略用途：{purpose}")
@@ -958,6 +987,7 @@ def _print_summary(directory: Path) -> None:
         f"（口径/公式版本：{manifest['formula_version']}）"
     )
     print(f"策略：{strategy['id']}（版本 {strategy['version']}）")
+    print(f"策略参数：{_format_strategy_parameters(manifest)}")
     purpose = _strategy_purpose(strategy.get("id"), strategy.get("version"))
     if purpose is not None:
         print(f"策略用途：{purpose}")

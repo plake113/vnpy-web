@@ -18,9 +18,11 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from app.services.backtest.encoding import canonical_decimal
 from app.services.backtest.metrics import (
     DRAWDOWN_DETAIL_UNITS_KEY,
     DRAWDOWN_DETAILS_KEY,
@@ -56,8 +58,8 @@ __all__ = [
     "load_result_view",
 ]
 
-#: 只读查看兼容的结果包版本；v1 旧包保持原样可读，新发布写 v2。
-SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
+#: 只读查看兼容的结果包版本；v1 / v2 旧包保持原样可读，新发布写 v3。
+SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3)
 
 _EXPECTED_ARTIFACT_SCHEMAS: dict[str, str] = {
     MANIFEST_FILENAME: MANIFEST_SCHEMA,
@@ -226,6 +228,53 @@ def _check_version(
     return version
 
 
+def _validate_strategy_parameters(
+    strategy: Mapping[str, Any],
+    *,
+    name: str,
+) -> None:
+    """校验 v3 清单中的生效参数：必须显式给出对象，整数或规范十进制字符串。"""
+    if "parameters" not in strategy:
+        raise ValueError(
+            f"{name} 缺少必需字段 'parameters'（v3 必须记录生效策略参数）"
+        )
+    parameters = strategy["parameters"]
+    if not isinstance(parameters, dict):
+        raise ValueError(f"{name}.parameters 必须是对象")
+    for key, value in parameters.items():
+        label = f"{name}.parameters.{key}"
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                f"{name}.parameters 的键必须是非空字符串：{key!r}"
+            )
+        if key != key.strip():
+            raise ValueError(
+                f"{name}.parameters 的键不能包含首尾空白：{key!r}"
+            )
+        if isinstance(value, bool):
+            raise ValueError(f"{label} 不能是布尔值：{value!r}")
+        if isinstance(value, int):
+            continue
+        if isinstance(value, str):
+            try:
+                canonical = canonical_decimal(
+                    Decimal(value), name=label
+                )
+            except (InvalidOperation, ValueError) as exc:
+                raise ValueError(
+                    f"{label} 必须是整数或规范十进制字符串：{value!r}"
+                ) from exc
+            if canonical != value:
+                raise ValueError(
+                    f"{label} 不是规范十进制字符串：{value!r}"
+                    f"（规范形式为 {canonical!r}）"
+                )
+            continue
+        raise ValueError(
+            f"{label} 必须是整数或规范十进制字符串：{value!r}"
+        )
+
+
 def _validate_manifest(manifest: Mapping[str, Any]) -> int:
     name = MANIFEST_FILENAME
     _check_schema(manifest, MANIFEST_SCHEMA, name=name)
@@ -242,6 +291,8 @@ def _validate_manifest(manifest: Mapping[str, Any]) -> int:
     strategy = _require_mapping(manifest, "strategy", name=name)
     _require_str(strategy, "id", name=f"{name}.strategy")
     _require_str(strategy, "version", name=f"{name}.strategy")
+    if version >= 3:
+        _validate_strategy_parameters(strategy, name=f"{name}.strategy")
 
     requested = _require_mapping(manifest, "requested_date_range", name=name)
     _require_str(

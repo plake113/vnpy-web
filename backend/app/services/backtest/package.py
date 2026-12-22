@@ -59,7 +59,9 @@ __all__ = [
 ]
 
 #: 结果包与六类产物的 schema 版本（字段或编码契约变化时递增）。
-RESULT_SCHEMA_VERSION = 2
+#: v1 → v2 增加 ``manifest.validation``；v2 → v3 在 ``manifest.strategy`` 中
+#: 增加按名称排序的生效参数 ``parameters``（旧 v1 / v2 只读兼容，不改写）。
+RESULT_SCHEMA_VERSION = 3
 
 #: 指标口径 / 公式版本；随 manifest 与 metrics 留痕。
 FORMULA_VERSION = "1"
@@ -406,6 +408,32 @@ def _artifact_ref(schema: str, *, record_count: int | None = None) -> dict[str, 
     return ref
 
 
+def _strategy_parameters_payload(
+    parameters: Mapping[str, int | Decimal],
+) -> dict[str, int | str]:
+    """按参数名稳定排序序列化生效参数：整数保持整数，十进制用规范字符串。"""
+    if not isinstance(parameters, Mapping):
+        raise ValueError(
+            f"运行上下文策略参数必须是映射：{parameters!r}"
+        )
+    serialized: dict[str, int | str] = {}
+    for name in sorted(parameters):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"策略参数名必须是非空字符串：{name!r}")
+        value = parameters[name]
+        if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+            raise ValueError(
+                f"策略参数 {name} 必须是整数或 Decimal：{value!r}"
+            )
+        if isinstance(value, Decimal):
+            serialized[name] = canonical_decimal(
+                value, name=f"strategy.parameters.{name}"
+            )
+        else:
+            serialized[name] = value
+    return serialized
+
+
 def _manifest_payload(
     context: RunContext,
     *,
@@ -440,6 +468,9 @@ def _manifest_payload(
         "strategy": {
             "id": context.strategy_id,
             "version": context.strategy_version,
+            "parameters": _strategy_parameters_payload(
+                context.strategy_parameters
+            ),
         },
         "instrument_key": context.instrument_key,
         "requested_date_range": {

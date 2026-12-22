@@ -18,9 +18,11 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+from types import MappingProxyType
 
 from app.domain.backtest import (
     BacktestResult,
@@ -101,6 +103,28 @@ def _require_non_empty_str(value: object, name: str) -> str:
     return value
 
 
+def _validate_strategy_parameters(
+    value: object,
+) -> Mapping[str, int | Decimal]:
+    """校验策略生效参数：名称为非空字符串，值为非布尔整数或有限 Decimal。"""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"strategy_parameters 必须是映射：{value!r}")
+    validated: dict[str, int | Decimal] = {}
+    for name, parameter in value.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"策略参数名必须是非空字符串：{name!r}")
+        if name != name.strip():
+            raise ValueError(f"策略参数名不能包含首尾空白：{name!r}")
+        if isinstance(parameter, bool) or not isinstance(parameter, (int, Decimal)):
+            raise ValueError(
+                f"策略参数 {name} 必须是整数或 Decimal：{parameter!r}"
+            )
+        if isinstance(parameter, Decimal) and not parameter.is_finite():
+            raise ValueError(f"策略参数 {name} 必须是有限数值：{parameter!r}")
+        validated[name] = parameter
+    return MappingProxyType(dict(sorted(validated.items())))
+
+
 @dataclass(frozen=True, slots=True)
 class RunInput:
     """一次日线回测运行的全部显式输入；构造时即完成校验，不设隐式默认。
@@ -116,6 +140,7 @@ class RunInput:
     :param policy: 任意实现 ``Policy`` 协议的可调用策略
     :param strategy_id: 策略标识（写入运行上下文）
     :param strategy_version: 策略版本（写入运行上下文）
+    :param strategy_parameters: 实际生效的策略专属参数（写入运行上下文与结果包）
     :param metadata: 可选的 ``instruments`` 元数据子集；缺失项仍由预设补齐
     """
 
@@ -129,6 +154,9 @@ class RunInput:
     policy: Policy
     strategy_id: str
     strategy_version: str
+    strategy_parameters: Mapping[str, int | Decimal] = field(
+        default_factory=dict
+    )
     metadata: InstrumentMetadata | None = None
 
     def __post_init__(self) -> None:
@@ -169,6 +197,11 @@ class RunInput:
                 f"strategy_version 与策略实例版本不一致："
                 f"{self.strategy_version!r} != {policy_version!r}"
             )
+        object.__setattr__(
+            self,
+            "strategy_parameters",
+            _validate_strategy_parameters(self.strategy_parameters),
+        )
         if self.metadata is not None and not isinstance(
             self.metadata, InstrumentMetadata
         ):
@@ -201,6 +234,9 @@ class RunContext:
     data_snapshot_id: str
     bar_attribution: tuple[BarAttribution, ...] = ()
     attribution_validation: AttributionValidation | None = None
+    strategy_parameters: Mapping[str, int | Decimal] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         sessions = tuple(self.sessions)
@@ -208,6 +244,11 @@ class RunContext:
             raise ValueError("sessions 不能为空")
         object.__setattr__(self, "sessions", sessions)
         object.__setattr__(self, "bar_attribution", tuple(self.bar_attribution))
+        object.__setattr__(
+            self,
+            "strategy_parameters",
+            _validate_strategy_parameters(self.strategy_parameters),
+        )
         if (
             isinstance(self.market_schema_version, bool)
             or not isinstance(self.market_schema_version, int)
@@ -392,5 +433,6 @@ def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
         ),
         bar_attribution=validated.attribution,
         attribution_validation=validation,
+        strategy_parameters=run_input.strategy_parameters,
     )
     return RunResult(context=context, backtest_result=backtest_result)

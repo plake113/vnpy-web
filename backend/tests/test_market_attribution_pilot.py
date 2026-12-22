@@ -512,7 +512,7 @@ def test_offline_migration_pilot_backtest_and_rollback_drill(
             created_at=datetime(2024, 1, 5, 9, 0, tzinfo=UTC),
         )
         manifest = json.loads(package.files[MANIFEST_FILENAME])
-        assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 2
+        assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 3
         assert manifest["price_adjustment"]["mode"] == "none"
         assert manifest["validation"]["checked_rows"] == 4
         assert manifest["validation"]["sources"] == ["XT"]
@@ -676,6 +676,6 @@ def test_offline_migration_pilot_backtest_and_rollback_drill(
         )
         # 旧结果目录仍只读可查看且未被改写。
         assert _result_bytes(baseline_dir) == baseline_bytes
-        assert load_result_view(baseline_dir).manifest["schema_version"] == 2
+        assert load_result_view(baseline_dir).manifest["schema_version"] == 3
     finally:
         store.close()

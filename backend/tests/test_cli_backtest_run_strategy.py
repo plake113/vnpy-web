@@ -93,8 +93,8 @@ def test_default_strategy_matches_explicit_smoke_long_and_shows_purpose(
     explicit_directory = next(iter(explicit_root.iterdir()))
     default_manifest = _manifest(default_directory)
     explicit_manifest = _manifest(explicit_directory)
-    assert default_manifest["strategy"] == {"id": "smoke-long", "version": "1"}
-    assert explicit_manifest["strategy"] == {"id": "smoke-long", "version": "1"}
+    assert default_manifest["strategy"] == {"id": "smoke-long", "version": "1", "parameters": {}}
+    assert explicit_manifest["strategy"] == {"id": "smoke-long", "version": "1", "parameters": {}}
     # 除运行身份与创建时间外，两次发布内容完全相同。
     for manifest in (default_manifest, explicit_manifest):
         manifest.pop("run_id")
@@ -194,3 +194,135 @@ def test_unknown_version_does_not_publish_or_fallback(
     assert "未知策略版本" in error
     assert "已登记版本：1" in error
     assert not output_root.exists() or list(output_root.iterdir()) == []
+
+
+class _ParameterizedPolicy:
+    strategy_id = "param-smoke"
+    strategy_version = "1"
+
+    def __init__(self, parameters: dict[str, object]) -> None:
+        self.parameters = parameters
+
+    def __call__(self, _observation: object) -> object:
+        from app.domain.strategy import Action
+
+        return Action()
+
+
+def test_parameterized_strategy_publishes_and_shows_effective_parameters(
+    cli_context: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from decimal import Decimal
+
+    from app.domain.enums import Interval
+    from app.domain.strategy_catalog import builtin_strategy_registry
+    from app.domain.strategy_registry import (
+        StrategyBuildContext,
+        StrategyDescriptor,
+        StrategyParameterSpec,
+        StrategyParameterType,
+    )
+
+    market_root, tmp_path = cli_context
+    descriptor = StrategyDescriptor(
+        strategy_id="param-smoke",
+        version="1",
+        purpose="带参数链路验证",
+        interval=Interval.DAILY,
+        minimum_lookback_bars=1,
+        parameters=(
+            StrategyParameterSpec(
+                name="window",
+                value_type=StrategyParameterType.INTEGER,
+                required=True,
+                description="观察窗口",
+                minimum=1,
+            ),
+            StrategyParameterSpec(
+                name="ratio",
+                value_type=StrategyParameterType.DECIMAL,
+                required=False,
+                description="比例",
+                minimum=Decimal("0"),
+            ),
+        ),
+    )
+
+    def factory(context: StrategyBuildContext) -> object:
+        return _ParameterizedPolicy(dict(context.parameters))
+
+    def registry() -> object:
+        instance = builtin_strategy_registry()
+        instance.register(descriptor, factory=factory)  # type: ignore[arg-type]
+        return instance
+
+    monkeypatch.setattr(cli, "builtin_strategy_registry", registry)
+    output_root = tmp_path / "results"
+
+    first_args = _run_args(
+        market_root,
+        output_root,
+        strategy_id="param-smoke",
+        strategy_version="1",
+    ) + ["--strategy-param", "window=20", "--strategy-param", "ratio=0.0150"]
+    assert cli.main(first_args) == 0
+    first_output = capsys.readouterr().out
+    assert "策略：param-smoke（版本 1）" in first_output
+    assert "策略参数：ratio=0.015，window=20" in first_output
+
+    second_args = _run_args(
+        market_root,
+        output_root,
+        strategy_id="param-smoke",
+        strategy_version="1",
+    ) + ["--strategy-param", "window=60", "--strategy-param", "ratio=0.0300"]
+    assert cli.main(second_args) == 0
+    second_output = capsys.readouterr().out
+    assert "策略参数：ratio=0.03，window=60" in second_output
+
+    directories = list(output_root.iterdir())
+    assert len(directories) == 2
+    manifests = [_manifest(directory) for directory in directories]
+    assert len({manifest["run_id"] for manifest in manifests}) == 2
+    assert {manifest["schema_version"] for manifest in manifests} == {3}
+    snapshots = {
+        manifest["market_data"]["snapshot_id"] for manifest in manifests  # type: ignore[index]
+    }
+    assert len(snapshots) == 1
+    strategies = {
+        json.dumps(manifest["strategy"], sort_keys=True, ensure_ascii=False)
+        for manifest in manifests
+    }
+    assert strategies == {
+        json.dumps(
+            {
+                "id": "param-smoke",
+                "version": "1",
+                "parameters": {"ratio": "0.015", "window": 20},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ),
+        json.dumps(
+            {
+                "id": "param-smoke",
+                "version": "1",
+                "parameters": {"ratio": "0.03", "window": 60},
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ),
+    }
+    by_parameters = {
+        tuple(sorted(_manifest(directory)["strategy"]["parameters"].items())): directory  # type: ignore[index, union-attr]
+        for directory in directories
+    }
+    for parameters, expected in (
+        ((("ratio", "0.015"), ("window", 20)), "ratio=0.015，window=20"),
+        ((("ratio", "0.03"), ("window", 60)), "ratio=0.03，window=60"),
+    ):
+        directory = by_parameters[parameters]
+        assert cli.main(["show", str(directory)]) == 0
+        assert f"策略参数：{expected}" in capsys.readouterr().out

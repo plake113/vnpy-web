@@ -314,7 +314,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
 
     manifest = parse_json_file(package.files[MANIFEST_FILENAME])
     assert manifest["schema"] == "backtest.manifest"
-    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 2
+    assert manifest["schema_version"] == RESULT_SCHEMA_VERSION == 3
     assert manifest["formula_version"] == FORMULA_VERSION
     assert manifest["run_id"] == FIXED_RUN_ID
     assert manifest["created_at"] == "2024-01-05T08:30:15.123456+00:00"
@@ -322,6 +322,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert manifest["strategy"] == {
         "id": "partial-close",
         "version": "1.2.3",
+        "parameters": {},
     }
     assert manifest["instrument_key"] == CANDIDATE_KEY
     assert manifest["requested_date_range"] == {
@@ -374,28 +375,28 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     for stage in manifest["unexecuted_validations"].values():
         assert stage == {"status": "not_executed", "description": "未执行"}
     assert manifest["artifacts"] == {
-        MANIFEST_FILENAME: {"schema": "backtest.manifest", "schema_version": 2},
+        MANIFEST_FILENAME: {"schema": "backtest.manifest", "schema_version": 3},
         DAILY_FILENAME: {
             "schema": "backtest.daily",
-            "schema_version": 2,
+            "schema_version": 3,
             "record_count": 4,
         },
         POSITION_FILENAME: {
             "schema": "backtest.position",
-            "schema_version": 2,
+            "schema_version": 3,
             "record_count": 2,
         },
         EXECUTION_FILENAME: {
             "schema": "backtest.execution",
-            "schema_version": 2,
+            "schema_version": 3,
             "record_count": 3,
         },
         TRADE_FILENAME: {
             "schema": "backtest.trade",
-            "schema_version": 2,
+            "schema_version": 3,
             "record_count": 2,
         },
-        METRICS_FILENAME: {"schema": "backtest.metrics", "schema_version": 2},
+        METRICS_FILENAME: {"schema": "backtest.metrics", "schema_version": 3},
     }
 
     daily = parse_jsonl_file(package.files[DAILY_FILENAME])
@@ -404,7 +405,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
         zip(daily, result.context.sessions, strict=True)
     ):
         assert record["schema"] == "backtest.daily"
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
         assert record["as_of"] == session.isoformat()
         assert "positions" not in record
         assert record["initial_capital"] == "100000"
@@ -434,7 +435,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert [record["remaining_qty"] for record in positions] == [2800, 1400]
     for record in positions:
         assert record["schema"] == "backtest.position"
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
         assert record["instrument_key"] == CANDIDATE_KEY
         assert record["direction"] == "LONG"
         assert_utc_text(record["entry_time"])
@@ -459,7 +460,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert [record["qty"] for record in executions] == [2800, 1400, 1400]
     for record, event in zip(executions, result.execution_ledger, strict=True):
         assert record["schema"] == "backtest.execution"
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
         assert record["instrument_key"] == event.instrument_key
         assert record["reason"] == event.reason
         assert record["price"] == canonical_decimal(event.price)
@@ -473,7 +474,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
     assert len(trades) == len(result.trades) == 2
     for record, trade in zip(trades, result.trades, strict=True):
         assert record["schema"] == "backtest.trade"
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
         assert record["lot_id"] == trade.lot_id == 1
         assert record["instrument_key"] == CANDIDATE_KEY
         assert record["direction"] == "LONG"
@@ -499,7 +500,7 @@ def test_build_result_package_serializes_all_six_artifacts(store: MarketStore) -
 
     metrics = parse_json_file(package.files[METRICS_FILENAME])
     assert metrics["schema"] == "backtest.metrics"
-    assert metrics["schema_version"] == 2
+    assert metrics["schema_version"] == 3
     assert metrics["formula_version"] == FORMULA_VERSION
     trade_pnls = [Decimal(record["realized_pnl"]) for record in trades]
     wins = [pnl for pnl in trade_pnls if pnl > 0]
@@ -1033,3 +1034,155 @@ def test_encoding_helpers_enforce_canonical_decimal_and_utc_text() -> None:
         format_utc_datetime(datetime(2024, 1, 5, 7, 0))
     with pytest.raises(ValueError, match="datetime"):
         format_utc_datetime("2024-01-05T07:00:00+00:00")
+
+
+# ------------------------------------------------------------------ schema v3 策略参数
+
+
+def test_package_v3_serializes_sorted_effective_strategy_parameters(
+    store: MarketStore,
+) -> None:
+    result = run_daily_backtest(
+        store,
+        make_run_input(
+            PartialClosePolicy(CANDIDATE_KEY),
+            instrument_key=CANDIDATE_KEY,
+            strategy_parameters={
+                "zeta": Decimal("1.500"),
+                "alpha": 3,
+                "beta": Decimal("10.000"),
+                "gamma": -2,
+            },
+        ),
+    )
+    package = build_result_package(
+        result, run_id=FIXED_RUN_ID, created_at=FIXED_CREATED_AT
+    )
+    manifest = parse_json_file(package.files[MANIFEST_FILENAME])
+
+    assert manifest["schema_version"] == 3
+    assert manifest["formula_version"] == "1"
+    assert manifest["market_data"]["schema_version"] == 3
+    parameters = manifest["strategy"]["parameters"]
+    assert list(parameters) == ["alpha", "beta", "gamma", "zeta"]
+    assert parameters == {
+        "alpha": 3,
+        "beta": "10",
+        "gamma": -2,
+        "zeta": "1.5",
+    }
+    assert type(parameters["alpha"]) is int
+    assert type(parameters["gamma"]) is int
+    assert type(parameters["beta"]) is str
+    assert type(parameters["zeta"]) is str
+    # 六个产物全部使用结果 schema v3。
+    for ref in manifest["artifacts"].values():
+        assert ref["schema_version"] == 3
+    assert parse_json_file(package.files[METRICS_FILENAME])["schema_version"] == 3
+    for name in (
+        DAILY_FILENAME,
+        POSITION_FILENAME,
+        EXECUTION_FILENAME,
+        TRADE_FILENAME,
+    ):
+        for record in parse_jsonl_file(package.files[name]):
+            assert record["schema_version"] == 3
+
+
+def test_package_v3_default_parameters_are_explicit_empty_object(
+    store: MarketStore,
+) -> None:
+    result = run_daily_backtest(store, make_run_input(PassivePolicy()))
+    package = build_result_package(
+        result, run_id=FIXED_RUN_ID, created_at=FIXED_CREATED_AT
+    )
+    manifest = parse_json_file(package.files[MANIFEST_FILENAME])
+
+    assert manifest["schema_version"] == 3
+    assert manifest["strategy"] == {
+        "id": "partial-close",
+        "version": "1.2.3",
+        "parameters": {},
+    }
+
+
+def test_snapshot_is_independent_of_strategy_parameters(store: MarketStore) -> None:
+    result_a = run_daily_backtest(
+        store,
+        make_run_input(
+            PartialClosePolicy(CANDIDATE_KEY),
+            instrument_key=CANDIDATE_KEY,
+            strategy_parameters={"window": 20, "ratio": Decimal("0.015")},
+        ),
+    )
+    result_b = run_daily_backtest(
+        store,
+        make_run_input(
+            PartialClosePolicy(CANDIDATE_KEY),
+            instrument_key=CANDIDATE_KEY,
+            strategy_parameters={"window": 60, "ratio": Decimal("0.03")},
+        ),
+    )
+    assert result_a.context.data_snapshot_id == result_b.context.data_snapshot_id
+
+    package_a = build_result_package(
+        result_a, run_id="run-a", created_at=FIXED_CREATED_AT
+    )
+    package_b = build_result_package(
+        result_b, run_id="run-b", created_at=FIXED_CREATED_AT
+    )
+    manifest_a = parse_json_file(package_a.files[MANIFEST_FILENAME])
+    manifest_b = parse_json_file(package_b.files[MANIFEST_FILENAME])
+    assert manifest_a["market_data"]["snapshot_id"] == (
+        manifest_b["market_data"]["snapshot_id"]
+    )
+    assert manifest_a["strategy"]["parameters"] == {
+        "ratio": "0.015",
+        "window": 20,
+    }
+    assert manifest_b["strategy"]["parameters"] == {
+        "ratio": "0.03",
+        "window": 60,
+    }
+    for name in ARTIFACT_FILENAMES:
+        if name == MANIFEST_FILENAME:
+            continue
+        assert package_a.files[name] == package_b.files[name]
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message"),
+    [
+        ({"": 1}, "非空字符串"),
+        ({"  ": 1}, "非空字符串"),
+        ({" window": 1}, "首尾空白"),
+        ({"window ": 1}, "首尾空白"),
+        ({"window": True}, "整数或 Decimal"),
+        ({"window": 1.5}, "整数或 Decimal"),
+        ({"window": "20"}, "整数或 Decimal"),
+        ({"window": Decimal("NaN")}, "有限"),
+        ({"window": Decimal("Infinity")}, "有限"),
+    ],
+)
+def test_run_input_rejects_invalid_strategy_parameters(
+    parameters: dict[str, object],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        make_run_input(PassivePolicy(), strategy_parameters=parameters)
+
+
+def test_run_context_rejects_non_mapping_strategy_parameters(store: MarketStore) -> None:
+    result = run_daily_backtest(store, make_run_input(PassivePolicy()))
+    with pytest.raises(ValueError, match="映射"):
+        build_result_package(
+            replace(
+                result,
+                context=replace(
+                    result.context,
+                    strategy_parameters=["not", "a", "mapping"],  # type: ignore[arg-type]
+                ),
+            ),
+            run_id=FIXED_RUN_ID,
+            created_at=FIXED_CREATED_AT,
+        )

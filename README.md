@@ -12,7 +12,7 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
 `python -m app.cli.backtest run|show`（单标的日线首版，结果只落文件，不接 API / 数据库 /
 页面 / 调度）；行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
-批次账本，回测严格校验归属后才运行（结果包 schema v2，旧 v1 只读兼容）；前端只有空白模板；
+批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；前端只有空白模板；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
 [归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
@@ -28,7 +28,7 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 - **回测 V2**：唯一回测引擎在领域层原地升级（无状态 `Observation` / `Action` / `Policy`，
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
-  六文件结果包（临时目录原子发布、不覆盖）、A–E 指标，以及
+  六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
   `python -m app.cli.backtest run|show`；领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -414,7 +414,8 @@ overlay，真实停牌、涨跌停、T+1 等规则尚未验证。
 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
 #35 的逐项覆盖与验收证据见
 [回测 V2 全量验收与覆盖矩阵](docs/design/2026-12-21-回测V2全量验收与覆盖矩阵.md)，
-取舍见 [ADR-0005](docs/adr/0005-回测V2首交付文件结果包与CLI.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
+取舍见 [ADR-0005](docs/adr/0005-回测V2首交付文件结果包与CLI.md)、
+[ADR-0007](docs/adr/0007-结果包schema-v3与历史兼容.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ### 前置条件
 
@@ -441,6 +442,8 @@ python -m app.cli.backtest run \
     --min-trade-unit '<positive_integer>' \
     --slippage '<non_negative_decimal>' \
     --fee-per-unit '<non_negative_decimal>' \
+    --strategy-id '<registered_strategy_id>' --strategy-version '<version>' \
+    --strategy-param '<name>=<value>' \
     --output-root '<output_root>'
 
 # 只读查看已发布结果（不访问行情库，不重算指标）
@@ -470,18 +473,24 @@ python -m app.cli.backtest strategies
 - 任一步失败返回非零退出码并打印可读错误，不留下最终结果目录或半成品。
 - 结果发布到 `--output-root` 下唯一新目录（`YYYYMMDDTHHMMSSZ-<slug>-<hash8>[-attempt]`），
   先写隐藏临时目录再以不覆盖语义原子改名；已有结果永不覆盖。
-- 成功摘要包含实际使用的策略（标识、版本与用途）、实际首末区间、初始/期末净值、
-  交易/成交笔数、指标状态与结果目录路径。
+- 成功摘要包含实际使用的策略（标识、版本、生效参数与用途；无专属参数时显示
+  “无专属参数（空集合）”）、实际首末区间、初始/期末净值、交易/成交笔数、指标状态与结果目录路径。
 
 ### 结果包与指标
 
-每个结果目录固定包含六个文件，当前 schema 版本为 `2`、口径版本 `formula_version = "1"`、
-引擎标识 `backtest-v2` / `1`。schema v2 的 `manifest.json` 新增 `validation` 块，由通过归属
+每个结果目录固定包含六个文件，当前结果 schema 版本为 `3`、口径版本 `formula_version = "1"`、
+引擎标识 `backtest-v2` / `1`。schema v2 的 `manifest.json` 增加 `validation` 块，由通过归属
 校验的运行上下文生成（校验行数、批次列表及来源 / 证据类型、规则版本
 `ATTRIBUTION_VALIDATION_RULE_VERSION = "1"`），发布时不重扫行情库；`price_adjustment.mode`
-仍为 `"none"`。数据快照身份在原有价格 / 日历外加入有序
+仍为 `"none"`。schema v3 的 `manifest.strategy` 在 `id` / `version` 之外增加必填
+`parameters`：按参数名稳定排序记录本次生效策略参数，整数保持整数，十进制使用规范十进制
+字符串，没有专属参数时显式写空对象 `{}`。全部六个产物及 `artifacts` 引用统一使用 schema v3；
+数据快照身份在原有价格 / 日历外加入有序
 `(instrument_key, ts, ingest_batch_id)` 与批次证据 / 内容摘要，因此相同 OHLCVA、不同来源
-归属会产生不同 `snapshot_id`。旧 schema v1 结果包保持只读兼容、原文件不改写：
+归属会产生不同 `snapshot_id`，而同一数据仅改变策略参数时 `snapshot_id` 不变。每次重跑生成
+独立 `run_id` 与新结果目录。旧 schema v1 / v2 结果包保持只读兼容、原文件不改写：
+`show` 对其缺失的策略参数显示“当时未记录”，不猜测、不回填，且查看旧包不要求旧策略登记或
+行情库可用；混合版本、未知版本与缺少 v3 必需参数信息的包会被拒绝。
 
 ```text
 manifest.json      运行输入、策略/引擎/口径版本、规格来源、数据快照 ID、未执行验证

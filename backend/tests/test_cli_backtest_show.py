@@ -158,10 +158,11 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
     trades = _read_jsonl(published_directory / TRADE_FILENAME)
     metrics = _read_json(published_directory / METRICS_FILENAME)
 
-    assert "结果 schema 版本：2（口径/公式版本：1）" in output
+    assert "结果 schema 版本：3（口径/公式版本：1）" in output
     assert f"运行标识：{manifest['run_id']}" in output
     assert f"创建时间：{manifest['created_at']}" in output
     assert "策略：smoke-long（版本 1）" in output
+    assert "策略参数：无专属参数（空集合）" in output
     assert "引擎：backtest-v2（版本 1）" in output
     assert f"标的：{manifest['instrument_key']}" in output
     assert "请求区间：2024-01-01 → 2024-01-18（Asia/Shanghai）" in output
@@ -461,15 +462,15 @@ def test_show_rejects_corrupted_jsonl_line(
     [
         (
             MANIFEST_FILENAME,
-            lambda payload: payload.update({"schema_version": 3}),
+            lambda payload: payload.update({"schema_version": 4}),
         ),
         (
             METRICS_FILENAME,
-            lambda payload: payload.update({"schema_version": 3}),
+            lambda payload: payload.update({"schema_version": 4}),
         ),
         (
             DAILY_FILENAME,
-            lambda payload: payload.update({"schema_version": 3}),
+            lambda payload: payload.update({"schema_version": 4}),
         ),
     ],
 )
@@ -506,7 +507,7 @@ def test_show_rejects_unsupported_schema_version(
     error = capsys.readouterr().err
     assert filename in error
     assert "不支持" in error
-    assert "3" in error
+    assert "4" in error
 
 
 def test_show_rejects_manifest_record_count_mismatch(
@@ -754,3 +755,103 @@ def test_show_rejects_metrics_contradictions(
     error = capsys.readouterr().err
     assert "exposure_ratio_excluded_sessions" in error
     assert "reason" in error
+
+
+def test_show_prints_sorted_v3_strategy_parameters(
+    published_directory: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path = published_directory / MANIFEST_FILENAME
+    manifest = _read_json(manifest_path)
+    manifest["strategy"]["parameters"] = {
+        "zeta": "1.5",
+        "alpha": 3,
+        "beta": "10",
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert cli.main(["show", str(published_directory)]) == 0
+    output = capsys.readouterr().out
+    assert "策略参数：alpha=3，beta=10，zeta=1.5" in output
+
+
+def test_show_rejects_v3_missing_strategy_parameters(
+    published_directory: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path = published_directory / MANIFEST_FILENAME
+    manifest = _read_json(manifest_path)
+    manifest["strategy"].pop("parameters")
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    assert cli.main(["show", str(published_directory)]) == 1
+    error = capsys.readouterr().err
+    assert "parameters" in error
+
+
+@pytest.mark.parametrize("old_version", [1, 2])
+def test_show_reads_old_package_without_strategy_or_market_store(
+    published_directory: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    old_version: int,
+) -> None:
+    broken = _copy_directory(published_directory, tmp_path / f"history-v{old_version}")
+    manifest_path = broken / MANIFEST_FILENAME
+    manifest = _read_json(manifest_path)
+    manifest["schema_version"] = old_version
+    manifest["strategy"] = {"id": "retired-strategy", "version": "9.9"}
+    if old_version == 1:
+        manifest.pop("validation", None)
+    for ref in manifest["artifacts"].values():
+        ref["schema_version"] = old_version
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    metrics_path = broken / METRICS_FILENAME
+    metrics = _read_json(metrics_path)
+    metrics["schema_version"] = old_version
+    metrics_path.write_text(
+        json.dumps(metrics, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    for filename in (
+        DAILY_FILENAME,
+        POSITION_FILENAME,
+        EXECUTION_FILENAME,
+        TRADE_FILENAME,
+    ):
+        records = _read_jsonl(broken / filename)
+        for record in records:
+            record["schema_version"] = old_version
+        (broken / filename).write_text(
+            "".join(
+                json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                for record in records
+            ),
+            encoding="utf-8",
+        )
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("旧结果包只读查看不得访问行情库或策略登记")
+
+    monkeypatch.setattr(cli, "get_settings", forbidden)
+    monkeypatch.setattr(cli, "MarketStore", forbidden)
+    monkeypatch.setattr(cli, "build_result_package", forbidden)
+    monkeypatch.setattr(cli, "run_daily_backtest", forbidden)
+    before = _snapshot(broken)
+
+    assert cli.main(["show", str(broken)]) == 0
+    output = capsys.readouterr().out
+    assert _snapshot(broken) == before
+    assert f"结果 schema 版本：{old_version}（口径/公式版本：1）" in output
+    assert "策略：retired-strategy（版本 9.9）" in output
+    assert "策略参数：当时未记录" in output
