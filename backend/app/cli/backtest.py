@@ -1,4 +1,4 @@
-"""回测命令行：真实日线运行与只读结果查看（issue #50、#51）。
+"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72）。
 
 ``run`` 子命令用内置冒烟多头策略（仅用于验证链路，不是可盈利策略）调用服务层
 完成一次真实日线回测并原子发布六类结果产物：
@@ -14,6 +14,9 @@
 ``show`` 子命令只读一个已发布结果目录，打印结果 schema、口径/公式版本、运行身份
 与区间、净值摘要、交易摘要、指标状态与明细查看入口；不访问行情库，也不重新计算
 指标。
+
+``strategies`` 子命令离线列出本地显式登记的策略、版本、用途、适用周期、最小滚动
+观察窗口与参数声明；不访问数据库或行情库，不执行策略，也不产生任何回测结果。
 
 用法::
 
@@ -31,6 +34,8 @@
         --output-root '<output_root>'
 
     python -m app.cli.backtest show '<result_directory>'
+
+    python -m app.cli.backtest strategies
 
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
@@ -56,10 +61,18 @@ from sqlalchemy.ext.asyncio import (
 
 from app.core.config import get_settings
 from app.core.exceptions import AppException
+from app.domain.enums import Interval
 from app.domain.smoke_strategy import (
     SMOKE_LONG_STRATEGY_ID,
     SMOKE_LONG_STRATEGY_VERSION,
     SmokeLongStrategy,
+)
+from app.domain.strategy_catalog import builtin_strategy_registry
+from app.domain.strategy_registry import (
+    StrategyDescriptor,
+    StrategyParameterSpec,
+    StrategyParameterType,
+    StrategyRegistry,
 )
 from app.services.backtest import (
     DAILY_FILENAME,
@@ -90,6 +103,7 @@ from app.services.market_store import MarketStore
 
 __all__ = [
     "build_parser",
+    "list_strategies_command",
     "main",
     "run_backtest_command",
     "show_result_command",
@@ -97,6 +111,21 @@ __all__ = [
 
 #: 执行事件账本中会形成真实成交的事件类型（开仓、策略平仓、保护性止损）。
 _FILL_KINDS = frozenset({"open", "close", "stop_loss"})
+
+#: 周期枚举的中文展示名。
+_INTERVAL_LABELS: dict[Interval, str] = {
+    Interval.MINUTE: "分钟",
+    Interval.HOUR: "小时",
+    Interval.DAILY: "日线",
+    Interval.WEEKLY: "周线",
+    Interval.TICK: "逐笔",
+}
+
+#: 参数类型枚举的中文展示名。
+_PARAMETER_TYPE_LABELS: dict[StrategyParameterType, str] = {
+    StrategyParameterType.INTEGER: "整数",
+    StrategyParameterType.DECIMAL: "十进制数",
+}
 
 
 def _parse_decimal(text: str) -> Decimal:
@@ -232,6 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="由 run 子命令发布的结果目录",
     )
+
+    subparsers.add_parser(
+        "strategies",
+        help="离线列出本地显式登记的策略、版本与参数要求",
+    )
     return parser
 
 
@@ -247,6 +281,8 @@ async def _run(args: argparse.Namespace) -> int:
             return await run_backtest_command(args)
         if args.command == "show":
             return show_result_command(args)
+        if args.command == "strategies":
+            return list_strategies_command()
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
         # 参数之外的校验 / 数据 / 规格 / 发布失败：给可读错误，不打印 traceback
@@ -258,6 +294,74 @@ def show_result_command(args: argparse.Namespace) -> int:
     """执行 ``show`` 子命令：只读结果目录并打印摘要与明细入口。"""
     view = load_result_view(args.result_directory)
     _print_result_view(view)
+    return 0
+
+
+def _format_parameter_range(parameter: StrategyParameterSpec) -> str:
+    """把参数声明区间格式化为闭区间文本；未限定的端点显式标出。"""
+    minimum = parameter.minimum
+    maximum = parameter.maximum
+    if minimum is None and maximum is None:
+        return "未限定"
+    if minimum is not None and maximum is not None:
+        return f"[{minimum}, {maximum}]"
+    if minimum is not None:
+        return f"[{minimum}, +∞)"
+    return f"(-∞, {maximum}]"
+
+
+def _format_strategy_descriptor(descriptor: StrategyDescriptor) -> list[str]:
+    """把一个策略描述符格式化为稳定文本行。"""
+    lines = [
+        f"策略：{descriptor.strategy_id}（版本 {descriptor.version}）",
+        f"  用途：{descriptor.purpose}",
+        (
+            f"  适用周期：{descriptor.interval.value}"
+            f"（{_INTERVAL_LABELS[descriptor.interval]}）"
+        ),
+        f"  最小滚动观察窗口：{descriptor.minimum_lookback_bars} 根",
+    ]
+    if descriptor.parameters:
+        lines.append("  参数：")
+        for parameter in descriptor.parameters:
+            required = "是" if parameter.required else "否"
+            lines.append(f"    - {parameter.name}")
+            lines.append(
+                f"      类型：{parameter.value_type.value}"
+                f"（{_PARAMETER_TYPE_LABELS[parameter.value_type]}）"
+            )
+            lines.append(f"      必填：{required}")
+            lines.append(
+                f"      取值范围：{_format_parameter_range(parameter)}"
+            )
+            lines.append(f"      说明：{parameter.description}")
+    else:
+        lines.append("  参数：无专属参数")
+    if descriptor.constraints:
+        lines.append("  关联约束：")
+        for constraint in descriptor.constraints:
+            parameters = "、".join(constraint.parameters)
+            lines.append(
+                f"    - {constraint.code}（{parameters}）："
+                f"{constraint.description}"
+            )
+    else:
+        lines.append("  关联约束：无")
+    return lines
+
+
+def list_strategies_command(
+    *,
+    registry: StrategyRegistry | None = None,
+) -> int:
+    """执行 ``strategies`` 子命令：离线打印已登记策略，不访问数据库或行情库。"""
+    active = builtin_strategy_registry() if registry is None else registry
+    descriptors = active.descriptors()
+    print(f"已登记策略：{len(descriptors)} 个")
+    for descriptor in descriptors:
+        print()
+        for line in _format_strategy_descriptor(descriptor):
+            print(line)
     return 0
 
 

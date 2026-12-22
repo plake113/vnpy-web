@@ -1,7 +1,8 @@
 """内置冒烟多头策略（issue #45）。
 
 只用于打通“真实日线 → Observation → Policy → Action → 成交/结果”的链路，
-明确不是可盈利策略，也不做参数寻优或策略注册/发现：
+明确不是可盈利策略，不做参数寻优；本模块同时声明其离线描述符，登记由
+``app.domain.strategy_catalog`` 显式完成，不做动态发现：
 
 - 无在场批次时：目标品种在决策时刻有可见特征窗口，且基于该窗口、``atr14``、
   当根收盘价与显式 ``price_tick`` 能算出严格低于收盘价的正数多头初始止损，
@@ -18,12 +19,14 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import ClassVar
 
-from app.domain.enums import Direction
+from app.domain.enums import Direction, Interval
 from app.domain.stop_loss import initial_stop_price
 from app.domain.strategy import Action, Close, Observation, Open
+from app.domain.strategy_registry import StrategyDescriptor
 from app.domain.symbols import parse_instrument_key
 
 __all__ = [
+    "SMOKE_LONG_DESCRIPTOR",
     "SMOKE_LONG_STRATEGY_ID",
     "SMOKE_LONG_STRATEGY_VERSION",
     "SmokeLongStrategy",
@@ -32,6 +35,17 @@ __all__ = [
 #: 冒烟策略标识与版本（写入运行上下文与后续 manifest）。
 SMOKE_LONG_STRATEGY_ID = "smoke-long"
 SMOKE_LONG_STRATEGY_VERSION = "1"
+
+#: 冒烟策略离线描述：链路验证、日线、无专属参数与关联约束。
+SMOKE_LONG_DESCRIPTOR = StrategyDescriptor(
+    strategy_id=SMOKE_LONG_STRATEGY_ID,
+    version=SMOKE_LONG_STRATEGY_VERSION,
+    purpose="链路验证：内置冒烟多头策略，仅用于打通数据到结果的链路，不是可盈利策略",
+    interval=Interval.DAILY,
+    minimum_lookback_bars=1,
+    parameters=(),
+    constraints=(),
+)
 
 
 @dataclass(frozen=True, slots=True)
