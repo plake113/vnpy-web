@@ -1,12 +1,13 @@
-"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85 / #86）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
-数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，不返回持仓 / 执行 /
-交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持 ``null``，
-并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。列表项
-只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选条件
-（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。逐日净值
-与双曲线回撤明细（#85）按行保留原包字段与两条曲线各自的峰值 / 回撤，不重算。
+数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，以及逐日 / 持仓明细，
+不返回执行 / 交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持
+``null``，并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。
+列表项只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选
+条件（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。逐日
+净值与双曲线回撤明细（#85）按行保留原包字段与两条曲线各自的峰值 / 回撤，不重算；
+逐日持仓明细（#86）按会话与原始批次顺序保留 ``positions.jsonl`` 原记录字段。
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from app.domain.enums import Direction
 
 
 class BacktestEngineRead(BaseModel):
@@ -219,6 +222,32 @@ class BacktestDailyRecordRead(BaseModel):
     )
     realized_equity_drawdown_pct_unavailable_reason: str | None = Field(
         description="已实现权益回撤幅度无定义原因；有定义时为 null"
+    )
+
+
+class BacktestPositionRecordRead(BaseModel):
+    """逐日持仓明细的一行已发布记录（#86）。
+
+    字段与 ``positions.jsonl`` 原记录一一对应（不含每条记录的 schema 标记），
+    十进制保持规范十进制字符串原样，不重新计算盈亏或调整精度。方向使用稳定
+    机器码 ``LONG`` / ``SHORT``；``remaining_qty`` 为正整数，空仓日不生成记录，
+    同一会话内多个在场批次逐批保留、不合并。
+    """
+
+    as_of: datetime = Field(description="交易日收盘时刻（带时区 UTC）")
+    lot_id: int = Field(description="仓位批次标识")
+    instrument_key: str = Field(description="标的复合键")
+    direction: Direction = Field(description="批次方向（LONG / SHORT）")
+    entry_time: datetime = Field(description="入场时刻（带时区 UTC）")
+    entry_price: str = Field(description="入场价格（规范十进制字符串）")
+    remaining_qty: int = Field(description="剩余数量（正整数）")
+    initial_stop: str = Field(description="初始止损（规范十进制字符串）")
+    current_stop: str = Field(description="当前止损（规范十进制字符串）")
+    favorable_extreme: str = Field(description="有利极值（规范十进制字符串）")
+    mark_price: str = Field(description="收盘标记价（规范十进制字符串）")
+    unrealized_pnl: str = Field(description="未实现盈亏（规范十进制字符串）")
+    unamortized_open_fee: str = Field(
+        description="未摊销开仓费（规范十进制字符串）"
     )
 
 

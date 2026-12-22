@@ -1,4 +1,4 @@
-"""已发布回测结果包的只读发现、列表、单次详情与逐日明细查询（issue #82 / #83 / #84 / #85）。
+"""已发布回测结果包的只读发现、列表、单次详情与逐日 / 持仓明细查询（#82 / #83 / #84 / #85 / #86）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -20,6 +20,8 @@
   未记录的字段保持未知并在原因字段或 ``unrecorded_fields`` 中说明；
 - 逐日明细按会话时间升序分页返回 ``daily.jsonl`` 原记录字段，保留两条曲线各自的
   峰值 / 回撤金额 / 回撤幅度与无定义原因，十进制原样返回、不重算收益或调整精度；
+- 持仓明细按会话时间升序、同一会话内保留 ``positions.jsonl`` 原始批次顺序分页返回
+  原记录字段，逐个在场批次保留不合并，空仓日不生成记录；十进制原样返回、不重算；
 - 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
 """
 
@@ -39,6 +41,7 @@ from typing import Any
 
 from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
 from app.core.logging import get_request_id
+from app.domain.enums import Direction
 from app.schemas.backtest import (
     BacktestActualSessionsRead,
     BacktestAssumptionsRead,
@@ -49,6 +52,7 @@ from app.schemas.backtest import (
     BacktestInstrumentSpecSourcesRead,
     BacktestMarketDataRead,
     BacktestMetricsRead,
+    BacktestPositionRecordRead,
     BacktestPriceAdjustmentRead,
     BacktestRequestedDateRangeRead,
     BacktestResultDetailRead,
@@ -67,6 +71,7 @@ from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
     DAILY_FILENAME,
     MANIFEST_FILENAME,
+    POSITION_FILENAME,
 )
 from app.services.backtest.view import (
     SUPPORTED_RESULT_SCHEMA_VERSIONS,
@@ -257,6 +262,18 @@ def _require_str(payload: Mapping[str, Any], key: str, *, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} 缺少非空字符串字段 {key!r}")
     return value
+
+
+def _require_direction(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    name: str,
+) -> Direction:
+    value = _require_str(payload, key, name=name)
+    if value not in (Direction.LONG.value, Direction.SHORT.value):
+        raise ValueError(f"{name}.{key} 必须是 LONG 或 SHORT：{value!r}")
+    return Direction(value)
 
 
 def _optional_str(
@@ -1015,6 +1032,71 @@ def _build_daily_records(
     return records
 
 
+def _build_position_record(
+    row: Mapping[str, Any],
+    *,
+    name: str,
+) -> BacktestPositionRecordRead:
+    """把一行已校验的 ``positions.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    return BacktestPositionRecordRead(
+        as_of=_parse_utc_datetime(
+            _require_str(row, "as_of", name=name),
+            name=f"{name}.as_of",
+        ),
+        lot_id=_require_int(row, "lot_id", name=name, minimum=1),
+        instrument_key=_require_str(row, "instrument_key", name=name),
+        direction=_require_direction(row, "direction", name=name),
+        entry_time=_parse_utc_datetime(
+            _require_str(row, "entry_time", name=name),
+            name=f"{name}.entry_time",
+        ),
+        entry_price=_require_decimal(
+            row, "entry_price", name=name
+        ),
+        remaining_qty=_require_int(
+            row, "remaining_qty", name=name, minimum=1
+        ),
+        initial_stop=_require_decimal(
+            row, "initial_stop", name=name
+        ),
+        current_stop=_require_decimal(
+            row, "current_stop", name=name
+        ),
+        favorable_extreme=_require_decimal(
+            row, "favorable_extreme", name=name
+        ),
+        mark_price=_require_decimal(row, "mark_price", name=name),
+        unrealized_pnl=_require_decimal(
+            row, "unrealized_pnl", name=name
+        ),
+        unamortized_open_fee=_require_decimal(
+            row, "unamortized_open_fee", name=name
+        ),
+    )
+
+
+def _build_position_records(
+    view: ResultView,
+) -> list[BacktestPositionRecordRead]:
+    """按文件顺序投影逐日持仓记录：会话时间升序，同一会话保留原始批次顺序。
+
+    不重算盈亏、不合并同标的批次、不调整十进制精度，也不对同日批次重排。
+    """
+    records: list[BacktestPositionRecordRead] = []
+    previous_as_of: datetime | None = None
+    for index, row in enumerate(view.positions, start=1):
+        label = f"{POSITION_FILENAME} 第 {index} 条记录"
+        record = _build_position_record(row, name=label)
+        if previous_as_of is not None and record.as_of < previous_as_of:
+            raise ValueError(
+                f"{label} 的 as_of 必须按会话时间升序："
+                f"{record.as_of.isoformat()} < {previous_as_of.isoformat()}"
+            )
+        previous_as_of = record.as_of
+        records.append(record)
+    return records
+
+
 def _matches_list_filters(
     item: BacktestResultListItemRead,
     *,
@@ -1381,6 +1463,39 @@ class BacktestResultQueryService:
             records[offset : offset + page_size] if offset < total else []
         )
         return Page[BacktestDailyRecordRead].create(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
+    def list_position_records(
+        self,
+        run_id: str,
+        *,
+        page: int,
+        page_size: int,
+    ) -> Page[BacktestPositionRecordRead]:
+        """按运行标识分页返回逐日持仓明细（会话升序、同会话保留原始批次顺序）。
+
+        逐行内容直接取自结果包 ``positions.jsonl`` 并校验会话时间不倒退，不合并
+        同标的多批次、不重算盈亏、不调整十进制精度，也不修改任何结果文件。
+        """
+        root, directory, view, _ = self._load_located_package(run_id)
+        try:
+            records = _build_position_records(view)
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc
+        total = len(records)
+        offset = (page - 1) * page_size
+        items = (
+            records[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestPositionRecordRead].create(
             items=items,
             total=total,
             page=page,
