@@ -38,6 +38,7 @@ __all__ = [
     "DailyDateRange",
     "ValidatedDailyInput",
     "load_validated_daily_input",
+    "local_date_query_bounds",
     "resolve_date_range",
     "validate_candidate_bars",
 ]
@@ -66,7 +67,7 @@ def _local_date(moment: datetime) -> date:
     return moment.astimezone(_RUN_TIMEZONE).date()
 
 
-def _local_date_query_bounds(
+def local_date_query_bounds(
     start_date: date, end_date: date
 ) -> tuple[datetime, datetime]:
     """把本地起止日期（两端包含）换成行情库半开查询区间 ``[start, end)``（UTC）。"""
@@ -75,6 +76,10 @@ def _local_date_query_bounds(
         end_date + timedelta(days=1), time.min, tzinfo=_RUN_TIMEZONE
     )
     return start_local.astimezone(UTC), end_local.astimezone(UTC)
+
+
+#: 兼容旧私有名称；新代码使用公开的 :func:`local_date_query_bounds`。
+_local_date_query_bounds = local_date_query_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,7 +260,7 @@ def load_validated_daily_input(
             f"{checked_end.isoformat()}"
         )
 
-    query_start, query_end = _local_date_query_bounds(checked_start, checked_end)
+    query_start, query_end = local_date_query_bounds(checked_start, checked_end)
     try:
         reference_calendar = load_reference_calendar(store, query_start, query_end)
     except ValueError as exc:

@@ -41,6 +41,7 @@ from app.services.backtest.report import (
     build_daily_report,
 )
 from app.services.backtest.run import RunContext, RunResult
+from app.services.backtest.spec import InstrumentMetadata
 
 __all__ = [
     "ARTIFACT_FILENAMES",
@@ -56,6 +57,7 @@ __all__ = [
     "TRADE_FILENAME",
     "ResultPackage",
     "build_result_package",
+    "resolve_currency",
 ]
 
 #: 结果包与六类产物的 schema 版本（字段或编码契约变化时递增）。
@@ -380,15 +382,22 @@ def _trade_record(trade: ClosedTrade) -> dict[str, Any]:
     }
 
 
-def _resolve_currency(context: RunContext) -> tuple[str | None, str | None]:
-    metadata = context.metadata
+def resolve_currency(
+    instrument_key: str,
+    metadata: InstrumentMetadata | None,
+) -> tuple[str | None, str | None]:
+    """按元数据优先、交易所 MIC 映射兜底解析币种；不可得时保留原因。"""
+    if not isinstance(instrument_key, str):
+        raise ValueError(f"instrument_key 必须是字符串：{instrument_key!r}")
+    if metadata is not None and not isinstance(metadata, InstrumentMetadata):
+        raise ValueError(f"metadata 必须是 InstrumentMetadata 或 None：{metadata!r}")
     if metadata is not None and metadata.currency is not None:
         if not isinstance(metadata.currency, str) or not metadata.currency.strip():
             raise ValueError(
                 f"metadata.currency 必须是非空字符串：{metadata.currency!r}"
             )
         return metadata.currency.strip(), None
-    exchange = parse_instrument_key(context.instrument_key)[1]
+    exchange = parse_instrument_key(instrument_key)[1]
     currency = _EXCHANGE_CURRENCY.get(exchange)
     if currency is not None:
         return currency, None
@@ -396,6 +405,10 @@ def _resolve_currency(context: RunContext) -> tuple[str | None, str | None]:
         None,
         f"交易所 {exchange.value} 未配置币种映射且元数据未提供 currency",
     )
+
+
+def _resolve_currency(context: RunContext) -> tuple[str | None, str | None]:
+    return resolve_currency(context.instrument_key, context.metadata)
 
 
 def _artifact_ref(schema: str, *, record_count: int | None = None) -> dict[str, Any]:

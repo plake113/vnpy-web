@@ -9,8 +9,10 @@
 
 当前状态：基架已就绪（分层、统一契约、异步事件总线、领域对象、网关 / 数据源端口、
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
-真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标与
-`python -m app.cli.backtest run|show|strategies|compare`（单标的日线首版，结果以文件为唯一事实来源，
+真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标、
+`python -m app.cli.backtest run|show|strategies|compare` 与执行前实验预览
+`python -m app.cli.backtest experiment preview`（独立实验根目录发布不可变实验记录，
+只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；单标的日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
 不写数据库；页面与调度尚未交付）；
@@ -34,7 +36,8 @@ P0 策略研究与回测对比验收见
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
-  `python -m app.cli.backtest run|show|strategies|compare`，以及只读结果查询
+  `python -m app.cli.backtest run|show|strategies|compare` 与执行前实验预览
+  `python -m app.cli.backtest experiment preview`（只核对配置与参考日历并发布不可变实验记录），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -59,7 +62,7 @@ vnpy/                            # 仓库根目录
 ├── GLOSSARY.md                  # 领域术语
 ├── MIGRATION.md                 # 历史迁移台账（已归档，不再维护）
 ├── docs/
-│   ├── adr/                     # 决策记录（0001–0015）
+│   ├── adr/                     # 决策记录（0001–0016）
 │   ├── design/                  # 设计文档（含回测 V2 设计与指标口径）
 │   └── demo/terminal-full.html   # UI 基线原型
 ├── backend/
@@ -67,7 +70,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -81,7 +84,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览与留痕）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -471,6 +474,22 @@ python -m app.cli.backtest strategies
 
 # 离线对比两个已发布结果包（只读，不访问行情库/数据库，不重跑策略）
 python -m app.cli.backtest compare '<base_result_directory>' '<candidate_result_directory>'
+
+# 执行前实验预览：显式给出策略版本、有限参数候选、固定运行条件、两个区间、指标与排序方向
+python -m app.cli.backtest experiment preview \
+    --strategy-id '<registered_strategy_id>' --strategy-version '<version>' \
+    --strategy-param-candidates '<name>=<v1>,<v2>' \
+    --instrument-key '<instrument_key>' \
+    --initial-capital '<positive_decimal>' \
+    --lookback-bars '<positive_integer>' \
+    --risk-free-rate-annual '<non_negative_decimal>' \
+    --min-trade-unit '<positive_integer>' \
+    --slippage '<non_negative_decimal>' \
+    --fee-per-unit '<non_negative_decimal>' \
+    --in-sample-start '<YYYY-MM-DD>' --in-sample-end '<YYYY-MM-DD>' \
+    --out-of-sample-start '<YYYY-MM-DD>' --out-of-sample-end '<YYYY-MM-DD>' \
+    --target-metric '<metric_id>' --sort-direction '<asc|desc>' \
+    --experiment-root '<experiment_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -532,6 +551,26 @@ python -m app.cli.backtest compare '<base_result_directory>' '<candidate_result_
   A / B 在该会话缺少对应事件；两侧序列完全一致时显示“未发现执行差异”。该结果只依据
   账本记录，不用成交时刻反推未记录信号、不作自动优劣判断，并保留此前的可比性提示；
   执行事件记录损坏（如缺少合法 `session_ts` 或 `seq`）时明确失败且不改写原文件。
+- `experiment preview` 是执行前实验预览，不执行策略、不产生回测结果。策略标识与版本
+  必须同时显式给出（不预选版本），无参数策略无需候选声明；每个声明参数通过可重复的
+  `--strategy-param-candidates NAME=V1,V2,...` 给出有限候选值，缺失、未知、重复声明、
+  空列表、语法错误、类型错误、非有限十进制或布尔冒充整数均在读取行情前非零退出且不写
+  记录。候选值按声明类型规范化（整数按数值归一前导零与正号；十进制必须有限并转为无尾零
+  的规范定点字符串，零为 `"0"`），同参数下规范值相同的输入只保留一个组合取值并报告重复
+  出现次数；组合按参数名与数值升序稳定展开，逐组合校验参数范围、关联约束与固定
+  `lookback-bars` 对应的最小滚动观察窗口，无效组合保留参数值并逐字段说明原因。有效组合
+  列出稳定编号与数量；有效组合为零时立即停止，不写实验记录也不产生运行结果。
+- 两个区间由 Asia/Shanghai 本地起止交易日定义且两端包含；端点必须是参考交易日历
+  `000300.XSHG` 的会话，样本内末日必须严格早于样本外首日，同日交界、重叠、逆序、
+  非交易日端点与越界端点均拒绝，不自动移动或截断日期。目标指标必须是指标中可比较的
+  数值指标（排除非数值的 `session` 单位），排序方向仅接受 `asc` / `desc`，均无隐式默认。
+  预览只读取参考日历覆盖所需日期范围的日线和 `instruments` 元数据，不构建或执行策略，
+  不读取候选品种或样本外价格。
+- 成功时把不可变预览记录 `experiment.json`（`schema = "backtest.experiment"`、
+  `schema_version = 1`）原子发布到独立实验根目录 `--experiment-root` 下的唯一新目录；
+  实验根与回测结果根分开，记录不回写、不覆盖，已有实验记录与已发布结果包保持不变。
+  失败时非零退出且不留下实验记录或半成品。设计决策见
+  [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ### 结果包与指标
 
