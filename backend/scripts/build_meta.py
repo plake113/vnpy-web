@@ -72,8 +72,9 @@ def write_meta(*, market_root: Path, with_symbols: bool = False) -> dict[str, ob
             "minute_ts": "minute close; source end time (not start time)",
             "daily_ts": "trade_date 15:00 Asia/Shanghai = trade_date 07:00 UTC",
         },
-        "note": "单标的查询：跨度 ≤3 个月走 ts_major（月份裁剪）；更长走 symbol_year 分桶 "
-        "（文件内按 symbol, ts 排序，20 年原始查询实测 0.13 秒）。长历史不要走 HTTP。",
+        "note": "单标的查询：跨度 ≤3 个月走 ts_major（月份裁剪）；更长仅在 "
+        "_meta/symbol_layout.json 中年份有效、版本与覆盖完整时走 symbol_year 分桶，"
+        "否则整体回退 ts_major。长历史不要走 HTTP。",
     }
     (meta_root / "schema.json").write_text(
         json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -11,6 +11,13 @@ row group（实测 1/555）。
 （实测）；分桶后每份只有几十 MB，内存有界。桶键取代码前 2 位（如 ``60`` / ``00`` / ``68``），
 一个标的一辈子只落在一个桶里。
 
+**与 ``ts_major`` 的新鲜度契约**：``ts_major`` 是唯一权威布局，``symbol_year`` 只是可重建
+的查询副本。本脚本在暂存区为每个月写清单（源月份、主布局版本、桶键长度），按年合并前核对
+暂存月份与源月份集合完整一致、版本与当前主布局一致；合并产物还要核对列、键集合与全部行情
+值都等于源数据。发布时持行情库写锁复查版本，先持久化失效再替换桶文件，全部就绪后才在
+``_meta/symbol_layout.json`` 把年份标为 ``valid``。构建中断、缺月、暂存过期或期间发生合并
+都不会启用过期年份。
+
 两趟：
 
 1. 按月：把该月数据按桶分区写出到暂存区（每个月一次排序，40M 行级别，内存有界）；
@@ -20,13 +27,14 @@ row group（实测 1/555）。
 
     cd backend
     python scripts/build_symbol_layout.py --dry-run
-    python scripts/build_symbol_layout.py --month 2004-01     # 单月试跑
+    python scripts/build_symbol_layout.py --month 2004-01     # 单月试跑（年份不完整时不会启用）
     python scripts/build_symbol_layout.py --jobs 3             # 全量
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -34,14 +42,23 @@ import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
-from app.services.market_store import MARKET_SCHEMA_VERSION  # noqa: E402
+from app.services.market_store import (  # noqa: E402
+    MARKET_SCHEMA_VERSION,
+    SYMBOL_LAYOUT_STATE_VERSION,
+    layout_year_main_version,
+    load_symbol_layout_state,
+    market_write_guard,
+    save_symbol_layout_state,
+)
 
 __all__ = ["main", "merge_year", "stage_month"]
 
@@ -52,87 +69,372 @@ def bucket_key_sql(alias: str = "p", chars: int = BUCKET_CHARS) -> str:
     return f"substr({alias}.symbol, 1, {chars})"
 
 
+def _sql_path(path: Path) -> str:
+    return path.as_posix().replace("'", "''")
+
+
+def _sql_file_list(paths: Sequence[Path]) -> str:
+    if not paths:
+        raise ValueError("read_parquet 至少要有一个文件")
+    return "[" + ", ".join(f"'{_sql_path(path)}'" for path in paths) + "]"
+
+
+def _fetch_int(conn: Any, sql: str) -> int:
+    row = conn.execute(sql).fetchone()
+    if row is None:
+        raise RuntimeError(f"查询没有返回结果：{sql}")
+    return int(row[0])
+
+
+def _ts_major_months(root: Path, year: str) -> list[str]:
+    """主布局某年实际存在的月份（``YYYY-MM`` 升序）。"""
+    year_dir = root / "1m" / "ts_major" / f"year={year}"
+    if not year_dir.is_dir():
+        return []
+    return sorted(
+        f"{year}-{path.parent.name.split('=', 1)[1]}"
+        for path in year_dir.glob("month=*/data.parquet")
+    )
+
+
 def stage_month(payload: tuple[str, str, str, int]) -> tuple[str, int, int]:
-    """按月分桶写到暂存区；返回 (month, 文件数, 字节数)。"""
+    """按月分桶写到暂存区；返回 (month, 文件数, 字节数)。
+
+    先记录源版本再读取源文件，避免把「读前已合并」误当成构建期间无更新；清单最后原子写入，
+    中断残留的月目录没有清单，不会被后续合并当成有效暂存。
+    """
     import duckdb
 
     root, stage, month, chars = payload
     year, mm = month.split("-")
-    src = Path(root) / "1m" / "ts_major" / f"year={year}" / f"month={mm}" / "data.parquet"
-    dest = Path(stage) / f"month={year}-{mm}"
+    root_path = Path(root)
+    stage_path = Path(stage)
+    src = root_path / "1m" / "ts_major" / f"year={year}" / f"month={mm}" / "data.parquet"
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到源月文件：{src}")
+
+    state = load_symbol_layout_state(root_path, strict=True)
+    source_version = layout_year_main_version(state, year)
+    source_bytes = src.stat().st_size
+
+    dest = stage_path / f"month={year}-{mm}"
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
 
     conn = duckdb.connect()
     try:
-        conn.execute(f"SET temp_directory='{Path(stage).as_posix()}/_spill'")
+        conn.execute(f"SET temp_directory='{_sql_path(stage_path / '_spill')}'")
+        row = conn.execute(
+            f"SELECT coalesce(sum(num_rows), 0) FROM parquet_file_metadata('{_sql_path(src)}')"
+        ).fetchone()
+        source_rows = int(row[0]) if row and row[0] is not None else 0
         conn.execute(
             f"""
             COPY (
                 SELECT *, {bucket_key_sql('p', chars)} AS bucket_key
-                FROM read_parquet('{src.as_posix()}') p
+                FROM read_parquet('{_sql_path(src)}', hive_partitioning=false) p
                 ORDER BY bucket_key, symbol, ts
-            ) TO '{dest.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket_key))
+            ) TO '{_sql_path(dest)}' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (bucket_key))
             """
         )
     finally:
         conn.close()
 
     files = list(dest.rglob("*.parquet"))
-    return month, len(files), sum(path.stat().st_size for path in files)
+    manifest = {
+        "month": f"{year}-{mm}",
+        "year": year,
+        "bucket_chars": chars,
+        "main_version": source_version,
+        "root": str(root_path.resolve()),
+        "source_bytes": source_bytes,
+        "source_rows": source_rows,
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    manifest_path = dest / "_manifest.json"
+    tmp = manifest_path.with_name(manifest_path.name + ".tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, manifest_path)
+
+    total_size = sum(path.stat().st_size for path in files)
+    return month, len(files), total_size
+
+
+def _read_year_manifests(
+    stage: Path,
+    root: Path,
+    year: str,
+    chars: int,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """读取某年的暂存清单；格式 / 参数 / 根目录不符都记为问题。"""
+    manifests: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+    root_resolved = str(root.resolve())
+    for month_dir in sorted(stage.glob(f"month={year}-*")):
+        if not month_dir.is_dir():
+            continue
+        path = month_dir / "_manifest.json"
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"{path} 无法读取：{exc}")
+            continue
+        if not isinstance(payload, dict):
+            problems.append(f"{path} 格式无效")
+            continue
+        month = payload.get("month")
+        if (
+            not isinstance(month, str)
+            or month != month_dir.name.split("=", 1)[1]
+            or payload.get("year") != year
+            or payload.get("bucket_chars") != chars
+            or payload.get("root") != root_resolved
+            or type(payload.get("main_version")) is not int
+        ):
+            problems.append(f"{path} 与当前源或参数不符")
+            continue
+        manifests[month] = payload
+    return manifests, problems
+
+
+def _verify_bucket_outputs(
+    root: Path,
+    year: str,
+    source_months: Sequence[str],
+    tmp_by_bucket: dict[str, Path],
+) -> None:
+    """核对合并产物的列、键集合与全部行情值与当前主布局逐行一致。"""
+    import duckdb
+
+    source_files = [
+        root / "1m" / "ts_major" / f"year={year}" / f"month={month.split('-')[1]}" / "data.parquet"
+        for month in source_months
+    ]
+    missing = [path for path in source_files if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"年份 {year} 的主布局月份文件缺失：{missing[0]}")
+    output_files = [tmp_by_bucket[bucket] for bucket in sorted(tmp_by_bucket)]
+    if not output_files:
+        raise RuntimeError(f"年份 {year} 没有可校验的分桶产物")
+
+    source_list = _sql_file_list(source_files)
+    output_list = _sql_file_list(output_files)
+    conn = duckdb.connect()
+    try:
+        source_desc = conn.execute(
+            f"DESCRIBE SELECT * FROM read_parquet({source_list}, hive_partitioning=false)"
+        ).fetchall()
+        output_desc = conn.execute(
+            f"DESCRIBE SELECT * FROM read_parquet({output_list}, hive_partitioning=false)"
+        ).fetchall()
+        if source_desc != output_desc:
+            raise RuntimeError(f"年份 {year} 分桶产物的列 / 类型与主布局不一致")
+        source_rows = _fetch_int(
+            conn,
+            f"SELECT count(*) FROM read_parquet({source_list}, hive_partitioning=false)",
+        )
+        output_rows = _fetch_int(
+            conn,
+            f"SELECT count(*) FROM read_parquet({output_list}, hive_partitioning=false)",
+        )
+        if source_rows != output_rows:
+            raise RuntimeError(
+                f"年份 {year} 分桶行数 {output_rows} 与主布局 {source_rows} 不一致"
+            )
+        source_only = _fetch_int(
+            conn,
+            "SELECT count(*) FROM ("
+            f"  SELECT * FROM read_parquet({source_list}, hive_partitioning=false)"
+            "   EXCEPT ALL"
+            f"  SELECT * FROM read_parquet({output_list}, hive_partitioning=false)"
+            ")",
+        )
+        output_only = _fetch_int(
+            conn,
+            "SELECT count(*) FROM ("
+            f"  SELECT * FROM read_parquet({output_list}, hive_partitioning=false)"
+            "   EXCEPT ALL"
+            f"  SELECT * FROM read_parquet({source_list}, hive_partitioning=false)"
+            ")",
+        )
+        if source_only or output_only:
+            raise RuntimeError(
+                f"年份 {year} 分桶键集合或行情值与主布局不一致"
+                f"（源多 {source_only} 行 / 分桶多 {output_only} 行）"
+            )
+    finally:
+        conn.close()
 
 
 def merge_year(payload: tuple[str, str, str, int]) -> tuple[str, int, int, int]:
-    """把某年同一桶的月份分片合并成 ``year=YYYY/bucket=XX/data.parquet``。"""
+    """把某年同一桶的月份分片合并成 ``year=YYYY/bucket=XX/data.parquet``。
+
+    只有在暂存月份覆盖该年全部主布局月份、源版本与当前主布局版本一致、产物逐行核对通过，
+    并在写锁内复查期间没有新合并时才替换桶文件并标记 ``valid``；否则保留失效状态。
+    """
     import duckdb
 
     root, stage, year, chars = payload
-    groups = [
-        (Path(stage) / f"month={year}-{m:02d}").glob("bucket_key=*") for m in range(1, 13)
-    ]
-    buckets = sorted({path.name for group in groups for path in group})
-    if not buckets:
+    root_path = Path(root)
+    stage_path = Path(stage)
+    source_months = _ts_major_months(root_path, year)
+    if not source_months:
         return year, 0, 0, 0
 
+    manifests, problems = _read_year_manifests(stage_path, root_path, year, chars)
+    if problems:
+        print(
+            f"[merge {year}] 暂存清单无效，跳过且不启用：{'；'.join(problems)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return year, 0, 0, 0
+    staged_months = sorted(manifests)
+    if staged_months != source_months:
+        print(
+            f"[merge {year}] 暂存月份 {staged_months} 与主布局 {source_months} 不一致，"
+            "跳过且不启用",
+            file=sys.stderr,
+            flush=True,
+        )
+        return year, 0, 0, 0
+
+    state = load_symbol_layout_state(root_path, strict=True)
+    captured_version = layout_year_main_version(state, year)
+    versions = {int(manifest["main_version"]) for manifest in manifests.values()}
+    if versions != {captured_version}:
+        print(
+            f"[merge {year}] 暂存源版本 {sorted(versions)} 已过期"
+            f"（当前主布局版本 {captured_version}），跳过且不启用",
+            file=sys.stderr,
+            flush=True,
+        )
+        return year, 0, 0, 0
+
+    bucket_names = sorted(
+        {
+            path.name.split("=", 1)[1]
+            for month in source_months
+            for path in (stage_path / f"month={month}").glob("bucket_key=*")
+            if path.is_dir()
+        }
+    )
+    if not bucket_names:
+        print(f"[merge {year}] 暂存区没有分桶文件，跳过且不启用", file=sys.stderr, flush=True)
+        return year, 0, 0, 0
+
+    final_dir = stage_path / f"_final_year={year}"
+    if final_dir.exists():
+        shutil.rmtree(final_dir)
+    final_dir.mkdir(parents=True)
+
+    tmp_by_bucket: dict[str, Path] = {}
     conn = duckdb.connect()
-    merged = 0
-    total = 0
     try:
-        conn.execute(f"SET temp_directory='{Path(stage).as_posix()}/_spill'")
+        conn.execute(f"SET temp_directory='{_sql_path(stage_path / '_spill')}'")
         # 大年份的单个桶可达 3,000 万行；限内存让它溢出到磁盘，而不是被系统 OOM 杀掉
         conn.execute("SET memory_limit='6GB'")
-        for name in buckets:
-            bucket = name.split("=", 1)[1]
-            # DuckDB 分区写出的文件名是 data_0.parquet（不是 data.parquet），用 glob 取
-            files = [
-                path.as_posix()
-                for m in range(1, 13)
-                for path in (Path(stage) / f"month={year}-{m:02d}" / name).glob("*.parquet")
-            ]
+        for bucket in bucket_names:
+            files: list[Path] = []
+            for month in source_months:
+                files.extend(
+                    sorted(
+                        path
+                        for path in (
+                            stage_path / f"month={month}" / f"bucket_key={bucket}"
+                        ).glob("*.parquet")
+                        if path.is_file()
+                    )
+                )
             if not files:
-                continue
-            dest = (
-                Path(root)
-                / "1m"
-                / "symbol_year"
-                / f"year={year}"
-                / f"bucket={bucket}"
-                / "data.parquet"
-            )
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(".parquet.tmp")
-            file_list = "[" + ", ".join(f"'{path}'" for path in files) + "]"
+                raise RuntimeError(f"分桶 {bucket} 在暂存区缺少文件")
+            tmp = final_dir / f"bucket={bucket}" / "data.parquet.tmp"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
             conn.execute(
-                f"COPY (SELECT * EXCLUDE bucket_key FROM read_parquet({file_list})"
-                f" ORDER BY symbol, ts) TO '{tmp.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                "COPY (SELECT * FROM read_parquet("
+                f"{_sql_file_list(files)}, hive_partitioning=false)"
+                f" ORDER BY symbol, ts) TO '{_sql_path(tmp)}'"
+                " (FORMAT PARQUET, COMPRESSION ZSTD)"
             )
-            os.replace(tmp, dest)
-            merged += 1
-            total += dest.stat().st_size
+            tmp_by_bucket[bucket] = tmp
+    except Exception:
+        shutil.rmtree(final_dir, ignore_errors=True)
+        raise
     finally:
         conn.close()
-    return year, merged, total, len(buckets)
+
+    try:
+        _verify_bucket_outputs(root_path, year, source_months, tmp_by_bucket)
+    except Exception:
+        shutil.rmtree(final_dir, ignore_errors=True)
+        raise
+
+    with market_write_guard(root_path):
+        state_now = load_symbol_layout_state(root_path, strict=True)
+        if state_now is None:
+            state_now = {"state_version": SYMBOL_LAYOUT_STATE_VERSION, "years": {}}
+        current_version = layout_year_main_version(state_now, year)
+        current_months = _ts_major_months(root_path, year)
+        if current_version != captured_version or current_months != source_months:
+            shutil.rmtree(final_dir, ignore_errors=True)
+            print(
+                f"[merge {year}] 构建期间源版本或月份发生变化，放弃启用；请重新构建",
+                file=sys.stderr,
+                flush=True,
+            )
+            return year, 0, 0, 0
+
+        years_state = state_now["years"]
+        try:
+            entry = years_state.get(year)
+            if not isinstance(entry, dict):
+                entry = {}
+            entry["main_version"] = captured_version
+            entry["status"] = "invalid"
+            years_state[year] = entry
+            save_symbol_layout_state(root_path, state_now)
+
+            target_base = root_path / "1m" / "symbol_year" / f"year={year}"
+            for bucket in sorted(tmp_by_bucket):
+                dest = target_base / f"bucket={bucket}" / "data.parquet"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_by_bucket[bucket], dest)
+            keep = {f"bucket={bucket}" for bucket in tmp_by_bucket}
+            if target_base.is_dir():
+                for stale in target_base.glob("bucket=*/data.parquet"):
+                    if stale.parent.name not in keep:
+                        stale.unlink()
+                        with contextlib.suppress(OSError):
+                            stale.parent.rmdir()
+            entry = years_state[year]
+            entry["status"] = "valid"
+            entry["main_version"] = captured_version
+            entry["source_version"] = captured_version
+            entry["months"] = list(source_months)
+            entry["built_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+            years_state[year] = entry
+            save_symbol_layout_state(root_path, state_now)
+        except Exception:
+            shutil.rmtree(final_dir, ignore_errors=True)
+            raise
+        shutil.rmtree(final_dir, ignore_errors=True)
+
+    total = sum(
+        (
+            root_path
+            / "1m"
+            / "symbol_year"
+            / f"year={year}"
+            / f"bucket={bucket}"
+            / "data.parquet"
+        ).stat().st_size
+        for bucket in tmp_by_bucket
+    )
+    merged = len(tmp_by_bucket)
+    return year, merged, total, len(bucket_names)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -164,9 +466,10 @@ def run(args: argparse.Namespace) -> int:
         ]
         years = sorted({month.split("-")[0] for month in months})
         rows = sum(
-            conn.execute(
-                f"SELECT num_rows FROM parquet_file_metadata('{path.as_posix()}')"
-            ).fetchone()[0]
+            _fetch_int(
+                conn,
+                f"SELECT num_rows FROM parquet_file_metadata('{path.as_posix()}')",
+            )
             for path in paths
         )
         conn.close()
@@ -197,26 +500,30 @@ def run(args: argparse.Namespace) -> int:
     if args.years:
         wanted = {item.strip() for item in args.years.split(",") if item.strip()}
         years = [year for year in years if year in wanted]
+    selected = set(years)
+    months = [month for month in months if month.split("-")[0] in selected]
 
     started = time.time()
     if not args.merge_only:
-        payloads = [(str(root), str(stage), month, args.bucket_chars) for month in months]
-        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            futures = [pool.submit(stage_month, payload) for payload in payloads]
-            for index, future in enumerate(as_completed(futures), start=1):
-                month, files, size = future.result()
+        stage_payloads = [
+            (str(root), str(stage), month, args.bucket_chars) for month in months
+        ]
+        with ProcessPoolExecutor(max_workers=args.jobs) as stage_pool:
+            stage_futures = [stage_pool.submit(stage_month, payload) for payload in stage_payloads]
+            for index, stage_future in enumerate(as_completed(stage_futures), start=1):
+                month_name, files, size = stage_future.result()
                 print(
-                    f"[stage {index}/{len(months)}] {month}: {files} 片"
+                    f"[stage {index}/{len(months)}] {month_name}: {files} 片"
                     f" {size / 1024**2:,.0f} MB",
                     flush=True,
                 )
         print(f"分桶暂存完成，用时 {time.time() - started:,.0f}s", flush=True)
 
-    payloads = [(str(root), str(stage), year, args.bucket_chars) for year in years]
-    with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(merge_year, payload) for payload in payloads]
-        for index, future in enumerate(as_completed(futures), start=1):
-            year, merged, total, buckets = future.result()
+    merge_payloads = [(str(root), str(stage), year, args.bucket_chars) for year in years]
+    with ProcessPoolExecutor(max_workers=args.jobs) as merge_pool:
+        merge_futures = [merge_pool.submit(merge_year, payload) for payload in merge_payloads]
+        for index, merge_future in enumerate(as_completed(merge_futures), start=1):
+            year, merged, total, buckets = merge_future.result()
             print(
                 f"[merge {index}/{len(years)}] {year}: {merged}/{buckets} 桶 "
                 f"{total / 1024**2:,.0f} MB",

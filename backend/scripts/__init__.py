@@ -4,7 +4,8 @@
 负责区间查询、delta 写入与按月合并，Web API 与 CLI 都走它。这里只放不常跑的重活：
 
 - ``build_meta.py``：重算行情库的 ``_meta``（结构说明 + 逐月统计 + 可选标的索引）；
-- ``build_symbol_layout.py``：建 ``1m/symbol_year`` 分桶布局（单标的长历史查询用）；
+- ``build_symbol_layout.py``：校验并重建 ``1m/symbol_year`` 分桶查询副本，
+  维护 ``_meta/symbol_layout.json`` 版本状态；
 - ``migrate_market_time.py``：一次性 v1 → v2 时间口径迁移（备份对账、逐文件重写、全量验证）；
 - ``sync_instruments.py`` / ``sync_names_tencent.py``：证券主数据（``instruments``）补录。
 

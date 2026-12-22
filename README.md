@@ -227,7 +227,7 @@ DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta�
 ├── 1m/_delta/date=YYYY-MM-DD/data.parquet        # 增量区（按 key upsert；兼容旧 part-<uuid>.parquet）
 ├── d/ts_major/data.parquet                       # 日线单文件：ts = 交易日收盘（上海 15:00 = 07:00 UTC）
 ├── d/_delta/date=YYYY-MM-DD/data.parquet
-└── _meta/{schema.json, month=YYYY-MM.json, symbols.json} # 结构说明、行数与首末收盘时刻
+└── _meta/{schema.json, symbol_layout.json, month=YYYY-MM.json, symbols.json} # 结构说明、分桶版本状态、行数与首末收盘时刻
 ```
 
 当前结构是 **`schema_version: 2`**：所有 `ts` 都是 UTC **收盘时刻**（naive UTC 墙钟存储，
@@ -250,11 +250,22 @@ python scripts/migrate_market_time.py verify   --backup-root D:/data/market.v1-b
 `ts_major` 文件内按 `(ts, symbol)` 排，单日横截面只扫 5/10,140 个 row group（0.14 秒），
 但单标的 20 年要扫全部 273 个文件（11 秒）；`symbol_year` 按 `(symbol, ts)` 排，单标的
 查询只扫 1 个 row group，实测 **20 年 0.13 秒**。`MarketStore.bars` 按查询跨度自动选：
-≤3 个月走 `ts_major`（最近 240 根约 0.1 秒），更长走 `symbol_year`；后者**缺年份时自动
-回退**，不会静默返回半份数据。
+≤3 个月走 `ts_major`（最近 240 根约 0.1 秒），更长优先 `symbol_year`。
 
-重建第二份布局：`python scripts/build_symbol_layout.py --jobs 3`（先按月分桶到暂存区，
-再按年合并；2026-12-13 实测全量约 55 分钟 + 45 分钟合并，产物约 46.7 GB）。
+**双布局的新鲜度契约**：`ts_major` 是唯一权威布局，`symbol_year` 只是可重建的查询副本。
+`_meta/symbol_layout.json` 按年份记录分桶状态（`valid` / `invalid`）、主布局版本
+（`main_version`）、构建时的源版本（`source_version`）与构建月份清单。`merge` 在发布
+月文件前先把受影响年份持久化标为 `invalid`（进程重启仍然生效）；读查询只有在该请求
+涉及的**全部年份**都有效、源版本与主布局一致、月份覆盖完整且桶文件齐全时才走分桶，
+否则整个请求回退 `ts_major`。若主布局缺少已知应存在的月份文件（`_meta/month=*.json`
+或布局状态记录过），则显式报错，不会静默返回半份数据。旧库没有版本状态时先走主布局；
+升级后运行一次重建脚本即可生成初始有效状态并启用分桶。
+
+重建第二份布局：`python scripts/build_symbol_layout.py --jobs 3`（先按月分桶到暂存区并
+写逐月清单，再按年校验列 / 行数 / 键与行情值后合并；2026-12-13 实测全量约 55 分钟 +
+45 分钟合并，产物约 46.7 GB）。重建在写锁内复核源版本与月份清单、先标 `invalid` 再
+发布、全部成功后才标 `valid`；缺月、暂存版本过期、校验失败或构建期间又发生合并都会
+跳过启用，保持回退安全。`--month` 只生成单个暂存月，年份覆盖不完整时不会启用。
 
 ```bash
 cd backend

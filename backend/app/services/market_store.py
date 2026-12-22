@@ -35,7 +35,13 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 - **delta 分区内按 key upsert**：``append_delta`` 读取当日分区旧值 + 本批新行，按
   ``(mic, symbol, ts)`` 去重（新行覆盖旧值、未涉及的键保留），写临时文件校验后原子替换
   ``data.parquet``；旧版 ``part-<uuid>.parquet`` 仍可读，替换成功后清理，规范文件存在时
-  旧 part 不再生效。写入 / 合并用跨线程与跨进程写锁串行化。
+  旧 part 不再生效。写入 / 合并用跨线程与跨进程写锁串行化；
+- **``ts_major`` 是唯一权威布局**：``symbol_year`` 只是可重建的查询副本。
+  ``_meta/symbol_layout.json`` 按年份记录主布局版本、分桶构建时的源版本、构建月份清单与
+  状态（``valid`` / ``invalid``）。
+  分钟线 ``merge`` 在替换月文件**之前**先把受影响年份标记失效并递增版本；只有状态为
+  ``valid``、源版本与主布局版本一致、覆盖月份完整且目标桶文件齐全时才走 ``symbol_year``，
+  否则整个请求回退到 ``ts_major``。旧库没有该状态文件时同样先走 ``ts_major``。
 
 并发：DuckDB 的调用是**阻塞**的，本模块因此同步实现；service 层用
 ``asyncio.to_thread`` 包一层，不在事件循环里直接跑。连接本身不是线程安全的，
@@ -50,7 +56,7 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -67,12 +73,29 @@ from app.domain.symbols import parse_instrument_key
 from app.models.market_data import InstrumentRecord
 from app.utils.timezone import to_utc
 
-__all__ = ["MARKET_SCHEMA_VERSION", "BarOverview", "MarketStore", "MergeReport"]
+__all__ = [
+    "MARKET_SCHEMA_VERSION",
+    "SYMBOL_LAYOUT_STATE_VERSION",
+    "BarOverview",
+    "MarketStore",
+    "MergeReport",
+    "layout_year_main_version",
+    "load_symbol_layout_state",
+    "market_write_guard",
+    "save_symbol_layout_state",
+]
 
 logger = logging.getLogger(__name__)
 
 #: 当前代码只读写这个版本的行情库。旧口径（K 线时间戳为开始时间）是 v1，已迁移为 v2。
 MARKET_SCHEMA_VERSION = 2
+
+#: ``_meta`` 里记录 ``symbol_year`` 分桶版本 / 状态的文件名与格式版本。
+SYMBOL_LAYOUT_STATE_FILE = "symbol_layout.json"
+SYMBOL_LAYOUT_STATE_VERSION = 1
+
+#: 校验分桶布局到实际读取之间发生并发合并时的有界重试次数。
+_LAYOUT_RETRY_LIMIT = 3
 
 #: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``。
 _MINUTE_COLUMNS: tuple[str, ...] = (
@@ -239,33 +262,37 @@ class MarketStore:
         if start_utc >= end_utc:
             return []
 
-        files = self._bar_files(symbol, exchange.value, interval, start_utc, end_utc)
-        if not files:
-            return []
+        def run(files: list[str]) -> list[BarData]:
+            if not files:
+                return []
+            sql = (
+                "SELECT ts, open, high, low, close, volume, amount"
+                " FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
+                " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)"
+                " ORDER BY ts"
+            )
+            params: list[Any] = [
+                files,
+                symbol,
+                exchange.value,
+                _naive_utc(start_utc),
+                _naive_utc(end_utc),
+            ]
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([int(limit), int(offset)])
+            elif offset:
+                sql += " OFFSET ?"
+                params.append(int(offset))
 
-        sql = (
-            "SELECT ts, open, high, low, close, volume, amount"
-            " FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
-            " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)"
-            " ORDER BY ts"
+            return [
+                _row_to_bar(row, symbol, exchange, interval)
+                for row in self._query(sql, params)
+            ]
+
+        return self._query_with_layout_check(
+            symbol, exchange.value, interval, start_utc, end_utc, run
         )
-        params: list[Any] = [
-            files,
-            symbol,
-            exchange.value,
-            _naive_utc(start_utc),
-            _naive_utc(end_utc),
-        ]
-        if limit is not None:
-            sql += " LIMIT ? OFFSET ?"
-            params.extend([int(limit), int(offset)])
-        elif offset:
-            sql += " OFFSET ?"
-            params.append(int(offset))
-
-        return [
-            _row_to_bar(row, symbol, exchange, interval) for row in self._query(sql, params)
-        ]
 
     def _bar_files(
         self,
@@ -275,20 +302,129 @@ class MarketStore:
         start: datetime,
         end: datetime,
     ) -> list[str]:
-        """单标的查询该读哪些文件：短跨度走月份文件，长跨度走 ``symbol_year`` 分桶。
+        """单标的查询该读哪些文件（一次未复核的布局选择，主要供测试 / 调试使用）。"""
+        return self._select_bar_files(symbol, mic, interval, start, end)[0]
 
-        分桶布局文件内按 ``(symbol, ts)`` 排序，单标的可裁到 1 个 row group（实测 20 年
-        0.13 秒 vs ``ts_major`` 的 11 秒）；短跨度靠月份裁剪更快（最近 240 根约 0.1 秒）。
-        **覆盖不完整时不切布局**——静默返回半份数据比慢一点更糟。
+    def _select_bar_files(
+        self,
+        symbol: str,
+        mic: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+    ) -> tuple[list[str], tuple[tuple[str, int], ...] | None]:
+        """选择文件并返回（文件列表, 分桶版本令牌）。
+
+        短跨度走月份文件，长跨度仅在分桶布局全部年份有效且覆盖完整时走
+        ``symbol_year``。令牌记录本次使用的年份 → 主布局版本，供读后复核。
         """
         files = self._files_between(interval, start, end)
         long_range = _months_spanned(start, end) > _SYMBOL_LAYOUT_MONTHS
         if interval is Interval.MINUTE and long_range:
-            symbol_files = self._symbol_files_between(mic, symbol, start, end)
-            expected = (end - timedelta(microseconds=1)).year - start.year + 1
-            if len(symbol_files) == expected:
-                files = symbol_files
-        return files
+            selection = self._symbol_layout_selection(mic, symbol, start, end)
+            if selection is not None:
+                return selection
+        return files, None
+
+    def _symbol_layout_selection(
+        self,
+        mic: str,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+    ) -> tuple[list[str], tuple[tuple[str, int], ...]] | None:
+        """所有涉及年份都新鲜且桶文件齐全时返回分桶文件与版本令牌，否则 ``None``。"""
+        state = load_symbol_layout_state(self._root)
+        if state is None:
+            return None
+
+        years_state = state["years"]
+        last = end - timedelta(microseconds=1) if end > start else start
+        bucket = symbol[:_BUCKET_CHARS]
+        base = self._root / self._layout(Interval.MINUTE) / "symbol_year"
+        files: list[str] = []
+        token: list[tuple[str, int]] = []
+        for year_number in range(start.year, last.year + 1):
+            year = str(year_number)
+            entry = years_state.get(year)
+            if not isinstance(entry, dict):
+                return None
+            if entry.get("status") != "valid":
+                return None
+            main_version = entry.get("main_version")
+            source_version = entry.get("source_version")
+            if (
+                type(main_version) is not int
+                or type(source_version) is not int
+                or main_version < 0
+                or main_version != source_version
+            ):
+                return None
+            months = entry.get("months")
+            if (
+                not isinstance(months, list)
+                or not months
+                or not all(isinstance(month, str) for month in months)
+            ):
+                return None
+            actual_months = self._ts_major_months(year)
+            if actual_months != sorted(months):
+                return None
+            path = base / f"year={year_number:04d}" / f"bucket={bucket}" / "data.parquet"
+            if not path.is_file():
+                return None
+            files.append(str(path))
+            token.append((year, main_version))
+        if not files:
+            return None
+        return files, tuple(token)
+
+    def _selection_still_valid(self, token: tuple[tuple[str, int], ...] | None) -> bool:
+        """读取后复核：分桶依据的年份状态 / 版本没有在读盘期间变化。"""
+        if token is None:
+            return True
+        state = load_symbol_layout_state(self._root)
+        if state is None:
+            return False
+        years_state = state["years"]
+        for year, version in token:
+            entry = years_state.get(year)
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("status") != "valid":
+                return False
+            if entry.get("main_version") != version or entry.get("source_version") != version:
+                return False
+        return True
+
+    def _query_with_layout_check(
+        self,
+        symbol: str,
+        mic: str,
+        interval: Interval,
+        start: datetime,
+        end: datetime,
+        run: Callable[[list[str]], Any],
+    ) -> Any:
+        """执行查询并在分桶布局读取后复核版本；有界重试后回退 ``ts_major``。"""
+        for _ in range(_LAYOUT_RETRY_LIMIT):
+            files, token = self._select_bar_files(symbol, mic, interval, start, end)
+            result = run(files)
+            if self._selection_still_valid(token):
+                return result
+        # 连续被并发更新打断：保守回退权威主布局再读一次
+        fallback = self._files_between(interval, start, end)
+        return run(fallback)
+
+    def _ts_major_months(self, year: str) -> list[str]:
+        """主布局某年实际存在的月份（``YYYY-MM`` 升序）。"""
+        year_dir = self._ts_major_dir(Interval.MINUTE) / f"year={year}"
+        if not year_dir.is_dir():
+            return []
+        return sorted(
+            f"{year}-{path.parent.name.split('=', 1)[1]}"
+            for path in year_dir.glob("month=*/data.parquet")
+        )
 
     def count_bars(
         self,
@@ -309,16 +445,19 @@ class MarketStore:
         if start_utc >= end_utc:
             return 0
 
-        files = self._bar_files(symbol, exchange.value, interval, start_utc, end_utc)
-        if not files:
-            return 0
+        def run(files: list[str]) -> int:
+            if not files:
+                return 0
+            rows = self._query(
+                "SELECT count(*) FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
+                " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)",
+                [files, symbol, exchange.value, _naive_utc(start_utc), _naive_utc(end_utc)],
+            )
+            return int(rows[0][0]) if rows else 0
 
-        rows = self._query(
-            "SELECT count(*) FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
-            " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)",
-            [files, symbol, exchange.value, _naive_utc(start_utc), _naive_utc(end_utc)],
+        return self._query_with_layout_check(
+            symbol, exchange.value, interval, start_utc, end_utc, run
         )
-        return int(rows[0][0]) if rows else 0
 
     def cross_section(
         self,
@@ -673,6 +812,10 @@ class MarketStore:
                         f"COPY (SELECT {columns} FROM _merge_source ORDER BY ts, symbol)"
                         f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                     )
+                if interval is Interval.MINUTE:
+                    # 先持久化失效状态再发布月文件：标记失败就不动主布局；
+                    # 标记成功但替换失败则保守回退到主布局。
+                    _invalidate_minute_layout_year(self._root, month)
                 os.replace(tmp, target)
             finally:
                 if tmp.exists():
@@ -723,8 +866,7 @@ class MarketStore:
     @contextmanager
     def _write_guard(self) -> Iterator[None]:
         """把增量写入与合并串行化（同进程多实例 + 跨进程）。"""
-        lock = _root_write_lock(self._root)
-        with lock, _interprocess_lock(self._root):
+        with market_write_guard(self._root):
             yield
 
     # ------------------------------------------------------------------ 内部：路径
@@ -759,13 +901,24 @@ class MarketStore:
         base = self._ts_major_dir(interval)
         last = end - timedelta(microseconds=1) if end > start else start
         files: list[str] = []
+        missing: list[str] = []
         year, month = start.year, start.month
         while (year, month) <= (last.year, last.month):
+            key = f"{year:04d}-{month:02d}"
             path = base / f"year={year:04d}" / f"month={month:02d}" / "data.parquet"
             if path.is_file():
                 files.append(str(path))
+            else:
+                missing.append(key)
             year, month = (year + 1, 1) if month == 12 else (year, month + 1)
 
+        if missing:
+            known = self._known_minute_months()
+            absent = [key for key in missing if key in known]
+            if absent:
+                raise FileNotFoundError(
+                    f"主布局 ts_major 缺少已知应存在的月份文件：{', '.join(absent)}"
+                )
         return files
 
     def _symbol_files_between(
@@ -775,20 +928,26 @@ class MarketStore:
         start: datetime,
         end: datetime,
     ) -> list[str]:
-        """``symbol_year`` 分桶布局里覆盖 ``[start, end)`` 的文件（只返回存在的）。
+        """``symbol_year`` 分桶文件（仅当涉及年份 / 版本 / 覆盖全部有效时返回）。"""
+        selection = self._symbol_layout_selection(mic, symbol, start, end)
+        return selection[0] if selection is not None else []
 
-        桶键取代码前 ``_BUCKET_CHARS`` 位：一个标的一辈子只落在一个桶里，所以单标的
-        查询每年只读 1 个文件，且文件内按 ``(symbol, ts)`` 排序，可裁到 1 个 row group。
-        """
-        bucket = symbol[:_BUCKET_CHARS]
-        base = self._root / self._layout(Interval.MINUTE) / "symbol_year"
-        last = end - timedelta(microseconds=1) if end > start else start
-        files: list[str] = []
-        for year in range(start.year, last.year + 1):
-            path = base / f"year={year:04d}" / f"bucket={bucket}" / "data.parquet"
-            if path.is_file():
-                files.append(str(path))
-        return files
+    def _known_minute_months(self) -> set[str]:
+        """已知应存在于主布局的月份：``_meta/month=*.json`` 与布局状态记录。"""
+        known: set[str] = set()
+        meta_dir = self._root / "_meta"
+        if meta_dir.is_dir():
+            for path in meta_dir.glob("month=*.json"):
+                known.add(path.name[len("month=") : -len(".json")])
+        state = load_symbol_layout_state(self._root)
+        if state is not None:
+            for entry in state["years"].values():
+                if not isinstance(entry, dict):
+                    continue
+                months = entry.get("months")
+                if isinstance(months, list):
+                    known.update(month for month in months if isinstance(month, str))
+        return known
 
     def _merge_target(self, month: str) -> tuple[Interval, Path]:
         """``month`` → (周期, 目标文件)。"""
@@ -946,6 +1105,97 @@ def _parquet_list(files: Sequence[Path]) -> str:
     if not files:
         raise ValueError("read_parquet 至少要有一个文件")
     return "read_parquet([" + ", ".join(f"'{_sql_path(path)}'" for path in files) + "])"
+
+
+def _layout_state_path(market_root: Path) -> Path:
+    return market_root / "_meta" / SYMBOL_LAYOUT_STATE_FILE
+
+
+def load_symbol_layout_state(
+    market_root: Path,
+    *,
+    strict: bool = False,
+) -> dict[str, Any] | None:
+    """读取 ``_meta/symbol_layout.json``。
+
+    文件不存在返回 ``None``（旧库一律先走 ``ts_major``）。``strict=True`` 时把损坏 / 版本
+    未知的状态视为错误，避免写入方覆盖无法识别的状态；读取查询用宽松模式回退主布局。
+    """
+    path = _layout_state_path(market_root)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"分桶布局状态无法读取：{path}（{exc}）") from exc
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("state_version") != SYMBOL_LAYOUT_STATE_VERSION
+        or not isinstance(payload.get("years"), dict)
+    ):
+        if strict:
+            raise ValueError(f"分桶布局状态格式或版本无法识别：{path}")
+        return None
+    return payload
+
+
+def save_symbol_layout_state(market_root: Path, state: dict[str, Any]) -> None:
+    """原子写入 ``_meta/symbol_layout.json``（同目录临时文件 + ``os.replace``）。"""
+    meta_dir = market_root / "_meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    path = _layout_state_path(market_root)
+    tmp = path.with_name(path.name + ".tmp")
+    payload = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def layout_year_main_version(state: dict[str, Any] | None, year: str) -> int:
+    """某年份当前的主布局版本；没有记录（旧库 / 新库）时为 0。"""
+    if state is None:
+        return 0
+    years = state.get("years")
+    if not isinstance(years, dict):
+        return 0
+    entry = years.get(year)
+    if not isinstance(entry, dict):
+        return 0
+    version = entry.get("main_version")
+    return version if type(version) is int and version >= 0 else 0
+
+
+def _invalidate_minute_layout_year(market_root: Path, month: str) -> None:
+    """分钟线合并前持久化失效：递增年份主布局版本并清除 ``valid``。"""
+    year, _ = _parse_month(month)
+    state = load_symbol_layout_state(market_root, strict=True)
+    if state is None:
+        state = {"state_version": SYMBOL_LAYOUT_STATE_VERSION, "years": {}}
+    years = state["years"]
+    entry = years.get(year)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["main_version"] = layout_year_main_version(state, year) + 1
+    entry["status"] = "invalid"
+    entry["invalidated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    years[year] = entry
+    save_symbol_layout_state(market_root, state)
+
+
+@contextmanager
+def market_write_guard(market_root: Path) -> Iterator[None]:
+    """行情库写入、合并与分桶布局重建共用的写锁（同进程 + 跨进程）。"""
+    lock = _root_write_lock(market_root)
+    with lock, _interprocess_lock(market_root):
+        yield
 
 
 def _root_write_lock(root: Path) -> threading.RLock:
