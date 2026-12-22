@@ -31,6 +31,7 @@ __all__ = [
     "experiment_directory_name",
     "experiment_run_directory_name",
     "find_experiment_preview",
+    "find_experiment_run",
     "publish_experiment_record",
     "publish_experiment_run_record",
 ]
@@ -303,3 +304,51 @@ def find_experiment_preview(
             f"（{names}），已停止"
         )
     return matches[0]
+
+
+def find_experiment_run(
+    experiment_root: Path | str,
+    experiment_run_id: str,
+) -> tuple[Path, Mapping[str, Any]]:
+    """按运行记录标识在实验根下发现唯一的已发布样本内运行记录。
+
+    只扫描实验根的非隐藏直接子目录及其 ``experiment-run.json``；隐藏临时目录与
+    损坏到无法解析的文件跳过。找不到是未知标识，多个匹配是标识冲突，均拒绝。
+
+    :raises ValueError: 运行记录标识非法、实验根不存在或未找到/冲突匹配记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    if (
+        not isinstance(experiment_run_id, str)
+        or _EXPERIMENT_ID_PATTERN.fullmatch(experiment_run_id) is None
+    ):
+        raise ValueError(
+            "experiment_run_id 必须是 32 位小写十六进制 UUID："
+            f"{experiment_run_id!r}"
+        )
+    root = _existing_experiment_root(experiment_root)
+    matches: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / EXPERIMENT_RUN_FILENAME
+        if not record_path.is_file():
+            continue
+        payload = _read_json_object(record_path)
+        if payload is None:
+            continue
+        if payload.get("experiment_run_id") == experiment_run_id:
+            matches.append((entry, payload))
+    if not matches:
+        raise ValueError(
+            f"未知实验运行记录标识：{experiment_run_id}；实验根 {root} 下未找到匹配的 "
+            f"{EXPERIMENT_RUN_FILENAME}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(directory.name for directory, _ in matches)
+        raise ValueError(
+            f"实验运行记录标识冲突：{experiment_run_id} 对应 {len(matches)} 个"
+            f"运行记录目录（{names}），已停止"
+        )
+    return matches[0]
+

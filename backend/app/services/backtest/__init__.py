@@ -89,6 +89,13 @@ from app.services.backtest.experiment import (
     validate_experiment_intervals,
     validate_experiment_ranking,
 )
+from app.services.backtest.experiment_rank import (
+    ExperimentRanking,
+    RankedCombination,
+    RankingAnomaly,
+    RankingExclusion,
+    rank_experiment_run,
+)
 from app.services.backtest.experiment_run import (
     EXPERIMENT_RUN_SCHEMA,
     EXPERIMENT_RUN_SCHEMA_VERSION,
@@ -103,6 +110,7 @@ from app.services.backtest.experiment_run import (
     build_experiment_run_record,
     execute_in_sample_combinations,
     parse_experiment_preview_payload,
+    parse_experiment_run_payload,
 )
 from app.services.backtest.experiment_store import (
     EXPERIMENT_FILENAME,
@@ -112,6 +120,7 @@ from app.services.backtest.experiment_store import (
     experiment_directory_name,
     experiment_run_directory_name,
     find_experiment_preview,
+    find_experiment_run,
     publish_experiment_record,
     publish_experiment_run_record,
 )
@@ -242,6 +251,7 @@ __all__ = [
     "ExperimentDuplicateCandidate",
     "ExperimentInterval",
     "ExperimentParameterPreview",
+    "ExperimentRanking",
     "ExperimentRecord",
     "ExperimentRunCombination",
     "ExperimentRunRecord",
@@ -252,6 +262,9 @@ __all__ = [
     "MetricsComparison",
     "MetricSide",
     "ParameterChange",
+    "RankedCombination",
+    "RankingAnomaly",
+    "RankingExclusion",
     "ShortSampleInfo",
     "StrategyComparison",
     "AVERAGE_EXPOSURE_NOTE",
@@ -351,6 +364,7 @@ __all__ = [
     "experiment_directory_name",
     "experiment_run_directory_name",
     "find_experiment_preview",
+    "find_experiment_run",
     "load_daily_bars",
     "load_instrument_metadata",
     "load_instrument_spec",
@@ -358,9 +372,11 @@ __all__ = [
     "load_result_view",
     "load_validated_daily_input",
     "parse_experiment_preview_payload",
+    "parse_experiment_run_payload",
     "publish_experiment_record",
     "publish_experiment_run_record",
     "publish_result_package",
+    "rank_experiment_run",
     "reference_calendar_from_bars",
     "resolve_date_range",
     "resolve_experiment_intervals",

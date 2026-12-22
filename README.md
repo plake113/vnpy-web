@@ -11,10 +11,13 @@
 OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据导入）；**回测 V2 已落地**
 真实日线适配、内存运行服务、报告层盯市、版本化六文件结果包、A–E 指标、
 `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
-`python -m app.cli.backtest experiment preview` 与样本内批量执行
-`python -m app.cli.backtest experiment run`（独立实验根目录发布不可变预览与运行记录；
+`python -m app.cli.backtest experiment preview`、样本内批量执行
+`python -m app.cli.backtest experiment run` 与样本内指标排序
+`python -m app.cli.backtest experiment rank`（独立实验根目录发布不可变预览与运行记录；
 预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；运行按预览顺序执行样本内
-有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；单标的日线首版，结果以文件为唯一事实来源，
+有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；排序只读核对结果包行情快照 /
+固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，仅对已完成且有定义的指标按原精度
+稳定排序并保留排除原因；单标的日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
 不写数据库；页面与调度尚未交付）；
@@ -39,9 +42,10 @@ P0 策略研究与回测对比验收见
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
   六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
   `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
-  `python -m app.cli.backtest experiment preview` 与样本内批量执行
-  `python -m app.cli.backtest experiment run`（预览只核对配置与参考日历，运行按预览顺序执行样本内
-  有效组合并原子发布结果包与独立运行记录），以及只读结果查询
+  `python -m app.cli.backtest experiment preview`、样本内批量执行
+  `python -m app.cli.backtest experiment run` 与样本内指标排序
+  `python -m app.cli.backtest experiment rank`（预览只核对配置与参考日历，运行按预览顺序执行样本内
+  有效组合并原子发布结果包与独立运行记录，排序只读核对快照 / 固定条件一致性并稳定排序），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -74,7 +78,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -88,7 +92,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行与留痕）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行、样本内指标排序与留痕）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -500,6 +504,12 @@ python -m app.cli.backtest experiment run \
     --experiment-id '<preview_experiment_id>' \
     --experiment-root '<experiment_root>' \
     --output-root '<output_root>'
+
+# 样本内指标排序：只读核对已发布结果包的快照与固定运行条件并按指标稳定排序
+python -m app.cli.backtest experiment rank \
+    --experiment-run-id '<experiment_run_id>' \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -598,6 +608,18 @@ python -m app.cli.backtest experiment run \
   目标指标 / 排序方向、逐组合参数 / 阶段 / 状态 / 无效原因 / 成功运行标识 / 行情快照 / 指标 /
   失败原因与汇总计数；未执行与失败可区分，所有组合均可按预览序号追溯。运行记录发布失败会
   清理临时目录并保留此前已发布的结果包，预览记录与已有结果包从不改写。
+- `experiment rank` 读取 `--experiment-root` 下与 `--experiment-run-id` 匹配的唯一已发布运行记录
+  （未知、重复或损坏记录拒绝且不写任何内容），只读发现 `--output-root` 中已完成组合引用的结果包，
+  不访问行情库或数据库、不执行策略、不重算指标。逐包核对实际行情快照 `data_snapshot_id`、固定
+  运行条件（含交易规格、风险常数、币种、无复权口径与行情 schema 版本）、策略身份 / 生效参数与
+  样本内请求 / 实际区间，并检查各已完成结果包之间的行情快照、运行环境（schema / 引擎 / 口径 /
+  校验规则版本）与运行记录保存指标的一致性；同时检查运行记录自身已完成组合的快照是否一致。
+  任何异常（快照变化、条件 / 环境不一致、指标不一致、结果包缺失 / 重复 / 损坏）均逐条列明并
+  停止跨条件排序，不输出排名、不静默删除不匹配项，命令非零退出。仅已完成且目标指标有定义的
+  组合参与排序：按记录指定的 `asc` / `desc` 使用原始数值精度（十进制精确比较）排序，真实零值
+  正常参与；同值按规范化参数顺序稳定展示；失败、未执行与指标无定义的组合保留原状态与排除原因。
+  没有可选组合时明确说明且不自动选择备用参数并返回非零退出；排序前后已发布运行记录、结果包与
+  实验记录均不改写。
 
 ### 结果包与指标
 

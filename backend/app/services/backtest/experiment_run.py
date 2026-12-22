@@ -71,6 +71,7 @@ __all__ = [
     "build_experiment_run_record",
     "execute_in_sample_combinations",
     "parse_experiment_preview_payload",
+    "parse_experiment_run_payload",
 ]
 
 #: 样本内批量运行记录的 schema 标识与版本。
@@ -125,6 +126,40 @@ _INTERVAL_KEYS = (
     "first_session",
     "last_session",
     "session_count",
+)
+
+_RUN_RECORD_KEYS = (
+    "schema",
+    "schema_version",
+    "experiment_run_id",
+    "created_at",
+    "stage",
+    "preview_experiment_id",
+    "strategy",
+    "conditions",
+    "interval",
+    "ranking",
+    "combinations",
+    "summary",
+)
+
+_RUN_COMBINATION_KEYS = (
+    "ordinal",
+    "stage",
+    "parameters",
+    "status",
+    "issues",
+    "run_id",
+    "data_snapshot_id",
+    "metrics",
+    "failure_reason",
+)
+
+_RUN_SUMMARY_KEYS = (
+    "total_combinations",
+    "completed_count",
+    "failed_count",
+    "not_executed_count",
 )
 
 
@@ -447,6 +482,121 @@ def _parse_interval(payload_value: object, name: str) -> ExperimentInterval:
     if interval.to_payload() != dict(payload):
         raise ValueError(f"{name} 与规范格式不一致或已损坏")
     return interval
+
+
+def _parse_serialized_parameter_value(
+    value: object, name: str
+) -> int | Decimal:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{name} 必须是整数或规范十进制字符串：{value!r}"
+        )
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return _parse_decimal_text(value, name)
+    raise ValueError(
+        f"{name} 必须是整数或规范十进制字符串：{value!r}"
+    )
+
+
+def _parse_serialized_parameters(
+    value: object, name: str
+) -> dict[str, int | Decimal]:
+    payload = _require_mapping(value, name)
+    parsed: dict[str, int | Decimal] = {}
+    for key in sorted(payload):
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{name} 的参数名必须是非空字符串：{key!r}")
+        parsed[key] = _parse_serialized_parameter_value(
+            payload[key], f"{name}.{key}"
+        )
+    return parsed
+
+
+def _parse_combination_issues(
+    value: object, name: str
+) -> tuple[ExperimentCombinationIssue, ...]:
+    issues_payload = _require_list(value, name)
+    issues: list[ExperimentCombinationIssue] = []
+    for index, issue_value in enumerate(issues_payload):
+        issue_name = f"{name}[{index}]"
+        issue_payload = _require_mapping(issue_value, issue_name)
+        _require_keys(issue_payload, ("field", "reason"), issue_name)
+        issues.append(
+            ExperimentCombinationIssue(
+                field=_require_non_empty_str(
+                    issue_payload["field"], f"{issue_name}.field"
+                ),
+                reason=_require_non_empty_str(
+                    issue_payload["reason"], f"{issue_name}.reason"
+                ),
+            )
+        )
+    return tuple(issues)
+
+
+def _parse_run_combination(
+    payload_value: object, name: str
+) -> ExperimentRunCombination:
+    payload = _require_mapping(payload_value, name)
+    _require_keys(payload, _RUN_COMBINATION_KEYS, name)
+    ordinal = _parse_int(payload["ordinal"], f"{name}.ordinal", minimum=1)
+    stage = _require_non_empty_str(payload["stage"], f"{name}.stage")
+    if stage != STAGE_IN_SAMPLE:
+        raise ValueError(f"{name}.stage 必须是 {STAGE_IN_SAMPLE}：{stage!r}")
+    parameters = _parse_serialized_parameters(
+        payload["parameters"], f"{name}.parameters"
+    )
+    status = _require_non_empty_str(payload["status"], f"{name}.status")
+    if status not in RUN_STATUSES:
+        raise ValueError(
+            f"{name}.status 必须是 {', '.join(sorted(RUN_STATUSES))}："
+            f"{status!r}"
+        )
+    issues = _parse_combination_issues(
+        payload["issues"], f"{name}.issues"
+    )
+    run_id_value = payload["run_id"]
+    run_id = (
+        None
+        if run_id_value is None
+        else _require_non_empty_str(run_id_value, f"{name}.run_id")
+    )
+    snapshot_value = payload["data_snapshot_id"]
+    snapshot_id = (
+        None
+        if snapshot_value is None
+        else _require_non_empty_str(
+            snapshot_value, f"{name}.data_snapshot_id"
+        )
+    )
+    try:
+        metrics = _normalize_metrics(payload["metrics"])
+    except ValueError as exc:
+        raise ValueError(f"{name}.metrics 非法：{exc}") from exc
+    failure_value = payload["failure_reason"]
+    failure_reason = (
+        None
+        if failure_value is None
+        else _require_non_empty_str(
+            failure_value, f"{name}.failure_reason"
+        )
+    )
+    try:
+        return ExperimentRunCombination(
+            ordinal=ordinal,
+            stage=stage,
+            parameters=parameters,
+            status=status,
+            issues=issues,
+            run_id=run_id,
+            data_snapshot_id=snapshot_id,
+            metrics=metrics,
+            failure_reason=failure_reason,
+        )
+    except ValueError as exc:
+        raise ValueError(f"{name} 非法：{exc}") from exc
 
 
 def _parse_combination(
@@ -1116,6 +1266,140 @@ class ExperimentRunRecord:
                 "not_executed_count": not_executed,
             },
         }
+
+
+def parse_experiment_run_payload(
+    payload_value: object,
+) -> ExperimentRunRecord:
+    """解析并严格校验一份已发布 ``experiment-run.json`` 内容。
+
+    只校验记录自身的 schema / 版本、字段完整性、标识格式、组合状态互斥约束与汇总
+    计数，并核对往返规范化后与原文一致；不读取结果包、不访问行情库或数据库。
+    """
+    payload = _require_mapping(payload_value, "实验运行记录")
+    schema = payload.get("schema")
+    if schema != EXPERIMENT_RUN_SCHEMA:
+        raise ValueError(f"不支持的实验运行记录 schema：{schema!r}")
+    schema_version = payload.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise ValueError(
+            f"实验运行记录 schema_version 必须是整数：{schema_version!r}"
+        )
+    if schema_version != EXPERIMENT_RUN_SCHEMA_VERSION:
+        raise ValueError(
+            f"不支持的实验运行记录 schema_version：{schema_version!r}"
+            f"（当前仅支持 {EXPERIMENT_RUN_SCHEMA_VERSION}）"
+        )
+    _require_keys(payload, _RUN_RECORD_KEYS, "实验运行记录")
+    experiment_run_id = _require_non_empty_str(
+        payload["experiment_run_id"], "experiment_run_id"
+    )
+    if _RECORD_ID_PATTERN.fullmatch(experiment_run_id) is None:
+        raise ValueError(
+            "experiment_run_id 必须是 32 位小写十六进制 UUID："
+            f"{experiment_run_id!r}"
+        )
+    preview_experiment_id = _require_non_empty_str(
+        payload["preview_experiment_id"], "preview_experiment_id"
+    )
+    if _RECORD_ID_PATTERN.fullmatch(preview_experiment_id) is None:
+        raise ValueError(
+            "preview_experiment_id 必须是 32 位小写十六进制 UUID："
+            f"{preview_experiment_id!r}"
+        )
+    created_at = _parse_utc_datetime(payload["created_at"], "created_at")
+    stage = _require_non_empty_str(payload["stage"], "stage")
+    if stage != STAGE_IN_SAMPLE:
+        raise ValueError(f"stage 必须是 {STAGE_IN_SAMPLE}：{stage!r}")
+    strategy = _require_mapping(payload["strategy"], "strategy")
+    _require_keys(strategy, ("id", "version"), "strategy")
+    strategy_id = _require_non_empty_str(strategy["id"], "strategy.id")
+    strategy_version = _require_non_empty_str(
+        strategy["version"], "strategy.version"
+    )
+    conditions = _parse_conditions(payload["conditions"])
+    interval = _parse_interval(payload["interval"], "interval")
+    ranking = _require_mapping(payload["ranking"], "ranking")
+    _require_keys(
+        ranking, ("target_metric", "sort_direction"), "ranking"
+    )
+    target_metric = _require_non_empty_str(
+        ranking["target_metric"], "ranking.target_metric"
+    )
+    sort_direction = _require_non_empty_str(
+        ranking["sort_direction"], "ranking.sort_direction"
+    )
+    try:
+        target_metric, sort_direction = validate_experiment_ranking(
+            target_metric, sort_direction
+        )
+    except ValueError as exc:
+        raise ValueError(f"实验运行记录排序配置非法：{exc}") from exc
+    combinations_payload = _require_list(
+        payload["combinations"], "combinations"
+    )
+    if not combinations_payload:
+        raise ValueError("实验运行记录 combinations 不能为空")
+    combinations = tuple(
+        _parse_run_combination(item, f"combinations[{index}]")
+        for index, item in enumerate(combinations_payload)
+    )
+    parameter_name_sets = {
+        tuple(sorted(item.parameters)) for item in combinations
+    }
+    if len(parameter_name_sets) != 1:
+        raise ValueError(
+            "实验运行记录各组合的参数集合必须一致或已损坏"
+        )
+    summary = _require_mapping(payload["summary"], "summary")
+    _require_keys(summary, _RUN_SUMMARY_KEYS, "summary")
+    expected_counts = {
+        "total_combinations": len(combinations),
+        "completed_count": sum(
+            1
+            for item in combinations
+            if item.status == RUN_STATUS_COMPLETED
+        ),
+        "failed_count": sum(
+            1
+            for item in combinations
+            if item.status == RUN_STATUS_FAILED
+        ),
+        "not_executed_count": sum(
+            1
+            for item in combinations
+            if item.status == RUN_STATUS_NOT_EXECUTED
+        ),
+    }
+    for key in _RUN_SUMMARY_KEYS:
+        actual = _parse_int(
+            summary[key], f"summary.{key}", minimum=0
+        )
+        if actual != expected_counts[key]:
+            raise ValueError(
+                f"实验运行记录 summary.{key} 与组合状态计数不一致："
+                f"{actual} != {expected_counts[key]}"
+            )
+    try:
+        record = ExperimentRunRecord(
+            experiment_run_id=experiment_run_id,
+            created_at=created_at,
+            preview_experiment_id=preview_experiment_id,
+            stage=stage,
+            strategy_id=strategy_id,
+            strategy_version=strategy_version,
+            conditions=conditions,
+            interval=interval,
+            target_metric=target_metric,
+            sort_direction=sort_direction,
+            combinations=combinations,
+            schema_version=schema_version,
+        )
+    except ValueError as exc:
+        raise ValueError(f"实验运行记录非法：{exc}") from exc
+    if record.to_payload() != dict(payload):
+        raise ValueError("实验运行记录与规范格式不一致或已损坏")
+    return record
 
 
 def build_experiment_run_record(

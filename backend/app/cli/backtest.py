@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -56,6 +56,14 @@
 失败原因的不可变运行记录原子发布到实验根的新目录，不改动预览记录或其他结果包；
 存在失败组合时仍发布运行记录与非零退出。
 
+``experiment rank`` 子命令读取实验根下已发布的不可变运行记录，只读核对其中已完成
+组合引用的结果包：逐包核对实际行情快照、固定运行条件、策略 / 参数与样本内区间，
+并检查各已完成结果包之间的行情快照、运行环境与指标记录是否一致；任何异常都列明
+并停止跨条件排序，不静默删除不匹配项。仅已完成且目标指标有定义的组合按指定方向以
+原数值精度排序（真实零值正常参与），同值按规范化参数顺序稳定展示；失败、未执行与
+目标指标无定义的组合保留原状态与排除原因；没有可选组合时明确说明，不自动选择备用
+参数。排序不访问行情库或数据库、不执行策略、不重算指标，也不改写任何已发布记录。
+
 用法::
 
     cd backend
@@ -94,6 +102,11 @@
 
     python -m app.cli.backtest experiment run \
         --experiment-id '<preview_experiment_id>' \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
+
+    python -m app.cli.backtest experiment rank \
+        --experiment-run-id '<experiment_run_id>' \
         --experiment-root '<experiment_root>' \
         --output-root '<output_root>'
 
@@ -168,11 +181,13 @@ from app.services.backtest import (
     SEASONAL_CALENDAR_MONTH_BUCKET_UNITS,
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHORT_SAMPLE_KEY,
+    SORT_DIRECTION_ASC,
     TRADE_FILENAME,
     BacktestComparison,
     ExecutionComparison,
     ExecutionEventRecord,
     ExperimentConditions,
+    ExperimentRanking,
     ExperimentRecord,
     ExperimentRunRecord,
     FieldComparison,
@@ -192,12 +207,15 @@ from app.services.backtest import (
     compare_result_packages,
     execute_in_sample_combinations,
     find_experiment_preview,
+    find_experiment_run,
     load_instrument_metadata,
     load_result_view,
     parse_experiment_preview_payload,
+    parse_experiment_run_payload,
     publish_experiment_record,
     publish_experiment_run_record,
     publish_result_package,
+    rank_experiment_run,
     run_daily_backtest,
     serialize_parameter_value,
     validate_experiment_interval_dates,
@@ -211,6 +229,7 @@ __all__ = [
     "build_parser",
     "compare_result_command",
     "experiment_preview_command",
+    "experiment_rank_command",
     "experiment_run_command",
     "list_strategies_command",
     "main",
@@ -441,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     experiment = subparsers.add_parser(
         "experiment",
-        help="策略研究实验（执行前参数组合与区间预览，以及样本内批量执行）",
+        help="策略研究实验（执行前参数组合与区间预览、样本内批量执行与指标排序）",
     )
     experiment_subparsers = experiment.add_subparsers(
         dest="experiment_command", required=True
@@ -596,6 +615,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="行情库根目录（默认取 Settings.market_root）",
     )
+    rank = experiment_subparsers.add_parser(
+        "rank",
+        help=(
+            "只读核对已发布样本内运行记录所引用结果包的快照与运行条件，"
+            "按目标指标与指定方向稳定排序并保留排除原因"
+        ),
+    )
+    rank.add_argument(
+        "--experiment-run-id",
+        required=True,
+        help="已发布实验运行记录的 32 位小写十六进制运行记录标识",
+    )
+    rank.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（按运行记录标识只读发现已发布运行记录）",
+    )
+    rank.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（只读发现运行记录引用的已发布结果包）",
+    )
     return parser
 
 
@@ -620,6 +663,8 @@ async def _run(args: argparse.Namespace) -> int:
                 return await experiment_preview_command(args)
             if args.experiment_command == "run":
                 return await experiment_run_command(args)
+            if args.experiment_command == "rank":
+                return experiment_rank_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -1242,6 +1287,152 @@ async def experiment_run_command(
     if any(
         item.status == RUN_STATUS_FAILED for item in record.combinations
     ):
+        return 1
+    return 0
+
+
+def _print_experiment_ranking(ranking: ExperimentRanking) -> None:
+    """打印样本内指标排序的稳定中文摘要。"""
+    conditions = ranking.conditions
+    resolved = conditions.resolved_spec
+    spec = resolved.spec
+    direction_label = (
+        "asc（升序）"
+        if ranking.sort_direction == SORT_DIRECTION_ASC
+        else "desc（降序）"
+    )
+    print(
+        "样本内指标排序（只读已发布运行记录与结果包；"
+        "未访问行情库、数据库或执行策略）"
+    )
+    print(f"运行记录标识：{ranking.experiment_run_id}")
+    print(f"预览实验标识：{ranking.preview_experiment_id}")
+    print(
+        f"策略：{ranking.strategy_id}（版本 {ranking.strategy_version}）"
+    )
+    print("固定运行条件：")
+    print(f"  标的：{conditions.instrument_key}")
+    print(
+        "  初始资金："
+        + canonical_decimal(conditions.initial_capital, name="initial_capital")
+    )
+    print(f"  回看窗口 lookback_bars：{conditions.lookback_bars}")
+    print(
+        "  年化无风险利率："
+        + canonical_decimal(
+            conditions.risk_free_rate_annual,
+            name="risk_free_rate_annual",
+        )
+    )
+    print(
+        "  交易规格：price_tick="
+        + canonical_decimal(spec.price_tick, name="instrument_spec.price_tick")
+        + f"（来源 {resolved.sources.price_tick.value}），min_trade_unit="
+        + str(spec.min_trade_unit)
+        + f"（来源 {resolved.sources.min_trade_unit.value}），slippage="
+        + canonical_decimal(spec.slippage, name="instrument_spec.slippage")
+        + "，fee_per_unit="
+        + canonical_decimal(
+            spec.fee_per_unit, name="instrument_spec.fee_per_unit"
+        )
+    )
+    if conditions.currency is not None:
+        print(f"  币种：{conditions.currency}")
+    else:
+        print(
+            "  币种：null（原因："
+            f"{conditions.currency_unavailable_reason or '未提供'}）"
+        )
+    print(
+        "  行情 schema 版本："
+        f"{conditions.to_payload()['market_data']['schema_version']}"
+    )
+    interval = ranking.interval
+    print(
+        "样本内区间：请求 "
+        f"{interval.start_date.isoformat()} → "
+        f"{interval.end_date.isoformat()}；实际 "
+        f"{format_utc_datetime(interval.first_session)} → "
+        f"{format_utc_datetime(interval.last_session)}"
+        f"（{interval.session_count} 个交易日）"
+    )
+    if ranking.expected_snapshot_id is not None:
+        print(f"行情快照：{ranking.expected_snapshot_id}")
+    elif ranking.completed_count:
+        print("行情快照：未唯一确定（见异常）")
+    else:
+        print("行情快照：无（没有已完成组合）")
+    print(
+        f"目标指标：{ranking.target_metric}"
+        f"（单位 {ranking.target_metric_unit}）"
+    )
+    print(f"排序方向：{direction_label}")
+    print(
+        f"组合统计：已完成 {ranking.completed_count} 个；"
+        f"参与排序 {len(ranking.ranked)} 个；"
+        f"未参与排序 {len(ranking.excluded)} 个"
+    )
+    if ranking.anomalies:
+        print(f"异常（{len(ranking.anomalies)} 个）：")
+        for anomaly in ranking.anomalies:
+            location = (
+                "全局"
+                if anomaly.ordinal is None
+                else f"组合序号 {anomaly.ordinal}"
+            )
+            print(
+                f"  {location}：{anomaly.message}（{anomaly.kind}）"
+            )
+        print(
+            "已停止跨条件排序：不输出排名，不静默删除不匹配项；"
+            "请先核对上述异常"
+        )
+    if ranking.ranked:
+        print(
+            f"排序结果（{len(ranking.ranked)} 个，"
+            f"{ranking.target_metric} {ranking.sort_direction}）："
+        )
+        for item in ranking.ranked:
+            print(
+                f"  第 {item.rank} 名：序号 {item.ordinal}："
+                f"{_format_experiment_parameters(item.parameters)}；"
+                f"{ranking.target_metric}={item.value}；"
+                f"运行标识={item.run_id}；"
+                f"行情快照={item.data_snapshot_id}"
+            )
+    if ranking.excluded:
+        print(f"未参与排序的组合（{len(ranking.excluded)} 个）：")
+        for exclusion in ranking.excluded:
+            print(
+                f"  序号 {exclusion.ordinal}："
+                f"{_format_experiment_parameters(exclusion.parameters)} → "
+                f"{_RUN_STATUS_LABELS[exclusion.status]}"
+            )
+            print(f"    排除原因：{exclusion.reason}")
+            if exclusion.status == RUN_STATUS_NOT_EXECUTED:
+                for issue in exclusion.issues:
+                    print(f"    字段 {issue.field}：{issue.reason}")
+    if not ranking.anomalies and not ranking.ranked:
+        print(
+            "没有可选组合：没有已完成且目标指标有定义的组合；"
+            "不会自动选择备用参数"
+        )
+
+
+def experiment_rank_command(args: argparse.Namespace) -> int:
+    """执行 ``experiment rank``：发现运行记录 → 只读一致性核对 → 排序展示。"""
+    _, payload = find_experiment_run(
+        args.experiment_root, args.experiment_run_id
+    )
+    record = parse_experiment_run_payload(payload)
+    if record.experiment_run_id != args.experiment_run_id:
+        raise ValueError(
+            "实验运行记录标识与请求不一致："
+            f"{record.experiment_run_id!r} != {args.experiment_run_id!r}"
+        )
+    ranking = rank_experiment_run(record, args.output_root)
+    _print_experiment_ranking(ranking)
+    if ranking.anomalies or not ranking.ranked:
         return 1
     return 0
 

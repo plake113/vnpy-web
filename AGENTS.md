@@ -47,7 +47,13 @@
   每组独立初始化账户与策略实例，复用单标的日线运行、归属校验与原子发布规则，只校验并
   读取样本内区间；单组失败保留失败原因并继续其他组合，不留下半成品、不覆盖已有结果；
   在实验根独立原子发布含参数 / 阶段 / 状态 / 成功运行标识 / 行情快照 / 指标 / 失败原因
-  的不可变 `experiment-run.json`，未执行与失败可区分；详见 ADR-0016）；口径见
+  的不可变 `experiment-run.json`，未执行与失败可区分；详见 ADR-0016）与样本内指标排序
+  `python -m app.cli.backtest experiment rank`（只读发现已发布运行记录与结果包，逐包核对
+  实际行情快照、固定运行条件、策略参数、样本内区间与结果包运行环境及指标记录一致性，异常
+  列明并停止跨条件排序、不静默删除不匹配项；仅已完成且目标指标有定义的组合按指定方向以原
+  数值精度排序，同值按规范化参数顺序稳定展示，真实零值参与，失败 / 未执行 / 无定义组合保留
+  原状态与排除原因；无可用组合明确说明且不自动选备用参数；不访问行情库 / 数据库、不执行策略、
+  不改写已发布文件；详见 ADR-0016）；口径见
   `docs/design/2026-12-21-回测V2设计与指标口径.md`。结果包只读查询 API
   `GET /api/v1/backtests/{run_id}` 从 `BACKTEST_RESULT_ROOT` 按运行标识发现并返回单次详情
   （不把标识拼入路径、不访问行情库或数据库、不重算指标、无写接口；详见 ADR-0008），
@@ -81,8 +87,8 @@
 ```text
 backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
-├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run
-├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比与实验预览 / 样本内批量执行 / 留痕
+├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank
+├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比与实验预览 / 样本内批量执行 / 样本内指标排序 / 留痕
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
 ├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务
