@@ -185,7 +185,9 @@ def test_short_open_executes_next_bar_at_open_minus_slippage_and_freezes_notiona
 
 
 def test_short_available_funds_caps_quantity_including_notional_and_fee() -> None:
-    bar0 = standard_bar(0, close=Decimal("10"))
+    bar0 = standard_bar(
+        0, open=Decimal("10"), high=Decimal("10"), low=Decimal("9"), close=Decimal("10")
+    )
     bar1 = standard_bar(
         1, open=Decimal("10"), high=Decimal("10"), low=Decimal("9"), close=Decimal("10")
     )

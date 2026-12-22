@@ -13,12 +13,19 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
 from app.domain.base import BaseData
 from app.domain.enums import Exchange, Interval
-from app.domain.market import BarData, HistoryRequest, SubscribeRequest, TickData
+from app.domain.market import (
+    BarData,
+    HistoryRequest,
+    SubscribeRequest,
+    TickData,
+    validate_ohlc_prices,
+)
 
 TICK_DATETIME = datetime(2026, 11, 16, 9, 30)
 
@@ -252,3 +259,93 @@ def test_dataclass_equality_covers_all_fields() -> None:
 
     # 派生属性不参与相等性比较：同 symbol / exchange 即同合约
     assert make_tick().instrument_key == make_tick(last_price=9.0).instrument_key
+
+
+# ------------------------------------------------------------------ OHLC 价格关系校验
+
+
+@pytest.mark.parametrize(
+    ("open_price", "high_price", "low_price", "close_price"),
+    [
+        (Decimal("10"), Decimal("11"), Decimal("9"), Decimal("10.5")),
+        (10.0, 11.0, 9.0, 10.5),
+        (10, 11, 9, 10),
+        # 允许等号：一字板 / 十字星 / 开收盘落在上下界
+        (10.0, 10.0, 10.0, 10.0),
+        (10.0, 11.0, 10.0, 11.0),
+        (11.0, 11.0, 10.0, 10.0),
+    ],
+)
+def test_validate_ohlc_prices_accepts_legal_relationships_across_numeric_types(
+    open_price: object,
+    high_price: object,
+    low_price: object,
+    close_price: object,
+) -> None:
+    validate_ohlc_prices(
+        open_price,
+        high_price,
+        low_price,
+        close_price,
+        label="sample",
+    )
+
+
+@pytest.mark.parametrize(
+    ("open_price", "high_price", "low_price", "close_price", "reason"),
+    [
+        (10.1, 10.0, 9.0, 9.5, "open"),
+        (8.9, 10.0, 9.0, 9.5, "open"),
+        (9.5, 10.0, 9.0, 10.1, "close"),
+        (9.5, 10.0, 9.0, 8.9, "close"),
+        (9.5, 9.0, 10.0, 9.5, "high"),
+        # 上下界相等但开收盘越界同样非法
+        (10.0, 10.0, 10.0, 10.1, "close"),
+        (Decimal("9.5"), Decimal("10"), Decimal("9"), Decimal("10.1"), "close"),
+    ],
+)
+def test_validate_ohlc_prices_rejects_violations_with_raw_values_and_relation(
+    open_price: object,
+    high_price: object,
+    low_price: object,
+    close_price: object,
+    reason: str,
+) -> None:
+    with pytest.raises(ValueError, match="OHLC 价格关系非法") as excinfo:
+        validate_ohlc_prices(
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            label="rb2410.XSGE bars[3]",
+        )
+
+    message = str(excinfo.value)
+    assert "rb2410.XSGE bars[3]" in message
+    assert reason in message
+    assert f"open={open_price!r}" in message
+    assert f"high={high_price!r}" in message
+    assert f"low={low_price!r}" in message
+    assert f"close={close_price!r}" in message
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (float("nan"), "有限数值"),
+        (float("inf"), "有限数值"),
+        (Decimal("NaN"), "有限数值"),
+        (Decimal("Infinity"), "有限数值"),
+        (0.0, "正数"),
+        (-1.0, "正数"),
+        (Decimal("0"), "正数"),
+        (True, "数值"),
+        ("10", "数值"),
+    ],
+)
+def test_validate_ohlc_prices_checks_finiteness_and_positivity(
+    value: object,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_ohlc_prices(10.0, 11.0, value, 10.5, label="sample")  # type: ignore[arg-type]

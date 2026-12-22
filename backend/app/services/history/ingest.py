@@ -4,8 +4,9 @@
 落库由调用方另行完成；Web 版把「查询 → 校验 → 幂等落盘」收成一个 service：
 
 - **校验适配器契约**：时间必须 aware 且是 bar 的**收盘时刻**、K 线必须带周期、
-  ``gateway_name`` 为空时用数据源名补齐。校验失败说明适配器有 bug，直接抛 ``BadRequestError``，
-  不会把坏数据写进行情库；
+  OHLC 必须为有限正数且满足 ``low <= min(open, close) <= max(open, close) <= high``、
+  ``gateway_name`` 为空时用数据源名补齐。整批先验通过才会写入；校验失败说明适配器有 bug，
+  直接抛 ``BadRequestError``（OHLC 契约错误使用 ``INVALID_BAR``），不会把坏数据写进行情库；
 - **只写 delta，不碰 PostgreSQL**：行情链路的唯一出口是
   :meth:`app.services.market_store.MarketStore.append_delta`。标的元数据（
   ``instruments``）不再由导入路径兜底登记——Parquet 的行自带 ``mic`` 与 ``symbol``，
@@ -29,7 +30,7 @@ from datetime import datetime
 
 from app.core.exceptions import AppException, BadRequestError
 from app.domain.enums import Interval
-from app.domain.market import BarData, HistoryRequest
+from app.domain.market import BarData, HistoryRequest, validate_ohlc_prices
 from app.integrations.datafeed import DataFeed
 from app.services.market_store import MarketStore
 
@@ -102,8 +103,9 @@ class HistoryIngestService:
                 end=None,
             )
 
-        for bar in bars:
+        for index, bar in enumerate(bars):
             self._prepare_bar(bar, interval, datafeed.datafeed_name)
+            self._validate_prices(bar, request.instrument_key, index)
 
         try:
             written = await asyncio.to_thread(
@@ -186,3 +188,21 @@ class HistoryIngestService:
 
         if not bar.gateway_name:
             bar.gateway_name = datafeed_name
+
+    @staticmethod
+    def _validate_prices(bar: BarData, instrument_key: str, index: int) -> None:
+        """整批写入前校验单根 OHLC；关系或数值非法按 ``INVALID_BAR`` 拒绝。"""
+        label = (
+            f"标的 {instrument_key} 第 {index} 根 K 线"
+            f"（ts={bar.datetime.isoformat()}）"
+        )
+        try:
+            validate_ohlc_prices(
+                bar.open_price,
+                bar.high_price,
+                bar.low_price,
+                bar.close_price,
+                label=label,
+            )
+        except ValueError as exc:
+            raise BadRequestError(str(exc), code="INVALID_BAR") from exc

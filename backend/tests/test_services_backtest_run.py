@@ -541,3 +541,47 @@ def test_service_rejects_missing_or_conflicting_spec_fields(
                 ),
             ),
         )
+
+
+def test_invalid_ohlc_in_market_store_is_rejected_before_policy_call(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "bad-ohlc-market"
+    rows: list[tuple[Any, ...]] = []
+    for day in (2, 3, 4, 5):
+        rows.append(daily_row("XSHG", "000300", close_naive(day)))
+        open_price, high_price, low_price, close_price = CANDIDATE_PRICES[day]
+        if day == 3:
+            close_price = 12.0
+        rows.append(
+            daily_row(
+                "XSHG",
+                "600000",
+                close_naive(day),
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
+                close_price=close_price,
+                volume=500,
+                amount=close_price * 500,
+            )
+        )
+    write_daily(root, rows)
+    bad_store = MarketStore(root)
+    policy = PassivePolicy()
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            run_daily_backtest(bad_store, make_run_input(policy=policy))
+    finally:
+        bad_store.close()
+
+    message = str(excinfo.value)
+    assert CANDIDATE_KEY in message
+    assert "bar_data[1]" in message
+    assert close_utc(3).isoformat() in message
+    assert "OHLC 价格关系非法" in message
+    assert "close=Decimal('12.0')" in message
+    assert "high=Decimal('11.8')" in message
+    assert "low=Decimal('11.1')" in message
+    assert "open=Decimal('11.2')" in message
+    assert policy.observations == []

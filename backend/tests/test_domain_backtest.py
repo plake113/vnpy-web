@@ -346,6 +346,89 @@ def test_invalid_bar_is_rejected_before_policy_is_called(bad_bar: Bar) -> None:
     assert policy.calls == []
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"open": Decimal("102")},
+        {"open": Decimal("98")},
+        {"close": Decimal("102")},
+        {"close": Decimal("98")},
+        {"high": Decimal("98"), "low": Decimal("99")},
+        {
+            "open": Decimal("100"),
+            "high": Decimal("100"),
+            "low": Decimal("100"),
+            "close": Decimal("100.5"),
+        },
+        {"high": Decimal("Infinity")},
+    ],
+)
+def test_invalid_ohlc_relationship_is_rejected_before_policy_is_called(
+    overrides: dict[str, Decimal],
+) -> None:
+    policy = SpyPolicy()
+
+    with pytest.raises(ValueError):
+        run([make_bar(0, **overrides), make_bar(1)], policy=policy)
+    assert policy.calls == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "open": Decimal("100"),
+            "high": Decimal("100"),
+            "low": Decimal("100"),
+            "close": Decimal("100"),
+        },
+        {
+            "open": Decimal("100"),
+            "high": Decimal("101"),
+            "low": Decimal("100"),
+            "close": Decimal("101"),
+        },
+        {
+            "open": Decimal("101"),
+            "high": Decimal("101"),
+            "low": Decimal("99"),
+            "close": Decimal("99"),
+        },
+    ],
+)
+def test_legal_boundary_ohlc_relationships_are_accepted(
+    overrides: dict[str, Decimal],
+) -> None:
+    bar = make_bar(0, **overrides)
+    policy = SpyPolicy()
+
+    result = run([bar], policy=policy)
+
+    assert result.final_observation.features[INSTRUMENT_KEY].bars == (bar,)
+    assert policy.calls == []
+
+
+def test_invalid_ohlc_error_reports_instrument_time_index_and_raw_values() -> None:
+    policy = SpyPolicy()
+    bad_bar = make_bar(0, open=Decimal("102"))
+
+    with pytest.raises(ValueError) as excinfo:
+        run([bad_bar, make_bar(1)], policy=policy)
+
+    message = str(excinfo.value)
+    assert INSTRUMENT_KEY in message
+    assert "bars[0]" in message
+    assert bad_bar.ts.isoformat() in message
+    assert "OHLC 价格关系非法" in message
+    assert "low <= min(open, close) <= max(open, close) <= high" in message
+    assert "open=Decimal('102')" in message
+    assert "high=Decimal('101')" in message
+    assert "low=Decimal('99')" in message
+    assert "close=Decimal('100.5')" in message
+    assert "open" in message and "high" in message
+    assert policy.calls == []
+
+
 def test_duplicate_or_decreasing_timestamps_are_rejected() -> None:
     policy = SpyPolicy()
     duplicate = [make_bar(0), make_bar(0)]

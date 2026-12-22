@@ -347,7 +347,11 @@ def test_valid_business_skip_and_expiry_are_not_reported_as_batch_rejection() ->
         }
     )
     partial_result = run(
-        [standard_bar(0), standard_bar(1), standard_bar(2, open=Decimal("105"))],
+        [
+            standard_bar(0),
+            standard_bar(1),
+            standard_bar(2, open=Decimal("105"), high=Decimal("106")),
+        ],
         policy=partial_policy,
     )
     partial_records = partial_result.final_observation.last_execution
@@ -361,8 +365,8 @@ def test_full_close_fraction_one_clears_all_remaining_after_partial_close() -> N
     bars = [
         standard_bar(0),
         standard_bar(1),
-        standard_bar(2, open=Decimal("105")),
-        standard_bar(3, open=Decimal("106")),
+        standard_bar(2, open=Decimal("105"), high=Decimal("106")),
+        standard_bar(3, open=Decimal("106"), high=Decimal("107")),
     ]
     policy = ScriptedPolicy(
         {

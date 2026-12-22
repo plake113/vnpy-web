@@ -416,3 +416,28 @@ def test_invalid_bar_in_any_instrument_is_rejected_before_policy_call() -> None:
             policy=policy,
         )
     assert policy.observations == []
+
+
+def test_invalid_ohlc_in_multi_instrument_reports_located_context() -> None:
+    policy = RecordingPolicy()
+    bars_b = bar_series(KEY_B, [0, 1])
+    bars_b[1] = dataclasses.replace(bars_b[1], open=bars_b[1].high + Decimal("1"))
+
+    with pytest.raises(ValueError) as excinfo:
+        run_multi(
+            {KEY_A: bar_series(KEY_A, [0, 1]), KEY_B: bars_b},
+            {KEY_A: make_spec(KEY_A), KEY_B: make_spec(KEY_B)},
+            policy=policy,
+        )
+
+    message = str(excinfo.value)
+    assert KEY_B in message
+    assert f"bars[{KEY_B!r}][1]" in message
+    assert bars_b[1].ts.isoformat() in message
+    assert "OHLC 价格关系非法" in message
+    assert "open" in message and "high" in message
+    assert "open=Decimal" in message
+    assert "high=Decimal" in message
+    assert "low=Decimal" in message
+    assert "close=Decimal" in message
+    assert policy.observations == []

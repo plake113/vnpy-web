@@ -329,7 +329,9 @@ def test_quantity_floors_to_min_trade_unit_multiple() -> None:
 
 
 def test_available_funds_caps_quantity_including_open_fee() -> None:
-    bar0 = standard_bar(0, close=Decimal("10"))
+    bar0 = standard_bar(
+        0, open=Decimal("10"), high=Decimal("10"), low=Decimal("9.99"), close=Decimal("10")
+    )
     bar1 = standard_bar(
         1, open=Decimal("10"), high=Decimal("10"), low=Decimal("9.99"), close=Decimal("10")
     )

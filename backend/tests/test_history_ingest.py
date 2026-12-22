@@ -271,6 +271,120 @@ async def test_ingest_empty_batch_returns_zero(store: MarketStore, market_root: 
     assert delta_parts(market_root) == []
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"open_price": 3502.0}, "open"),
+        ({"open_price": 3498.0}, "open"),
+        ({"close_price": 3502.0}, "close"),
+        ({"close_price": 3498.0}, "close"),
+        ({"high_price": 3498.0, "low_price": 3499.0}, "high"),
+        (
+            {
+                "high_price": 3500.0,
+                "low_price": 3500.0,
+                "open_price": 3500.0,
+                "close_price": 3501.0,
+            },
+            "close",
+        ),
+        ({"high_price": float("nan")}, "有限数值"),
+        ({"low_price": 0.0}, "正数"),
+    ],
+)
+async def test_invalid_ohlc_bar_rejects_whole_batch_before_write(
+    store: MarketStore,
+    market_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, float],
+    expected: str,
+) -> None:
+    bad_bar = make_bar(32)
+    for name, value in overrides.items():
+        setattr(bad_bar, name, value)
+    calls: list[list[BarData]] = []
+    original = store.append_delta
+
+    def spy(rows: list[BarData], *, interval: Interval) -> int:
+        calls.append(list(rows))
+        return original(rows, interval=interval)
+
+    monkeypatch.setattr(store, "append_delta", spy)
+    feed = StaticDataFeed([make_bar(31), bad_bar])
+    service = HistoryIngestService(store)
+
+    with pytest.raises(BadRequestError) as excinfo:
+        await service.ingest_bars(feed, make_request())
+
+    error = excinfo.value
+    assert error.code == "INVALID_BAR"
+    message = error.message
+    assert expected in message
+    assert "rb2410.XSGE" in message
+    assert "第 1 根" in message
+    assert bad_bar.datetime.isoformat() in message
+    if expected in {"open", "high", "close"}:
+        assert "OHLC 价格关系非法" in message
+        assert "open=" in message and "high=" in message
+        assert "low=" in message and "close=" in message
+    assert calls == []
+    assert delta_parts(market_root) == []
+
+
+async def test_invalid_ohlc_bar_reports_relation_and_preserves_existing_data(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    service = HistoryIngestService(store)
+    await service.ingest_bars(StaticDataFeed([make_bar(31)]), make_request())
+    before = read_delta_rows(market_root)
+
+    bad_bar = make_bar(31)
+    bad_bar.high_price = 3500.0
+    bad_bar.low_price = 3500.0
+    bad_bar.open_price = 3500.0
+    bad_bar.close_price = 3501.0
+
+    with pytest.raises(BadRequestError) as excinfo:
+        await service.ingest_bars(StaticDataFeed([bad_bar]), make_request())
+
+    error = excinfo.value
+    assert error.code == "INVALID_BAR"
+    message = error.message
+    assert "OHLC 价格关系非法" in message
+    assert "low <= min(open, close) <= max(open, close) <= high" in message
+    assert "rb2410.XSGE" in message
+    assert "第 0 根" in message
+    assert bad_bar.datetime.isoformat() in message
+    assert "open=3500.0" in message
+    assert "high=3500.0" in message
+    assert "low=3500.0" in message
+    assert "close=3501.0" in message
+    assert "close" in message and "high" in message
+    assert read_delta_rows(market_root) == before
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [
+        (10.0, 10.0, 10.0, 10.0),
+        (10.0, 10.5, 10.0, 10.5),
+        (10.5, 10.5, 10.0, 10.0),
+    ],
+)
+async def test_ingest_accepts_legal_boundary_ohlc(
+    store: MarketStore,
+    prices: tuple[float, float, float, float],
+) -> None:
+    bar = make_bar(31)
+    bar.open_price, bar.high_price, bar.low_price, bar.close_price = prices
+    service = HistoryIngestService(store)
+
+    result = await service.ingest_bars(StaticDataFeed([bar]), make_request())
+
+    assert result.fetched == 1
+
+
 async def test_sync_collects_failures_without_stopping(store: MarketStore) -> None:
     class FailingFeed(DataFeed):
         datafeed_name = "FAIL"
@@ -386,6 +500,7 @@ async def test_partial_refetch_upserts_only_matching_keys(
     await service.ingest_bars(StaticDataFeed([make_bar(31), make_bar(32)]), make_request())
 
     revised = make_bar(32)
+    revised.high_price = 3601.0
     revised.close_price = 3600.0
     result = await service.ingest_bars(
         StaticDataFeed([revised, make_bar(33)]),
@@ -493,3 +608,52 @@ async def test_sync_append_failure_not_counted(
     assert [key for key, _message in report.failures] == ["bad.XSHG"]
     assert report.total_fetched == 2
     assert [row[1] for row in read_delta_rows(market_root)] == ["600000", "600001"]
+
+
+async def test_sync_invalid_ohlc_rejects_only_bad_instrument(
+    store: MarketStore,
+    market_root: Path,
+) -> None:
+    class InvalidOhlcFeed(DataFeed):
+        datafeed_name = "INVALID"
+
+        async def query_bar_history(self, request: HistoryRequest) -> list[BarData]:
+            bar = BarData(
+                gateway_name="",
+                symbol=request.symbol,
+                exchange=request.exchange,
+                datetime=datetime(2024, 1, 2, 1, 31, tzinfo=UTC),
+                interval=None,
+                open_price=10,
+                high_price=10,
+                low_price=10,
+                close_price=10,
+                volume=1,
+            )
+            if request.symbol == "600001":
+                bar.close_price = 11
+            return [bar]
+
+    requests = [
+        make_request(
+            symbol=symbol,
+            exchange=Exchange.XSHG,
+            start=datetime(2024, 1, 2, 1, 0, tzinfo=UTC),
+            end=datetime(2024, 1, 2, 2, 0, tzinfo=UTC),
+        )
+        for symbol in ("600000", "600001", "600002")
+    ]
+
+    report = await HistoryIngestService(store).sync_bars(InvalidOhlcFeed(), requests)
+
+    assert [result.instrument_key for result in report.results] == [
+        "600000.XSHG",
+        "600002.XSHG",
+    ]
+    assert [key for key, _message in report.failures] == ["600001.XSHG"]
+    failure_message = report.failures[0][1]
+    assert "OHLC 价格关系非法" in failure_message
+    assert "600001.XSHG" in failure_message
+    assert "close=11" in failure_message
+    assert report.total_fetched == 2
+    assert [row[1] for row in read_delta_rows(market_root)] == ["600000", "600002"]

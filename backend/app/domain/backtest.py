@@ -97,6 +97,7 @@ from app.domain.environment import (
     validate_instrument_spec,
 )
 from app.domain.indicators import wilder_atr
+from app.domain.market import validate_ohlc_prices
 from app.domain.strategy import (
     MONTHLY_RISK_LIMIT_RATIO,
     PER_TRADE_RISK_RATIO,
@@ -335,7 +336,13 @@ def _is_aware_datetime(value: object) -> bool:
     return value.tzinfo is not None and value.utcoffset() is not None
 
 
-def _validate_bar(bar: object, index: int, *, label: str = "bars") -> Bar:
+def _validate_bar(
+    bar: object,
+    index: int,
+    *,
+    label: str = "bars",
+    instrument_key: str | None = None,
+) -> Bar:
     prefix = f"{label}[{index}]"
     if not isinstance(bar, Bar):
         raise ValueError(f"{prefix} 必须是 Bar：{bar!r}")
@@ -347,13 +354,29 @@ def _validate_bar(bar: object, index: int, *, label: str = "bars") -> Bar:
     _require_decimal(bar.close, f"{prefix}.close", strictly_positive=True)
     _require_decimal(bar.volume, f"{prefix}.volume", non_negative=True)
     _require_decimal(bar.amount, f"{prefix}.amount", non_negative=True)
+    context = prefix if instrument_key is None else f"标的 {instrument_key} 的 {prefix}"
+    validate_ohlc_prices(
+        bar.open,
+        bar.high,
+        bar.low,
+        bar.close,
+        label=f"{context}（ts={bar.ts.isoformat()}）",
+    )
     return bar
 
 
-def _validate_bars(bars: object, *, label: str = "bars") -> list[Bar]:
+def _validate_bars(
+    bars: object,
+    *,
+    label: str = "bars",
+    instrument_key: str | None = None,
+) -> list[Bar]:
     if isinstance(bars, (str, bytes, bytearray, Mapping)) or not isinstance(bars, Iterable):
         raise ValueError(f"{label} 必须是可迭代的 bar 序列：{bars!r}")
-    bar_list = [_validate_bar(item, index, label=label) for index, item in enumerate(bars)]
+    bar_list = [
+        _validate_bar(item, index, label=label, instrument_key=instrument_key)
+        for index, item in enumerate(bars)
+    ]
     if not bar_list:
         raise ValueError(f"{label} 不能为空")
 
@@ -385,7 +408,11 @@ def _resolve_bar_series(
                 raise ValueError(f"bars 的键必须是 instrument_key 字符串：{key!r}")
             if key not in specs:
                 raise ValueError(f"未知品种或缺失品种规格：{key!r}")
-            series_by_key[key] = _validate_bars(series, label=f"bars[{key!r}]")
+            series_by_key[key] = _validate_bars(
+                series,
+                label=f"bars[{key!r}]",
+                instrument_key=key,
+            )
         return series_by_key
 
     if multi:
@@ -396,7 +423,7 @@ def _resolve_bar_series(
             f"{sorted(specs)}"
         )
     spec_key = next(iter(specs))
-    return {spec_key: _validate_bars(bars)}
+    return {spec_key: _validate_bars(bars, instrument_key=spec_key)}
 
 
 _ATR_PERIOD = 14

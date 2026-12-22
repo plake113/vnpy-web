@@ -8,7 +8,9 @@
 - ``ts`` 原样保留：行情库日线已是带时区的 UTC 收盘时刻，适配层不做任何时区或时间偏移；
 - OHLC、volume 与 amount 全部转成 ``Decimal``（用 ``Decimal(str(value))`` 取十进制
   字面量，避免二进制浮点尾差）；amount 对应 ``BarData.turnover``；
-- 在边界完成 V2 契约校验：时间带时区且严格递增、OHLC 为正、volume 与 amount 非负；
+- 在边界完成 V2 契约校验：时间带时区且严格递增、OHLC 为正且满足价格关系
+  （``low <= min(open, close) <= max(open, close) <= high``，允许等号）、
+  volume 与 amount 非负；
 - 不做复权、不从量价推断可交易性（``Bar`` 本身也没有 ``buyable`` / ``sellable``）；
 - 参考日历只从参考指数的日线时间戳构造，不读取候选品种 bars，也不反推日期。
 """
@@ -22,7 +24,7 @@ from math import isfinite
 
 from app.domain.enums import Interval
 from app.domain.environment import TradingCalendar
-from app.domain.market import BarData
+from app.domain.market import BarData, validate_ohlc_prices
 from app.domain.strategy import Bar
 from app.domain.symbols import parse_instrument_key
 from app.services.market_store import MarketStore
@@ -101,12 +103,17 @@ def _check_daily_interval(raw: BarData, label: str) -> None:
         )
 
 
-def _adapt(raw: object, label: str) -> Bar:
+def _adapt(
+    raw: object,
+    label: str,
+    *,
+    instrument_key: str | None = None,
+) -> Bar:
     if not isinstance(raw, BarData):
         raise ValueError(f"{label} 必须是 BarData：{raw!r}")
     _check_daily_interval(raw, label)
     ts = _require_aware(raw.datetime, f"{label}.datetime")
-    return Bar(
+    bar = Bar(
         ts=ts,
         open=_to_decimal(raw.open_price, f"{label}.open_price", strictly_positive=True),
         high=_to_decimal(raw.high_price, f"{label}.high_price", strictly_positive=True),
@@ -115,14 +122,23 @@ def _adapt(raw: object, label: str) -> Bar:
         volume=_to_decimal(raw.volume, f"{label}.volume", non_negative=True),
         amount=_to_decimal(raw.turnover, f"{label}.turnover", non_negative=True),
     )
+    effective_key = instrument_key if instrument_key is not None else raw.instrument_key
+    if effective_key is None:
+        context = f"{label}（ts={ts.isoformat()}）"
+    else:
+        context = f"标的 {effective_key} 的 {label}（ts={ts.isoformat()}）"
+    validate_ohlc_prices(bar.open, bar.high, bar.low, bar.close, label=context)
+    return bar
 
 
 def adapt_daily_bar(bar: BarData) -> Bar:
     """把一根行情库日线 :class:`BarData` 转成 V2 :class:`Bar`。
 
-    ``ts`` 原样使用（要求带时区）；OHLCVA 转为 ``Decimal``；amount 取 ``turnover``。
+    ``ts`` 原样使用（要求带时区）；OHLCVA 转为 ``Decimal``；amount 取 ``turnover``；
+    转换后校验 OHLC 价格关系（``low <= min(open, close) <= max(open, close) <= high``）。
 
-    :raises ValueError: 不是日线 / 时间不是 aware / 价格非正 / 量额非法或非有限
+    :raises ValueError: 不是日线 / 时间不是 aware / 价格非正或关系非法 /
+        量额非法或非有限
     """
     return _adapt(bar, "bar_data")
 
@@ -134,10 +150,10 @@ def adapt_daily_bars(
 ) -> tuple[Bar, ...]:
     """把一段日线 :class:`BarData` 序列适配为 V2 :class:`Bar` 元组。
 
-    校验 V2 契约：序列非空、时间严格递增（拒绝重复与逆序）、OHLC 为正、volume 与
-    amount 非负。给了 ``instrument_key`` 时还会校验每根 bar 都属于该合约。
+    校验 V2 契约：序列非空、时间严格递增（拒绝重复与逆序）、OHLC 为正且满足价格关系、
+    volume 与 amount 非负。给了 ``instrument_key`` 时还会校验每根 bar 都属于该合约。
 
-    :raises ValueError: 空序列、非法字段、重复/逆序时间或合约不匹配
+    :raises ValueError: 空序列、非法字段、重复/逆序时间、OHLC 关系非法或合约不匹配
     """
     if instrument_key is not None:
         parse_instrument_key(instrument_key)
@@ -152,7 +168,7 @@ def adapt_daily_bars(
             raise ValueError(
                 f"{label} 属于 {raw.instrument_key!r}，与请求的 {instrument_key!r} 不一致"
             )
-        bar = _adapt(raw, label)
+        bar = _adapt(raw, label, instrument_key=instrument_key)
         if previous is not None:
             if bar.ts == previous:
                 raise ValueError(f"{label}.ts 重复：{bar.ts!r}")

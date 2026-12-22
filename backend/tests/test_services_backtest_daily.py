@@ -188,6 +188,67 @@ def test_adapt_daily_bar_rejects_invalid_contract(overrides: dict[str, Any]) -> 
         adapt_daily_bar(make_bar_data(**overrides))
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"open_price": 10.3},
+        {"open_price": 9.9},
+        {"close_price": 10.3},
+        {"close_price": 9.9},
+        {"high_price": 9.9, "low_price": 10.0},
+        {
+            "high_price": 10.0,
+            "low_price": 10.0,
+            "open_price": 10.0,
+            "close_price": 10.1,
+        },
+    ],
+)
+def test_adapt_daily_bar_rejects_invalid_ohlc_relationship(
+    overrides: dict[str, Any],
+) -> None:
+    raw = make_bar_data(**overrides)
+
+    with pytest.raises(ValueError) as excinfo:
+        adapt_daily_bar(raw)
+
+    message = str(excinfo.value)
+    assert "OHLC 价格关系非法" in message
+    assert CANDIDATE_KEY in message
+    assert "bar_data" in message
+    assert close_utc(2).isoformat() in message
+    assert "open=" in message and "high=" in message
+    assert "low=" in message and "close=" in message
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [
+        (10.0, 10.0, 10.0, 10.0),
+        (10.0, 10.5, 10.0, 10.5),
+        (10.5, 10.5, 10.0, 10.0),
+    ],
+)
+def test_adapt_daily_bar_accepts_legal_boundary_ohlc(
+    prices: tuple[float, float, float, float],
+) -> None:
+    open_price, high_price, low_price, close_price = prices
+
+    bar = adapt_daily_bar(
+        make_bar_data(
+            open_price=open_price,
+            high_price=high_price,
+            low_price=low_price,
+            close_price=close_price,
+        )
+    )
+
+    assert bar.open == Decimal(str(open_price))
+    assert bar.high == Decimal(str(high_price))
+    assert bar.low == Decimal(str(low_price))
+    assert bar.close == Decimal(str(close_price))
+
+
 # ------------------------------------------------------------------ 序列适配
 
 
@@ -228,6 +289,52 @@ def test_adapt_daily_bars_rejects_instrument_mismatch() -> None:
 
     with pytest.raises(ValueError, match="不一致"):
         adapt_daily_bars([raw], instrument_key="000001.XSHE")
+
+
+def test_adapt_daily_bars_reports_row_context_for_invalid_ohlc() -> None:
+    first = make_bar_data(datetime=close_utc(2))
+    bad = make_bar_data(datetime=close_utc(3), close_price=12.0)
+
+    with pytest.raises(ValueError) as excinfo:
+        adapt_daily_bars([first, bad], instrument_key=CANDIDATE_KEY)
+
+    message = str(excinfo.value)
+    assert "bar_data[1]" in message
+    assert CANDIDATE_KEY in message
+    assert close_utc(3).isoformat() in message
+    assert "OHLC 价格关系非法" in message
+    assert "close" in message and "high" in message
+    assert "close=Decimal('12" in message
+    assert "high=Decimal('10.25')" in message
+    assert "low=Decimal('9.95')" in message
+    assert "open=Decimal('10.05')" in message
+
+
+def test_load_daily_bars_rejects_invalid_ohlc_from_parquet(tmp_path: Path) -> None:
+    root = tmp_path / "bad-ohlc"
+    rows = [daily_row("XSHG", "000300", day) for day in (2, 3, 4)]
+    rows.extend(
+        [
+            daily_row("XSHG", "600000", 2),
+            daily_row("XSHG", "600000", 3, open_price=10.05, high_price=10.25,
+                      low_price=9.95, close_price=10.9),
+        ]
+    )
+    write_daily(root, rows)
+    bad_store = MarketStore(root)
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            load_daily_bars(bad_store, CANDIDATE_KEY, close_utc(1), close_utc(6))
+    finally:
+        bad_store.close()
+
+    message = str(excinfo.value)
+    assert CANDIDATE_KEY in message
+    assert "bar_data[1]" in message
+    assert close_utc(3).isoformat() in message
+    assert "OHLC 价格关系非法" in message
+    assert "close=Decimal('10.9')" in message
+    assert "high=Decimal('10.25')" in message
 
 
 # ------------------------------------------------------------------ 行情库读取

@@ -209,7 +209,22 @@ def test_decision_clock_comes_from_calendar_even_before_first_valid_session() ->
 def test_calendar_drives_multi_instrument_late_listing_observations() -> None:
     calendar = make_calendar([0, 1, 2])
     bars_a = [make_bar(index) for index in range(3)]
-    bars_b = [make_bar(1, close=Decimal("200")), make_bar(2, close=Decimal("201"))]
+    bars_b = [
+        make_bar(
+            1,
+            open=Decimal("200"),
+            high=Decimal("201"),
+            low=Decimal("199"),
+            close=Decimal("200"),
+        ),
+        make_bar(
+            2,
+            open=Decimal("201"),
+            high=Decimal("202"),
+            low=Decimal("200"),
+            close=Decimal("201"),
+        ),
+    ]
     specs = {KEY_A: make_spec(KEY_A), KEY_B: make_spec(KEY_B)}
     policy = RecordingPolicy()
 

@@ -355,9 +355,15 @@ def test_snapshot_takes_month_reset_and_last_day_gap_stop() -> None:
 
 def test_empty_position_snapshots_record_marks_on_every_session() -> None:
     bars = [
-        make_bar(0, close=Decimal("10")),
-        make_bar(1, close=Decimal("11")),
-        make_bar(2, close=Decimal("12")),
+        make_bar(
+            0, open_=Decimal("10"), high=Decimal("11"), low=Decimal("9"), close=Decimal("10")
+        ),
+        make_bar(
+            1, open_=Decimal("11"), high=Decimal("12"), low=Decimal("10"), close=Decimal("11")
+        ),
+        make_bar(
+            2, open_=Decimal("12"), high=Decimal("13"), low=Decimal("11"), close=Decimal("12")
+        ),
     ]
     policy = ScriptedPolicy()
 

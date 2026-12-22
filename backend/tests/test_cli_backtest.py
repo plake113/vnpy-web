@@ -46,6 +46,7 @@ def write_market_fixture(
     *,
     sessions: int = 18,
     skip_candidate_day: int | None = None,
+    invalid_ohlc_day: int | None = None,
 ) -> None:
     """写参考指数与候选品种各 ``sessions`` 天的温和上涨日线。"""
     rows: list[tuple[Any, ...]] = []
@@ -69,6 +70,8 @@ def write_market_fixture(
         high_price = open_price + 0.3
         low_price = open_price - 0.2
         close_price = open_price + 0.1
+        if invalid_ohlc_day == day:
+            close_price = high_price + 1.0
         if skip_candidate_day != day:
             rows.append(
                 (
@@ -496,6 +499,29 @@ def test_run_rejects_data_alignment_error_without_result_directory(
     assert exit_code == 1
     error = capsys.readouterr().err
     assert "缺少交易日 bar" in error
+    assert not output_root.exists() or list(output_root.iterdir()) == []
+
+
+def test_run_rejects_invalid_ohlc_without_result_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    market_root = tmp_path / "market"
+    write_market_fixture(market_root, invalid_ohlc_day=10)
+    url = seed_database(tmp_path)
+    install_settings(monkeypatch, database_url=url, market_root=market_root)
+    output_root = tmp_path / "results"
+
+    exit_code = cli.main(_run_args(market_root, output_root))
+
+    assert exit_code == 1
+    error = capsys.readouterr().err
+    assert "OHLC 价格关系非法" in error
+    assert KEY in error
+    assert "2024-01-10T07:00:00" in error
+    assert "close=" in error and "high=" in error
+    assert "low=" in error and "open=" in error
     assert not output_root.exists() or list(output_root.iterdir()) == []
 
 

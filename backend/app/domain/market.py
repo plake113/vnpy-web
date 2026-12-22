@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime as Datetime
+from decimal import Decimal
+from math import isfinite
 
 from app.domain.base import BaseData, InstrumentKeyMixin
 from app.domain.enums import Exchange, Interval
@@ -31,7 +33,75 @@ __all__ = [
     "HistoryRequest",
     "SubscribeRequest",
     "TickData",
+    "validate_ohlc_prices",
 ]
+
+
+def validate_ohlc_prices(
+    open_price: object,
+    high_price: object,
+    low_price: object,
+    close_price: object,
+    *,
+    label: str = "OHLC",
+) -> None:
+    """校验一根 K 线的 OHLC 数值与价格关系。
+
+    先检查四个价格都是有限、为正的数值，再要求
+    ``low <= min(open, close) <= max(open, close) <= high``；允许等号
+    （一字板、十字星）。比较使用传入数值的原类型与原精度，不做浮点转换、
+    取整、夹取或高低价交换；各入口先沿用各自的类型 / 有限 / 正值检查再调用本函数。
+
+    :param label: 错误消息前缀；调用方补上标的、周期、时间与行位置上下文
+    :raises ValueError: 非数值 / 非有限 / 非正，或违反 OHLC 价格关系
+    """
+    checked = {
+        "open": open_price,
+        "high": high_price,
+        "low": low_price,
+        "close": close_price,
+    }
+    for name, value in checked.items():
+        if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
+            raise ValueError(f"{label}.{name} 必须是数值：{value!r}")
+        if isinstance(value, Decimal):
+            finite = value.is_finite()
+        elif isinstance(value, float):
+            finite = isfinite(value)
+        else:
+            finite = True
+        if not finite:
+            raise ValueError(f"{label}.{name} 必须是有限数值：{value!r}")
+        if value <= 0:
+            raise ValueError(f"{label}.{name} 必须为正数：{value!r}")
+
+    open_ok = open_price
+    high_ok = high_price
+    low_ok = low_price
+    close_ok = close_price
+    assert isinstance(open_ok, (Decimal, int, float))
+    assert isinstance(high_ok, (Decimal, int, float))
+    assert isinstance(low_ok, (Decimal, int, float))
+    assert isinstance(close_ok, (Decimal, int, float))
+    if high_ok < low_ok:
+        violation = f"high({high_ok!r}) < low({low_ok!r})"
+    elif open_ok < low_ok:
+        violation = f"open({open_ok!r}) < low({low_ok!r})"
+    elif open_ok > high_ok:
+        violation = f"open({open_ok!r}) > high({high_ok!r})"
+    elif close_ok < low_ok:
+        violation = f"close({close_ok!r}) < low({low_ok!r})"
+    elif close_ok > high_ok:
+        violation = f"close({close_ok!r}) > high({high_ok!r})"
+    else:
+        return
+    raise ValueError(
+        f"{label} OHLC 价格关系非法"
+        "（要求 low <= min(open, close) <= max(open, close) <= high；"
+        f"{violation}）："
+        f"open={open_ok!r}, high={high_ok!r}, low={low_ok!r}, "
+        f"close={close_ok!r}"
+    )
 
 
 @dataclass
