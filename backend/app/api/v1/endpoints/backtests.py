@@ -1,4 +1,4 @@
-"""回测结果 API：只读查询已发布结果包的列表与单次详情（issue #82 / #83 / #84）。
+"""回测结果 API：只读查询已发布结果包的列表、详情与逐日明细（#82 / #83 / #84 / #85）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
 契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
@@ -14,6 +14,7 @@ from fastapi import APIRouter, Path, Query
 
 from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
 from app.schemas.backtest import (
+    BacktestDailyRecordRead,
     BacktestResultDetailRead,
     BacktestResultListFilters,
     BacktestResultListItemRead,
@@ -63,3 +64,28 @@ def get_backtest_result(
 ) -> BacktestResultDetailRead:
     """只读返回运行身份、策略参数、区间、规格、假设、快照、归属摘要与指标。"""
     return service.get_result_detail(run_id)
+
+
+@router.get(
+    "/{run_id}/daily",
+    response_model=Page[BacktestDailyRecordRead],
+    summary="按运行标识分页查询逐日净值与双曲线回撤",
+)
+def list_backtest_daily(
+    service: BacktestResultQueryServiceDep,
+    pagination: PaginationDep,
+    run_id: Annotated[
+        str,
+        Path(
+            min_length=1,
+            max_length=256,
+            description="结果包运行标识（只读精确匹配，不接受文件路径）",
+        ),
+    ],
+) -> Page[BacktestDailyRecordRead]:
+    """按会话时间升序分页返回逐日落盘记录与两条曲线各自的峰值 / 回撤。"""
+    return service.list_daily_records(
+        run_id,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )

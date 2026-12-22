@@ -1,11 +1,12 @@
-"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84）。
+"""回测结果只读查询 API 的请求 / 响应契约（issue #82 / #83 / #84 / #85）。
 
 响应只包含结果包已记录的运行身份、策略与参数、输入区间、交易规格及来源、假设、
-数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，不返回逐日 / 持仓 /
-执行 / 交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持 ``null``，
+数据快照、归属摘要、指标值与单位、无定义原因和短样本标记，不返回持仓 / 执行 /
+交易明细，也不返回本机路径。旧 v1 / v2 结果包未记录的字段保持 ``null``，
 并在 ``unrecorded_fields`` 或对应原因字段中说明，不推断、不回填默认值。列表项
 只返回运行身份、策略标识与版本、区间与取自落盘记录的结果摘要。列表筛选条件
-（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。
+（#84）单独建模为查询参数契约，时间必须带时区并统一按 UTC 时刻比较。逐日净值
+与双曲线回撤明细（#85）按行保留原包字段与两条曲线各自的峰值 / 回撤，不重算。
 """
 
 from __future__ import annotations
@@ -153,6 +154,72 @@ class BacktestResultListFilters(BaseModel):
         ):
             raise ValueError("created_from 不能晚于 created_to")
         return self
+
+
+class BacktestDailyRecordRead(BaseModel):
+    """逐日账户表现与双曲线回撤的一行已发布记录（#85）。
+
+    字段与 ``daily.jsonl`` 原记录一一对应（不含每条记录的 schema 标记），
+    十进制保持规范十进制字符串原样，不重新计算收益或调整精度。``nav_*`` 与
+    ``realized_equity_*`` 是两条独立曲线的峰值 / 回撤字段，互不混用；无定义
+    数值保持 ``null``，对应 ``*_unavailable_reason`` 保留原包原因，真实零值
+    （含零回撤）正常显示。
+    """
+
+    as_of: datetime = Field(description="交易日收盘时刻（带时区 UTC）")
+    initial_capital: str = Field(description="初始资金（规范十进制字符串）")
+    realized_equity: str = Field(description="已实现权益（规范十进制字符串）")
+    available_funds: str = Field(description="可用资金（规范十进制字符串）")
+    month_start_equity: str = Field(description="月初权益（规范十进制字符串）")
+    monthly_limit: str = Field(description="月度风险额度（规范十进制字符串）")
+    month_realized_loss: str = Field(
+        description="本月已实现亏损（规范十进制字符串）"
+    )
+    month_reserved_risk: str = Field(
+        description="本月已预留风险（规范十进制字符串）"
+    )
+    unrealized_pnl: str = Field(
+        description="未实现盈亏合计（规范十进制字符串）"
+    )
+    unamortized_open_fee: str = Field(
+        description="未摊销开仓费合计（规范十进制字符串）"
+    )
+    nav: str = Field(description="盯市净值（规范十进制字符串）")
+    daily_pnl: str = Field(description="当日盯市盈亏（规范十进制字符串）")
+    daily_return: str | None = Field(
+        description="当日收益率（小数形式）；无定义时为 null"
+    )
+    daily_return_unavailable_reason: str | None = Field(
+        description="当日收益率无定义原因；有定义时为 null"
+    )
+    position_qty: int = Field(description="收盘持仓数量绝对值合计")
+    market_value: str = Field(description="收盘持仓市值（规范十进制字符串）")
+    gross_exposure: str = Field(description="总敞口（规范十进制字符串）")
+    net_exposure: str = Field(description="净敞口（规范十进制字符串）")
+    nav_peak: str = Field(
+        description="盯市净值历史峰值（规范十进制字符串）"
+    )
+    nav_drawdown_amount: str = Field(
+        description="盯市净值回撤金额（规范十进制字符串）"
+    )
+    nav_drawdown_pct: str | None = Field(
+        description="盯市净值回撤幅度（小数形式）；无定义时为 null"
+    )
+    nav_drawdown_pct_unavailable_reason: str | None = Field(
+        description="盯市净值回撤幅度无定义原因；有定义时为 null"
+    )
+    realized_equity_peak: str = Field(
+        description="已实现权益历史峰值（规范十进制字符串）"
+    )
+    realized_equity_drawdown_amount: str = Field(
+        description="已实现权益回撤金额（规范十进制字符串）"
+    )
+    realized_equity_drawdown_pct: str | None = Field(
+        description="已实现权益回撤幅度（小数形式）；无定义时为 null"
+    )
+    realized_equity_drawdown_pct_unavailable_reason: str | None = Field(
+        description="已实现权益回撤幅度无定义原因；有定义时为 null"
+    )
 
 
 class BacktestInstrumentSpecSourcesRead(BaseModel):

@@ -1,4 +1,4 @@
-"""已发布回测结果包的只读发现、列表与单次详情查询（issue #82 / #83 / #84）。
+"""已发布回测结果包的只读发现、列表、单次详情与逐日明细查询（issue #82 / #83 / #84 / #85）。
 
 本模块只读访问 ``Settings.backtest_result_root`` 指定的结果根目录，复用
 :func:`load_result_view` 的结果包契约校验与旧版本兼容规则：
@@ -18,6 +18,8 @@
 - 详情只返回运行身份、策略与生效参数、请求与实际区间、交易规格及来源、假设、
   数据快照、归属摘要、指标值与单位 / 无定义原因 / 短样本标记；旧 v1 / v2 结果包
   未记录的字段保持未知并在原因字段或 ``unrecorded_fields`` 中说明；
+- 逐日明细按会话时间升序分页返回 ``daily.jsonl`` 原记录字段，保留两条曲线各自的
+  峰值 / 回撤金额 / 回撤幅度与无定义原因，十进制原样返回、不重算收益或调整精度；
 - 不访问行情库或数据库，不重建策略，不重算指标，也不写入任何结果文件。
 """
 
@@ -41,6 +43,7 @@ from app.schemas.backtest import (
     BacktestActualSessionsRead,
     BacktestAssumptionsRead,
     BacktestAttributionRead,
+    BacktestDailyRecordRead,
     BacktestEngineRead,
     BacktestInstrumentSpecRead,
     BacktestInstrumentSpecSourcesRead,
@@ -914,6 +917,104 @@ def _build_list_item(
     )
 
 
+def _build_daily_record(
+    row: Mapping[str, Any],
+    *,
+    name: str,
+) -> BacktestDailyRecordRead:
+    """把一行已校验的 ``daily.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    return BacktestDailyRecordRead(
+        as_of=_parse_utc_datetime(
+            _require_str(row, "as_of", name=name),
+            name=f"{name}.as_of",
+        ),
+        initial_capital=_require_decimal(
+            row, "initial_capital", name=name
+        ),
+        realized_equity=_require_decimal(
+            row, "realized_equity", name=name
+        ),
+        available_funds=_require_decimal(
+            row, "available_funds", name=name
+        ),
+        month_start_equity=_require_decimal(
+            row, "month_start_equity", name=name
+        ),
+        monthly_limit=_require_decimal(
+            row, "monthly_limit", name=name
+        ),
+        month_realized_loss=_require_decimal(
+            row, "month_realized_loss", name=name
+        ),
+        month_reserved_risk=_require_decimal(
+            row, "month_reserved_risk", name=name
+        ),
+        unrealized_pnl=_require_decimal(
+            row, "unrealized_pnl", name=name
+        ),
+        unamortized_open_fee=_require_decimal(
+            row, "unamortized_open_fee", name=name
+        ),
+        nav=_require_decimal(row, "nav", name=name),
+        daily_pnl=_require_decimal(row, "daily_pnl", name=name),
+        daily_return=_optional_decimal(row, "daily_return", name=name),
+        daily_return_unavailable_reason=_optional_str(
+            row, "daily_return_unavailable_reason", name=name
+        ),
+        position_qty=_require_int(
+            row, "position_qty", name=name, minimum=0
+        ),
+        market_value=_require_decimal(row, "market_value", name=name),
+        gross_exposure=_require_decimal(
+            row, "gross_exposure", name=name
+        ),
+        net_exposure=_require_decimal(row, "net_exposure", name=name),
+        nav_peak=_require_decimal(row, "nav_peak", name=name),
+        nav_drawdown_amount=_require_decimal(
+            row, "nav_drawdown_amount", name=name
+        ),
+        nav_drawdown_pct=_optional_decimal(
+            row, "nav_drawdown_pct", name=name
+        ),
+        nav_drawdown_pct_unavailable_reason=_optional_str(
+            row, "nav_drawdown_pct_unavailable_reason", name=name
+        ),
+        realized_equity_peak=_require_decimal(
+            row, "realized_equity_peak", name=name
+        ),
+        realized_equity_drawdown_amount=_require_decimal(
+            row, "realized_equity_drawdown_amount", name=name
+        ),
+        realized_equity_drawdown_pct=_optional_decimal(
+            row, "realized_equity_drawdown_pct", name=name
+        ),
+        realized_equity_drawdown_pct_unavailable_reason=_optional_str(
+            row,
+            "realized_equity_drawdown_pct_unavailable_reason",
+            name=name,
+        ),
+    )
+
+
+def _build_daily_records(
+    view: ResultView,
+) -> list[BacktestDailyRecordRead]:
+    """按会话时间升序投影全部逐日记录，不重算收益或调整十进制精度。"""
+    records: list[BacktestDailyRecordRead] = []
+    previous: datetime | None = None
+    for index, row in enumerate(view.daily, start=1):
+        label = f"{DAILY_FILENAME} 第 {index} 条记录"
+        record = _build_daily_record(row, name=label)
+        if previous is not None and record.as_of <= previous:
+            raise ValueError(
+                f"{label} 的 as_of 必须严格递增："
+                f"{record.as_of.isoformat()} <= {previous.isoformat()}"
+            )
+        previous = record.as_of
+        records.append(record)
+    return records
+
+
 def _matches_list_filters(
     item: BacktestResultListItemRead,
     *,
@@ -1201,8 +1302,15 @@ class BacktestResultQueryService:
             _log_skipped_result(root, directory, str(exc))
             return None
 
-    def get_result_detail(self, run_id: str) -> BacktestResultDetailRead:
-        """按运行标识只读返回一个已发布回测结果包的详情。"""
+    def _load_located_package(
+        self, run_id: str
+    ) -> tuple[
+        Path,
+        Path,
+        ResultView,
+        BacktestResultDetailRead,
+    ]:
+        """定位并校验运行标识对应的已发布结果包，错误映射与详情接口一致。"""
         root = self._available_root()
         candidate = self._locate(root, run_id)
         directory = candidate.directory
@@ -1225,12 +1333,56 @@ class BacktestResultQueryService:
         try:
             _validate_safe_package_directory(directory, root)
             view = load_result_view(directory)
-            return _build_detail(view, expected_run_id=run_id)
+            detail = _build_detail(view, expected_run_id=run_id)
         except UnsupportedResultSchemaVersionError as exc:
             raise _unsupported_error(exc.schema_version) from exc
-        except (FileNotFoundError, NotADirectoryError, OSError, ValueError) as exc:
+        except (
+            FileNotFoundError,
+            NotADirectoryError,
+            OSError,
+            ValueError,
+        ) as exc:
             raise _corrupt_error(
                 str(exc),
                 root=root,
                 directory=directory,
             ) from exc
+        return root, directory, view, detail
+
+    def get_result_detail(self, run_id: str) -> BacktestResultDetailRead:
+        """按运行标识只读返回一个已发布回测结果包的详情。"""
+        _, _, _, detail = self._load_located_package(run_id)
+        return detail
+
+    def list_daily_records(
+        self,
+        run_id: str,
+        *,
+        page: int,
+        page_size: int,
+    ) -> Page[BacktestDailyRecordRead]:
+        """按运行标识分页返回逐日账户表现与双曲线回撤（会话时间升序）。
+
+        逐行内容直接取自结果包 ``daily.jsonl`` 并校验时间严格递增，不重算收益、
+        不调整十进制精度，也不修改任何结果文件。
+        """
+        root, directory, view, _ = self._load_located_package(run_id)
+        try:
+            records = _build_daily_records(view)
+        except (TypeError, ValueError) as exc:
+            raise _corrupt_error(
+                str(exc),
+                root=root,
+                directory=directory,
+            ) from exc
+        total = len(records)
+        offset = (page - 1) * page_size
+        items = (
+            records[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestDailyRecordRead].create(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
