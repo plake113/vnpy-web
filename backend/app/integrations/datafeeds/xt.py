@@ -295,7 +295,9 @@ class XtDataFeed(DataFeed):
             auction_bar = None
             bars.append(bar)
 
-        return BarHistoryResult(bars=tuple(dedupe_bars(bars)), evidence=evidence)
+        return BarHistoryResult(
+            bars=tuple(dedupe_bars(bars)), input_rows=len(bars), evidence=evidence
+        )
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         """查询 Tick 历史（含五档盘口），返回清洗后的升序列表。"""

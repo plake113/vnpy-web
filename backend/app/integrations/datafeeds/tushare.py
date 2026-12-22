@@ -210,7 +210,7 @@ class TushareDataFeed(DataFeed):
         bars = [bar for row in rows if (bar := self._to_bar(row, request)) is not None]
 
         return BarHistoryResult(
-            bars=tuple(dedupe_bars(bars)),
+            bars=tuple(dedupe_bars(bars)), input_rows=len(bars),
             evidence=self._bar_evidence(interval),
         )
 

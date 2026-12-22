@@ -51,6 +51,7 @@ from app.models.trading import (
 from app.utils.timezone import from_utc, to_utc
 
 __all__ = [
+    "insert_missing_event",
     "get_account",
     "get_contract",
     "get_order",
@@ -523,3 +524,26 @@ async def load_quotes(db: AsyncSession) -> list[QuoteData]:
     )
 
     return [_quote_to_domain(record) for record in records]
+
+
+def insert_missing_event(db: AsyncSession, data: object) -> None:
+    """重放只允许插入。并发写入时由唯一键阻止覆盖更新的快照。"""
+    if isinstance(data, ContractData):
+        db.add(ContractRecord(**_contract_values(data)))
+        return
+    if isinstance(data, OrderData):
+        db.add(OrderRecord(**_order_values(data)))
+        return
+    if isinstance(data, PositionData):
+        db.add(PositionRecord(**_position_values(data)))
+        return
+    if isinstance(data, AccountData):
+        db.add(AccountRecord(**_account_values(data)))
+        return
+    if isinstance(data, QuoteData):
+        db.add(QuoteRecord(**_quote_values(data)))
+        return
+    if isinstance(data, TradeData):
+        db.add(TradeRecord(**_trade_values(data)))
+        return
+    raise ValueError("不支持的重放事件")

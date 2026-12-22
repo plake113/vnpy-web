@@ -16,13 +16,15 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+from app.domain.enums import Interval
 from scripts.audit_market_adjustment import audit_market_adjustment, main
+from tests.test_market_ledger import make_record
 
 V3_MINUTE = (
     "mic",
@@ -298,34 +300,9 @@ def _build_market(root: Path) -> None:
     ledger_dir = root / "_meta" / "ingest_ledger"
     ledger_dir.mkdir(parents=True, exist_ok=True)
     records = [
-        {
-            "record_version": 1,
-            "batch_id": "batch-1",
-            "source": "TUSHARE",
-            "source_label": "tushare",
-            "entry_point": "api",
-            "interval": "d",
-            "instrument_key": "600000.XSHG",
-            "input_rows": 2,
-            "written_rows": 2,
-            "adjustment_mode": "none",
-            "evidence_type": "provider_parameter",
-            "recorded_at": "2024-01-05T00:00:00Z",
-        },
-        {
-            "record_version": 1,
-            "batch_id": "batch-2",
-            "source": "XT",
-            "source_label": "xt",
-            "entry_point": "cli",
-            "interval": "1m",
-            "instrument_key": "600000.XSHG",
-            "input_rows": 1,
-            "written_rows": 1,
-            "adjustment_mode": "none",
-            "evidence_type": "operator_declaration",
-            "recorded_at": "2024-01-06T00:00:00Z",
-        },
+        make_record(root, batch_id="batch-1", source="TUSHARE", append=False).to_payload(),
+        make_record(root, batch_id="batch-2", source="XT", interval=Interval.MINUTE,
+                    recorded_at=datetime(2024, 1, 6, tzinfo=UTC), append=False).to_payload(),
     ]
     record_lines = [
         json.dumps(records[0], ensure_ascii=False),
@@ -397,6 +374,7 @@ def _manifest(
 
 
 def _build_results(root: Path) -> None:
+    batch = make_record(root, batch_id="batch-1", source="TUSHARE", append=False)
     _write_json(
         root / "results-ok" / "20240201T000000Z-demo-abc" / "manifest.json",
         _manifest(
@@ -408,7 +386,7 @@ def _build_results(root: Path) -> None:
                 "checked_rows": 2,
                 "sources": ["TUSHARE"],
                 "evidence_types": ["provider_parameter"],
-                "batches": [{"batch_id": "batch-1", "source": "TUSHARE"}],
+                "batches": [batch.to_payload()],
             },
         ),
     )
@@ -601,8 +579,8 @@ def test_audit_inventory_delta_meta_and_read_only(tmp_path: Path) -> None:
     assert ledger["index_entries"] == 2
     assert ledger["sources"] == {"TUSHARE": 1, "XT": 1}
     assert ledger["adjustment_modes"] == {"none": 2}
-    assert ledger["first_recorded_at"] == "2024-01-05T00:00:00Z"
-    assert ledger["last_recorded_at"] == "2024-01-06T00:00:00Z"
+    assert ledger["first_recorded_at"] == "2024-01-05T00:00:00+00:00"
+    assert ledger["last_recorded_at"] == "2024-01-06T00:00:00+00:00"
 
     meta_check = report["inventory"]["meta_vs_metadata"]
     assert meta_check["month_files_checked"] == 1

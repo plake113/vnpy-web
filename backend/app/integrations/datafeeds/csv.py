@@ -190,7 +190,9 @@ class CsvDataFeed(DataFeed):
                 "declaration": self._no_adjustment_declaration,
             },
         )
-        return BarHistoryResult(bars=tuple(dedupe_bars(bars)), evidence=evidence)
+        return BarHistoryResult(
+            bars=tuple(dedupe_bars(bars)), input_rows=len(bars), evidence=evidence
+        )
 
     async def query_tick_history(self, request: HistoryRequest) -> list[TickData]:
         """读取 Tick 行并返回目标合约在请求区间内的数据（升序、去重）。"""
