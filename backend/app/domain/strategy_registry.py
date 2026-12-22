@@ -1,11 +1,17 @@
-"""本地策略显式登记表、策略元数据声明与统一解析（issue #72、#73）。
+"""本地策略显式登记表、策略元数据声明与统一解析（issue #72、#73、#75）。
 
 只允许显式登记的本地策略：这里保存策略描述符（标识、版本、用途、适用周期、
 参数声明、关联约束与最小滚动观察窗口）及可选的显式实例构建器，不扫描模块、
 不动态导入路径，也不接受调用方提交的代码。登记表按 ``(strategy_id, version)``
 唯一，重复登记同一标识和版本时明确失败；列表按标识、版本字符串升序稳定返回。
 ``select`` / ``resolve`` 从同一登记项统一产生策略实例、标识与版本，未知标识或
-版本明确失败且不回退。本模块属于纯领域层，不依赖数据库、行情库或框架。
+版本明确失败且不回退。
+
+策略专属参数在构建实例前按描述符统一校验：缺项、未知项、类型错误、非有限值、
+布尔冒充整数、越界值与跨参数关联约束均定位到字段并明确失败；资金、交易规格、
+观察窗口与风险额度等环境运行条件字段为保留名，不能声明为策略参数。策略要求的
+最小滚动观察窗口与运行 ``lookback_bars`` 分开校验，过小视为配置错误而非正常
+预热。本模块属于纯领域层，不依赖数据库、行情库或框架。
 """
 
 from __future__ import annotations
@@ -22,6 +28,8 @@ from app.domain.strategy import Policy
 from app.domain.symbols import parse_instrument_key
 
 __all__ = [
+    "RESERVED_STRATEGY_PARAMETER_NAMES",
+    "ConstraintCheck",
     "ResolvedStrategy",
     "StrategyBuildContext",
     "StrategyConstraint",
@@ -31,11 +39,37 @@ __all__ = [
     "StrategyParameterType",
     "StrategyRegistry",
     "StrategySelection",
+    "validate_strategy_lookback_bars",
+    "validate_strategy_parameters",
 ]
 
 _STRATEGY_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
 _PARAMETER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _CONSTRAINT_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+#: 环境运行条件保留字段名：资金、交易规格、观察窗口、日期、风险额度与策略身份
+#: 只能由运行输入各自显式提供，不能声明为策略专属参数来覆盖。
+RESERVED_STRATEGY_PARAMETER_NAMES: frozenset[str] = frozenset(
+    {
+        "instrument_key",
+        "start_date",
+        "end_date",
+        "initial_capital",
+        "lookback_bars",
+        "minimum_lookback_bars",
+        "risk_free_rate_annual",
+        "price_tick",
+        "min_trade_unit",
+        "slippage",
+        "fee_per_unit",
+        "per_trade_risk_ratio",
+        "monthly_risk_limit_ratio",
+        "strategy_id",
+        "strategy_version",
+        "run_id",
+        "currency",
+    }
+)
 
 
 class StrategyParameterType(StrEnum):
@@ -119,6 +153,10 @@ class StrategyParameterSpec:
             )
 
 
+#: 关联约束的纯校验函数：输入已通过类型与范围校验的参数映射，返回是否满足约束。
+ConstraintCheck = Callable[[Mapping[str, int | Decimal]], bool]
+
+
 @dataclass(frozen=True, slots=True)
 class StrategyConstraint:
     """策略参数之间的关联约束声明。
@@ -126,11 +164,13 @@ class StrategyConstraint:
     :param code: 稳定约束代码（snake_case）
     :param parameters: 约束涉及的全部参数名，必须已在策略描述符中声明
     :param description: 约束内容说明
+    :param check: 绑定到该声明的可调用校验函数；声明但未绑定时运行参数校验拒绝执行
     """
 
     code: str
     parameters: tuple[str, ...]
     description: str
+    check: ConstraintCheck | None = None
 
     def __post_init__(self) -> None:
         _require_identifier(self.code, "约束代码", _CONSTRAINT_CODE_PATTERN)
@@ -142,6 +182,10 @@ class StrategyConstraint:
         if len(set(parameters)) != len(parameters):
             raise ValueError(f"约束 {self.code} 的参数列表存在重复：{parameters!r}")
         _require_text(self.description, f"约束 {self.code} 的说明")
+        if self.check is not None and not callable(self.check):
+            raise ValueError(
+                f"约束 {self.code} 的校验函数必须可调用：{self.check!r}"
+            )
         object.__setattr__(self, "parameters", parameters)
 
 
@@ -193,6 +237,11 @@ class StrategyDescriptor:
                     f"策略 {self.strategy_id} 的参数声明必须是 "
                     f"StrategyParameterSpec：{parameter!r}"
                 )
+            if parameter.name in RESERVED_STRATEGY_PARAMETER_NAMES:
+                raise ValueError(
+                    f"策略 {self.strategy_id} 的参数名 {parameter.name} "
+                    f"与环境运行条件保留字段冲突，不能作为策略专属参数"
+                )
             if parameter.name in seen_parameters:
                 raise ValueError(
                     f"策略 {self.strategy_id} 重复声明参数：{parameter.name}"
@@ -230,6 +279,146 @@ class StrategyDescriptor:
     def key(self) -> tuple[str, str]:
         """登记唯一键 ``(strategy_id, version)``。"""
         return (self.strategy_id, self.version)
+
+
+def _validate_parameter_value(
+    descriptor: StrategyDescriptor,
+    spec: StrategyParameterSpec,
+    value: object,
+) -> int | Decimal:
+    """按参数声明校验单个已赋值参数的类型、有限性与闭区间范围。"""
+    prefix = (
+        f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+        f"参数 {spec.name}"
+    )
+    if spec.value_type is StrategyParameterType.INTEGER:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{prefix} 必须是整数（不接受布尔值或其它类型）：{value!r}"
+            )
+        converted: int | Decimal = value
+    else:
+        if not isinstance(value, Decimal):
+            raise ValueError(
+                f"{prefix} 必须是有限十进制数（Decimal）：{value!r}"
+            )
+        if not value.is_finite():
+            raise ValueError(f"{prefix} 必须是有限十进制数：{value!r}")
+        converted = value
+    if spec.minimum is not None and converted < spec.minimum:
+        raise ValueError(
+            f"{prefix} 不能小于下限 {spec.minimum}：{converted!r}"
+        )
+    if spec.maximum is not None and converted > spec.maximum:
+        raise ValueError(
+            f"{prefix} 不能大于上限 {spec.maximum}：{converted!r}"
+        )
+    return converted
+
+
+def _validate_constraints(
+    descriptor: StrategyDescriptor,
+    parameters: Mapping[str, int | Decimal],
+) -> None:
+    """按声明顺序执行跨参数关联约束；未绑定校验函数或约束不满足时拒绝。"""
+    for constraint in descriptor.constraints:
+        if constraint.check is None:
+            raise ValueError(
+                f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+                f"的关联约束 {constraint.code} 未绑定校验函数，无法校验参数"
+            )
+        if not constraint.check(MappingProxyType(dict(parameters))):
+            rendered = "，".join(
+                f"{name}={parameters[name]}"
+                for name in constraint.parameters
+                if name in parameters
+            )
+            raise ValueError(
+                f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+                f"违反关联约束 {constraint.code}"
+                f"（{'、'.join(constraint.parameters)}）："
+                f"{constraint.description}；当前值：{rendered or '无'}"
+            )
+
+
+def validate_strategy_parameters(
+    descriptor: StrategyDescriptor,
+    parameters: Mapping[str, object],
+) -> dict[str, int | Decimal]:
+    """按策略描述符校验显式参数，返回按参数名稳定排序的生效映射。
+
+    拒绝未声明参数、缺少必填参数、类型不匹配（含布尔冒充整数与非有限十进制）、
+    越界值和违反关联约束的参数；错误消息定位到策略身份与参数/约束字段。
+    未提供但声明为可选的参数保持缺省，不猜测默认值。
+    """
+    if not isinstance(descriptor, StrategyDescriptor):
+        raise ValueError(f"descriptor 必须是 StrategyDescriptor：{descriptor!r}")
+    if not isinstance(parameters, Mapping):
+        raise ValueError(f"策略参数必须是映射：{parameters!r}")
+    raw: dict[str, object] = {}
+    for name, value in parameters.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name != name.strip()
+        ):
+            raise ValueError(
+                f"策略参数名必须是无首尾空白的非空字符串：{name!r}"
+            )
+        raw[name] = value
+
+    declared = {spec.name: spec for spec in descriptor.parameters}
+    unknown = sorted(set(raw) - set(declared))
+    if unknown:
+        raise ValueError(
+            f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+            f"未声明参数：{', '.join(unknown)}"
+        )
+    missing = sorted(
+        name
+        for name, spec in declared.items()
+        if spec.required and name not in raw
+    )
+    if missing:
+        raise ValueError(
+            f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
+            f"缺少必填参数：{', '.join(missing)}"
+        )
+    validated: dict[str, int | Decimal] = {}
+    for spec in descriptor.parameters:
+        if spec.name not in raw:
+            continue
+        validated[spec.name] = _validate_parameter_value(
+            descriptor, spec, raw[spec.name]
+        )
+    _validate_constraints(descriptor, validated)
+    return {name: validated[name] for name in sorted(validated)}
+
+
+def validate_strategy_lookback_bars(
+    descriptor: StrategyDescriptor,
+    lookback_bars: object,
+) -> int:
+    """校验运行回看窗口满足策略要求的最小滚动观察窗口。
+
+    窗口过小是配置错误，明确区别于运行初期可见数据不足时的正常预热等待。
+    """
+    if not isinstance(descriptor, StrategyDescriptor):
+        raise ValueError(f"descriptor 必须是 StrategyDescriptor：{descriptor!r}")
+    if (
+        isinstance(lookback_bars, bool)
+        or not isinstance(lookback_bars, int)
+        or lookback_bars <= 0
+    ):
+        raise ValueError(f"lookback_bars 必须是正整数：{lookback_bars!r}")
+    minimum = descriptor.minimum_lookback_bars
+    if lookback_bars < minimum:
+        raise ValueError(
+            f"lookback_bars={lookback_bars} 小于策略 {descriptor.strategy_id} "
+            f"版本 {descriptor.version} 要求的最小滚动观察窗口 {minimum} 根："
+            f"属于配置错误，不是运行初期的正常预热"
+        )
+    return lookback_bars
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,25 +534,14 @@ class StrategySelection:
         price_tick: Decimal,
         parameters: Mapping[str, int | Decimal] | None = None,
     ) -> ResolvedStrategy:
-        """用已定位的登记项构建策略实例，并沿用其标识与版本。"""
-        values = dict(parameters or {})
-        declared = {spec.name: spec for spec in self.descriptor.parameters}
-        unknown = sorted(set(values) - set(declared))
-        if unknown:
-            raise ValueError(
-                f"策略 {self.strategy_id} 版本 {self.version} 未声明参数："
-                f"{', '.join(unknown)}"
-            )
-        missing = sorted(
-            name
-            for name, spec in declared.items()
-            if spec.required and name not in values
-        )
-        if missing:
-            raise ValueError(
-                f"策略 {self.strategy_id} 版本 {self.version} 缺少必填参数："
-                f"{', '.join(missing)}"
-            )
+        """用已定位的登记项校验参数并构建策略实例，沿用其标识与版本。"""
+        if parameters is None:
+            raw: Mapping[str, object] = {}
+        elif not isinstance(parameters, Mapping):
+            raise ValueError(f"parameters 必须是映射：{parameters!r}")
+        else:
+            raw = parameters
+        values = validate_strategy_parameters(self.descriptor, raw)
         context = StrategyBuildContext(
             instrument_key=instrument_key,
             price_tick=price_tick,

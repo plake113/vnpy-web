@@ -1,4 +1,4 @@
-"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72、#73）。
+"""回测命令行：真实日线运行、只读结果查看与离线策略列表（issue #50、#51、#72、#73、#75）。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -10,6 +10,10 @@
   与专属参数时继续运行默认 smoke-long 版本 1（链路验证），与显式选择该版本行为一致；
 - 只给标识、只给版本、只给参数、未知策略或版本均在读取行情前报错，非零退出且不发布
   结果，不回退到其他版本；
+- 策略专属参数按所选描述符校验：缺项、未知项、重复键、类型错误、非有限值、布尔冒充
+  整数、越界值与跨参数关联约束均在读行情前失败且定位到字段；环境运行条件字段为保留名，
+  不能作为策略参数覆盖资金、交易规格、观察窗口或风险额度；``lookback-bars`` 小于策略
+  要求的最小滚动观察窗口属于配置错误，明确区别于运行初期正常预热；
 - 参数、规格、非交易日、数据对齐或发布任一步失败都给出清晰错误与非零退出码，
   不留下最终结果目录；
 - 成功后打印实际使用的策略、实际首末区间、初始/期末净值、交易/成交笔数、当前可用
@@ -78,6 +82,8 @@ from app.domain.strategy_registry import (
     StrategyParameterType,
     StrategyRegistry,
     StrategySelection,
+    validate_strategy_lookback_bars,
+    validate_strategy_parameters,
 )
 from app.services.backtest import (
     DAILY_FILENAME,
@@ -415,23 +421,13 @@ def _convert_strategy_parameters(
     descriptor: StrategyDescriptor,
     assignments: Mapping[str, str],
 ) -> dict[str, int | Decimal]:
-    """按所选策略描述符校验并转换显式参数（跨参数关联约束留待后续校验）。"""
+    """按所选策略描述符解析并校验显式参数，错误定位到字段与关联约束。"""
     declared = {spec.name: spec for spec in descriptor.parameters}
     unknown = sorted(set(assignments) - set(declared))
     if unknown:
         raise ValueError(
             f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
             f"未声明参数：{', '.join(unknown)}"
-        )
-    missing = sorted(
-        name
-        for name, spec in declared.items()
-        if spec.required and name not in assignments
-    )
-    if missing:
-        raise ValueError(
-            f"策略 {descriptor.strategy_id} 版本 {descriptor.version} "
-            f"缺少必填参数：{', '.join(missing)}"
         )
     converted: dict[str, int | Decimal] = {}
     for name, spec in declared.items():
@@ -452,22 +448,14 @@ def _convert_strategy_parameters(
                 ) from exc
             if not value.is_finite():
                 raise ValueError(f"策略参数 {name} 必须是有限数值：{text!r}")
-        if spec.minimum is not None and value < spec.minimum:
-            raise ValueError(
-                f"策略参数 {name} 不能小于下限 {spec.minimum}：{value!r}"
-            )
-        if spec.maximum is not None and value > spec.maximum:
-            raise ValueError(
-                f"策略参数 {name} 不能大于上限 {spec.maximum}：{value!r}"
-            )
         converted[name] = value
-    return converted
+    return validate_strategy_parameters(descriptor, converted)
 
 
 def _select_strategy(
     args: argparse.Namespace,
 ) -> tuple[StrategySelection, dict[str, int | Decimal]]:
-    """在读行情前解析策略标识/版本与专属参数；失败不回退其他版本。"""
+    """在读行情前解析策略标识/版本、观察窗口与专属参数；失败不回退其他版本。"""
     strategy_id = getattr(args, "strategy_id", None)
     version = getattr(args, "strategy_version", None)
     assignments = _parse_strategy_param_assignments(
@@ -494,6 +482,9 @@ def _select_strategy(
             f"{selection.descriptor.interval.value}，当前日线运行仅支持 "
             f"{Interval.DAILY.value}"
         )
+    validate_strategy_lookback_bars(
+        selection.descriptor, getattr(args, "lookback_bars", None)
+    )
     parameters = _convert_strategy_parameters(
         selection.descriptor, assignments
     )
