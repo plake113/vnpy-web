@@ -7,6 +7,7 @@
 - ``build_symbol_layout.py``：校验并重建 ``1m/symbol_year`` 分桶查询副本，
   维护 ``_meta/symbol_layout.json`` 版本状态；
 - ``migrate_market_time.py``：一次性 v1 → v2 时间口径迁移（备份对账、逐文件重写、全量验证）；
+- ``audit_market_adjustment.py``：只读复权存量盘点、delta 去重与旧结果包影响核查；
 - ``sync_instruments.py`` / ``sync_names_tencent.py``：证券主数据（``instruments``）补录。
 
 注意：建库入口不在这里——``app/cli/db.py`` 是部署启动链路的一部分；

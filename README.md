@@ -339,6 +339,13 @@ python scripts/migrate_market_attribution.py verify    --source '<v2_source>' --
 [隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)。旧行缺失归属时回测严格
 拒绝，不得用迁移或放宽校验绕过。
 
+只读复权核查（#69）：`python scripts/audit_market_adjustment.py` 默认读取
+`Settings.market_root`，可重复传 `--results-root` 检索已发布 manifest；只读 `_meta`、
+Parquet footer 与必要的内存 DuckDB 查询，不运行 merge / 重建 / 迁移，也不写回旧行或结果包。
+`--metadata-only` 跳过内容扫描；未检索到的结果包不能推断为没有影响。本次盘点受限说明与
+分批补采 / 回滚方案见
+[复权只读核查与补采方案](docs/data-quality/2026-12-22-复权只读核查与补采方案.md)。
+
 **为什么两份布局**：同一份文件不可能同时对「按时间的横截面」和「按标的的时序」都快。
 `ts_major` 文件内按 `(ts, symbol)` 排，单日横截面只扫 5/10,140 个 row group（0.14 秒），
 但单标的 20 年要扫全部 273 个文件（11 秒）；`symbol_year` 按 `(symbol, ts)` 排，单标的
