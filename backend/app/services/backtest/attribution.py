@@ -295,7 +295,10 @@ def validate_candidate_attribution(
         checked_per_batch[batch_id] = checked_per_batch.get(batch_id, 0) + 1
         if checked_per_batch[batch_id] > record.written_rows:
             raise fail(f"{label} 批次 {batch_id} 超过已提交行数")
-        if record.daily_keys and _iso(bar.ts) not in daily_keys[batch_id]:
+        # 旧账本只能直接证明首末两条，不能据此推断中间交易日。
+        if bar.ts not in (record.actual_start, record.actual_end) and (
+            _iso(bar.ts) not in daily_keys[batch_id]
+        ):
             raise fail(f"{label} 时间不在批次 {batch_id} 已提交键集合中")
 
     summaries = tuple(

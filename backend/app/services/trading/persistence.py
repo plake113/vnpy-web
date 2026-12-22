@@ -1069,13 +1069,38 @@ class PersistenceService:
         self._unresolved.pop(failure_id, None)
         return True
 
+    @staticmethod
+    def _final_order(records: list[FailureRecord]) -> FailureRecord | None:
+        """仅在持久顺序明确且同一委托从活跃变为全成时合并快照。"""
+        positions = {r.journal_order for r in records}
+        if None in positions or len(positions) != len(records):
+            return None
+        ordered = sorted(records, key=lambda r: r.journal_order or 0)
+        latest = ordered[-1]
+        if latest.payload.get("status") != Status.ALLTRADED.value:
+            return None
+        stable = {k: v for k, v in latest.payload.items() if k not in {"status", "traded"}}
+        for old in ordered[:-1]:
+            if old.payload == latest.payload:
+                continue
+            if old.payload.get("status") not in {s.value for s in Status if s.is_active}:
+                return None
+            if {k: v for k, v in old.payload.items() if k not in {"status", "traded"}} != stable:
+                return None
+            try:
+                if not 0 <= old.payload["traded"] <= latest.payload["traded"]:
+                    return None
+            except (KeyError, TypeError):
+                return None
+        return latest
+
     async def replay_failures(self) -> ReplayResult:
         """按原始顺序重放失败记录。
 
         - 成交按 ``trade_key`` 去重：库中已存在即确认成功；
         - 快照：库中不存在则写入；已存在且相同视为已生效；已存在但不同时，
           无法证明失败记录比库内状态更新，留待人工核对，禁止盲目覆盖；
-        - 同键冲突的快照全部留待人工核对；
+        - 同键冲突仅允许顺序可证的全成委托，其余留待人工核对；
         - 提交结果未知的记录先读回核对，核对失败则保留。
         """
         async with self._failure_lock:
@@ -1087,22 +1112,23 @@ class PersistenceService:
         manual_review: list[str] = []
         failed: list[str] = []
         updated_records: dict[str, FailureRecord] = {}
-        # sequence 在重启后归零。同键存在不同快照时不猜测先后。
-        snapshots: dict[tuple[str, str], dict[str, Any]] = {}
-        ambiguous = set()
+        groups: dict[tuple[str, str], list[FailureRecord]] = {}
         for record in records:
-            key = (record.topic, record.event_key)
-            if (
-                record.topic != Topics.TRADE.name
-                and snapshots.setdefault(key, record.payload) != record.payload
-            ):
-                ambiguous.add(key)
+            if record.topic != Topics.TRADE.name:
+                groups.setdefault((record.topic, record.event_key), []).append(record)
+        deferred: dict[str, str | None] = {}
+        for (topic, _), group in groups.items():
+            if all(r.payload == group[0].payload for r in group):
+                continue
+            winner = self._final_order(group) if topic == Topics.ORDER.name else None
+            for r in group:
+                if r is not winner:
+                    deferred[r.failure_id] = winner.failure_id if winner else None
 
         for record in sorted(
             records, key=lambda item: (item.sequence, item.failure_id)
         ):
-            if (record.topic, record.event_key) in ambiguous:
-                manual_review.append(record.failure_id)
+            if record.failure_id in deferred:
                 continue
             try:
                 data = _deserialize_payload(record.topic, record.payload)
@@ -1155,6 +1181,13 @@ class PersistenceService:
                 failed.append(record.failure_id)
                 updated_records[record.failure_id] = record
 
+        # 只有终态已在数据库中核实，才能一并确认被覆盖的快照。
+        verified = set(replayed)
+        for previous, final in deferred.items():
+            if final is not None and final in verified:
+                replayed.append(previous)
+            else:
+                manual_review.append(previous)
         if replayed or updated_records:
             async with self._failure_lock:
                 self._failure_store.reconcile(records, set(replayed), updated_records)

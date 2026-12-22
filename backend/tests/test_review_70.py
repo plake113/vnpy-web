@@ -90,7 +90,25 @@ async def test_r02_restart_cannot_reverse_snapshot_order(tmp_path, factory):
     result = await new.replay_failures()
     async with factory() as session:
         order = await get_order(session, make_order("A").order_key)
-    assert result.manual_review or (order is not None and order.status == Status.ALLTRADED)
+    assert order is not None and order.status == Status.ALLTRADED
+    assert len(result.replayed) == 2 and not result.manual_review
+    assert not new.load_failures()
+
+
+@pytest.mark.asyncio
+async def test_legacy_order_conflicts_remain_for_manual_review(tmp_path, factory):
+    from dataclasses import replace
+
+    service = PersistenceService(EventBus(), factory, failure_path=tmp_path / "failures.json")
+    await preserve(service, 20, make_order("A"))
+    await preserve(service, 1, make_order("A", status=Status.ALLTRADED))
+    legacy = [replace(r, journal_order=None) for r in service.load_failures()]
+    service._failure_store.save(legacy)
+    result = await service.replay_failures()
+    assert set(result.manual_review) == {r.failure_id for r in legacy}
+    assert service.load_failures() == legacy
+    async with factory() as session:
+        assert await load_orders(session) == []
 
 
 @pytest.mark.asyncio
@@ -120,10 +138,8 @@ async def test_r03_cancelled_shutdown_accounts_for_all_events(tmp_path, factory)
             await asyncio.wait_for(service.stop(), 3)
     async with factory() as session:
         db_keys = {o.order_key for o in await load_orders(session)}
-    assert db_keys | {r.event_key for r in service.load_failures()} == {
-        "FAKE.first",
-        "FAKE.second",
-    }
+    assert db_keys == {"FAKE.first", "FAKE.second"}
+    assert not service.load_failures()
 
 
 def append_two_days(store):
@@ -132,7 +148,8 @@ def append_two_days(store):
     )
 
 
-def test_r04_lookup_between_record_and_index_is_safe(tmp_path):
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_r04_lookup_between_record_and_index_is_safe(tmp_path, rebuild):
     store, first, _, _ = _seed_two_days(tmp_path)
     reader = ledger.MarketLedger(tmp_path)
     fsync = ledger._fsync_directory
@@ -144,10 +161,22 @@ def test_r04_lookup_between_record_and_index_is_safe(tmp_path):
         if not triggered and path == reader.ledger_dir:
             triggered = True
             reader.lookup([first])
+            if rebuild:
+                reader.rebuild_index()
 
     with closing(store), patch.object(ledger, "_fsync_directory", interleaved_read):
         new_id = append_two_days(store).batch_id
     assert triggered
+    index = [
+        json.loads(line)
+        for path in reader.ledger_dir.glob("index-*.jsonl")
+        for line in path.read_bytes().splitlines()
+    ]
+    assert sorted(i["batch_id"] for i in index) == sorted(r.batch_id for r in reader.iter_records())
+    for entry in index:
+        with (reader.ledger_dir / entry["segment"]).open("rb") as handle:
+            handle.seek(entry["offset"])
+            assert json.loads(handle.read(entry["length"]))["batch_id"] == entry["batch_id"]
     assert set(reader.lookup([first, new_id])) == {first, new_id}
 
 
@@ -170,6 +199,52 @@ def test_r05_restart_after_rollback_cleanup_interruption(tmp_path):
     with closing(MarketStore(tmp_path)):
         files = (tmp_path / "1m" / "_delta").rglob("data.parquet")
         assert {p.parent.name: p.read_bytes() for p in files} == before
+
+
+@pytest.mark.parametrize("point", ["first", "second", "pending", "backups"])
+def test_repeated_restart_during_rollback(tmp_path, point):
+    store, _, _, before = _seed_two_days(tmp_path)
+
+    class Crash(BaseException):
+        pass
+
+    with (
+        closing(store),
+        patch.object(store.ledger, "append_committed", side_effect=Crash),
+        pytest.raises(Crash),
+    ):
+        append_two_days(store)
+    sync = ledger._fsync_directory
+    restored = 0
+
+    def interrupt(path):
+        nonlocal restored
+        sync(path)
+        if path.name.startswith("date="):
+            restored += 1
+            if (restored, point) in {(1, "first"), (2, "second")}:
+                raise Crash
+        if path.name == "ingest_txn" and point == "pending":
+            raise Crash
+
+    remove = ledger.shutil.rmtree
+
+    def interrupt_cleanup(path, **kwargs):
+        remove(path, **kwargs)
+        if point == "backups":
+            raise Crash
+
+    with (
+        patch.object(ledger, "_fsync_directory", interrupt),
+        patch.object(ledger.shutil, "rmtree", interrupt_cleanup),
+        pytest.raises(Crash),
+    ):
+        ledger.recover_pending_transaction(tmp_path)
+    for _ in range(2):
+        with closing(MarketStore(tmp_path)):
+            files = (tmp_path / "1m" / "_delta").rglob("data.parquet")
+            assert {p.parent.name: p.read_bytes() for p in files} == before
+            assert ledger.read_pending_transaction(tmp_path) is None
 
 
 def test_r06_backtest_cannot_consume_more_rows_than_committed(tmp_path):
@@ -221,7 +296,8 @@ def test_r09_merge_cannot_disguise_missing_known_month(tmp_path):
             store.merge("2024-01")
 
 
-def test_r10_layout_must_validate_each_bucket(tmp_path):
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_r10_layout_must_validate_each_bucket(tmp_path, after_publish):
     root, stage = tmp_path / "market", tmp_path / "stage"
     t = datetime(2024, 1, 2, 1, 31)
     rows = [
@@ -230,12 +306,17 @@ def test_r10_layout_must_validate_each_bucket(tmp_path):
     ]
     market_seed.write_minute_month(root, "2024-01", rows)
     stage_month((str(root), str(stage), "2024-01", 2))
-    a, b = sorted(stage.rglob("*.parquet"))
+    if after_publish:
+        merge_year((str(root), str(stage), "2024", 2))
+        a, b = sorted((root / "1m" / "symbol_year").rglob("*.parquet"))
+    else:
+        a, b = sorted(stage.rglob("*.parquet"))
     data_a = a.read_bytes()
     a.write_bytes(b.read_bytes())
     b.write_bytes(data_a)
-    with suppress(RuntimeError, ValueError):
-        merge_year((str(root), str(stage), "2024", 2))
+    if not after_publish:
+        with pytest.raises((RuntimeError, ValueError)):
+            merge_year((str(root), str(stage), "2024", 2))
     with closing(MarketStore(root)) as store:
 
         def query(month):
@@ -270,14 +351,25 @@ def test_r11_audit_rejects_uncommitted_last_line(tmp_path):
     assert package["assessment"] != "attribution_pipeline_recorded"
 
 
-def test_r12_unreadable_delta_has_unknown_total(tmp_path):
+@pytest.mark.parametrize("broken", ["main", "delta", "both"])
+def test_r12_unreadable_partition_has_unknown_total(tmp_path, broken):
     p = tmp_path / "d" / "_delta" / "date=2024-01-02" / "data.parquet"
+    if broken == "delta":
+        row = ("XSHG", "600000", datetime(2024, 1, 2, 7), 10, 11, 9, 10, 10, 100, 240)
+        market_seed.write_daily(tmp_path, [row])
+    else:
+        if broken == "both":
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b"broken delta")
+        p = tmp_path / "d" / "ts_major" / "data.parquet"
     p.parent.mkdir(parents=True)
     p.write_bytes(b"incomplete file")
     report = audit_market_adjustment(tmp_path)
     logical = report["inventory"]["logical"]
     assert logical["daily"]["status"] == "unverifiable"
     assert logical["logical_rows_total"] is None
+    assert logical["known_main_rows"] == (1 if broken == "delta" else 0)
+    assert logical["daily"]["error"]
 
 
 def test_r13_dry_run_does_not_recover_pending_files(tmp_path):
@@ -357,10 +449,10 @@ def test_daily_batch_rejects_unwritten_interior_key(tmp_path):
             validate_candidate_attribution(
                 store.ledger,
                 instrument_key=record.instrument_key,
-                start_date=ts.date(),
+                start_date=day_close_utc(2).date(),
                 end_date=ts.date(),
-                bars=[Bar(ts, *([Decimal(10)] * 6))],
-                ingest_batch_ids=[record.batch_id],
+                bars=[Bar(t, *([Decimal(10)] * 6)) for t in (day_close_utc(2), ts)],
+                ingest_batch_ids=[record.batch_id] * 2,
             )
 
 
@@ -375,10 +467,34 @@ def test_reconcile_preserves_confirmation_and_newer_failure(tmp_path):
     second = make_failure_record(sequence=2, order_id="B")
     original = store.upsert([first, second])
     store.remove({first.failure_id})
-    newer = replace(second, attempts=second.attempts + 1)
+    newer = replace(original[1], attempts=second.attempts + 1)
     store.upsert([newer])
     store.reconcile(original, {second.failure_id}, {first.failure_id: first})
     assert store.load() == [newer]
+
+
+@pytest.mark.parametrize("change", ["nested", "identity"])
+def test_retry_rejects_changed_migration_tree(tmp_path, change):
+    source, target = tmp_path / "source", tmp_path / "target"
+    _seed_v2(source)
+    with patch.object(migration, "write_meta", side_effect=RuntimeError("stop")), (
+        pytest.raises(RuntimeError, match="stop")
+    ):
+        migration.migrate_market_attribution(source, target)
+    if change == "nested":
+        (target / "d" / "ts_major" / "foreign.txt").write_bytes(b"keep")
+    else:
+        marker = migration._read_marker(target)
+        marker["started_at"] = "different"
+        migration._write_marker(target, marker)
+
+    def snapshot():
+        return {p: p.read_bytes() for p in target.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with pytest.raises(migration.MigrationError, match="身份"):
+        migration.migrate_market_attribution(source, target)
+    assert snapshot() == before
 
 
 def test_migration_keeps_unknown_files_with_matching_marker(tmp_path):

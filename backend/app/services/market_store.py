@@ -523,7 +523,19 @@ class MarketStore:
             if actual_months != sorted(months):
                 return None
             path = base / f"year={year_number:04d}" / f"bucket={bucket}" / "data.parquet"
-            if not path.is_file():
+            if not path.is_file() or len(bucket) != _BUCKET_CHARS:
+                return None
+            try:
+                # 发布后文件也可能被误换，不能把错误分桶当作没有行情。
+                invalid = self._query(
+                    "SELECT count(*) != count(symbol) OR "
+                    "substr(min(symbol), 1, ?) IS DISTINCT FROM ? OR "
+                    "substr(max(symbol), 1, ?) IS DISTINCT FROM ? FROM read_parquet(?)",
+                    [_BUCKET_CHARS, bucket, _BUCKET_CHARS, bucket, str(path)],
+                )
+            except (duckdb.Error, OSError):
+                return None
+            if invalid[0][0]:
                 return None
             files.append(str(path))
             token.append((year, main_version))

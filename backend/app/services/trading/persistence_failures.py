@@ -22,7 +22,7 @@ import json
 import os
 import uuid
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -71,6 +71,7 @@ class FailureRecord:
     message: str
     payload: dict[str, Any]
     recorded_at: datetime
+    journal_order: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转为可 JSON 序列化的字典。"""
@@ -82,6 +83,7 @@ class FailureRecord:
         return {
             "failure_id": self.failure_id,
             "sequence": self.sequence,
+            "journal_order": self.journal_order,
             "topic": self.topic,
             "event_key": self.event_key,
             "category": self.category.value,
@@ -107,6 +109,9 @@ class FailureRecord:
         message = raw.get("message")
         recorded_at_raw = raw.get("recorded_at")
         sequence = raw.get("sequence")
+        order = raw.get("journal_order")
+        if order is not None and (type(order) is not int or order < 1):
+            raise ValueError("失败记录 journal_order 必须是正整数")
         attempts = raw.get("attempts")
 
         if not isinstance(failure_id, str) or not failure_id:
@@ -144,6 +149,7 @@ class FailureRecord:
             message=message,
             payload=dict(payload),
             recorded_at=recorded_at,
+            journal_order=order,
         )
 
 
@@ -251,8 +257,15 @@ class FailureStore:
             if not records:
                 return self.load()
             existing = {record.failure_id: record for record in self.load()}
+            # 只在同一把锁内分配顺序。重试保留原位，旧文件不推断历史顺序。
+            last = max((r.journal_order or 0 for r in existing.values()), default=0)
             for record in records:
-                existing[record.failure_id] = record
+                prior = existing.get(record.failure_id)
+                if prior is None:
+                    last += 1
+                existing[record.failure_id] = replace(
+                    record, journal_order=prior.journal_order if prior else last
+                )
             merged = sorted(
                 existing.values(),
                 key=lambda record: (record.sequence, record.failure_id),

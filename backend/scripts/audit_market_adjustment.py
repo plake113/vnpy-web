@@ -1767,6 +1767,16 @@ def audit_market_adjustment(
     )
     other = report["inventory"]["other_parquet_files"]
 
+    for prefix, logic in (("d", daily_logic), ("1m", minute_logic)):
+        for layout in ("ts_major", "_delta"):
+            name = f"{prefix}/{layout}"
+            summary = layout_summaries[name]
+            if full_scan and layout_files[name].active and not summary["row_count_consistent"]:
+                logic["status"] = "unverifiable"
+                logic["logical_rows"] = None
+                if not logic.get("error"):
+                    logic["error"] = f"{name} 内容扫描失败或与文件行数不一致，见布局错误明细"
+
     logical_total: int | None
     if full_scan and isinstance(daily_logic.get("logical_rows"), int) and isinstance(
         minute_logic.get("logical_rows"), int
@@ -1780,6 +1790,8 @@ def audit_market_adjustment(
         "daily": daily_logic,
         "minute": minute_logic,
         "logical_rows_total": logical_total,
+        # 仅统计可读取的主布局物理行，避免将尚未去重的 delta 算入逻辑总数。
+        "known_main_rows": daily_logic["main_rows"] + minute_logic["main_rows"],
         "note": (
             "逻辑行情 = 主布局（ts_major）+ 未合并 delta 覆盖；"
             "1m/symbol_year 是可重建查询副本，被忽略的遗留 part、临时文件与"

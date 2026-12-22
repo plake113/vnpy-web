@@ -1117,6 +1117,8 @@ class MarketLedger:
         month = _month_key(record.recorded_at)
         line = (_canonical_json(payload) + "\n").encode("utf-8")
         record_path = self._record_path(month)
+        index_path = self._index_path(month)
+        index_size = index_path.stat().st_size if index_path.exists() else None
         # 写前记录偏移；异常时回滚到旧长度，避免半行被当成已提交记录。
         previous_size = record_path.stat().st_size if record_path.exists() else 0
         try:
@@ -1138,8 +1140,13 @@ class MarketLedger:
 
         # 提交点已过：索引更新失败不向上抛错，查询时可按记录重建。
         try:
-            index_path = self._index_path(month)
-            if not index_path.exists():
+            # 若在提交点与索引追加之间发生过重建，按记录重建，避免重复追加。
+            if (
+                index_size is None
+                or not index_path.exists()
+                or index_path.stat().st_size != index_size
+                or record_path.stat().st_size != previous_size + len(line)
+            ):
                 self.rebuild_index()
             else:
                 index_line = (

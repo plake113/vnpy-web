@@ -26,6 +26,7 @@ v3；全部数据逐文件核对、重建分钟分桶与 ``_meta`` 后，才原�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -557,6 +558,24 @@ def _verify_meta(source_root: Path, target_root: Path) -> None:
         raise MigrationError("目标结构说明缺少 ingest_batch_id 归属说明")
 
 
+def _retry_identity(root: Path, marker: dict[str, Any]) -> str:
+    """绑定任务和中断时的目录清单，拒绝重跑时挪动新增文件或外部链接。"""
+    digest = hashlib.sha256()
+    fields = ("state_version", "schema_version", "source_root", "target_root", "started_at")
+    digest.update(json.dumps([marker[key] for key in fields]).encode())
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or path.is_junction():
+            raise MigrationError(f"迁移目标包含外部链接：{path}")
+        if path == _marker_path(root):
+            continue
+        stat = path.stat()
+        entry = [path.relative_to(root).as_posix(), stat.st_dev, stat.st_ino]
+        if not path.is_dir():
+            entry.extend([stat.st_size, stat.st_mtime_ns])
+        digest.update(json.dumps(entry).encode())
+    return digest.hexdigest()
+
+
 def _clear_incomplete_target(target_root: Path) -> None:
     """隔离原目录，保留中断产物和未知文件，禁止递归删除。"""
     from uuid import uuid4
@@ -602,6 +621,8 @@ def migrate_market_attribution(
             for p in target_root.iterdir()
         ):
             raise MigrationError("目标包含未知文件，拒绝清理")
+        if saved.get("retry_identity") != _retry_identity(target_root, saved):
+            raise MigrationError("迁移任务身份或目录清单不符，拒绝移动未完成目标")
         _clear_incomplete_target(target_root)
     target_root.mkdir(parents=True, exist_ok=True)
     marker = _base_marker(source_root, target_root, "in_progress")
@@ -627,7 +648,8 @@ def migrate_market_attribution(
     except Exception:
         # 未完成目标保留 in_progress 标记，运行时拒绝；源目录从未被修改。
         current = _read_marker(target_root)
-        if current is None or current.get("status") != "complete":
+        if current == marker:
+            marker["retry_identity"] = _retry_identity(target_root, marker)
             marker["updated_at"] = _utc_now()
             _write_marker(target_root, marker)
         raise
