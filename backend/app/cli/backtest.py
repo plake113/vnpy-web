@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -83,6 +83,14 @@
 运行标识、行情快照与指标，失败保留可读原因且不留下半成品结果包；不修改样本内
 文件、单次运行未执行声明、排序或冻结内容。
 
+``experiment report`` 子命令只读关联一份冻结记录、其引用的样本内运行记录与结果包，
+以及所有引用该冻结记录的样本外验证尝试记录，并按样本内段与样本外段独立展示：
+列出各段实际区间、会话数、参数、运行标识、行情快照、指标原值与单位、短样本标记与
+无定义原因；区分未执行、失败、成功但零交易与有交易结果，尚无样本外尝试时明确标为
+未运行且不展示指标。报告不访问行情库、数据库或当前策略登记表，不执行策略，不计算
+跨区间同条件差值，不拼接连续资金曲线，也不判定策略优劣；来源缺失、重复、损坏或
+不一致时拒绝且不改写任何已有文件。
+
 用法::
 
     cd backend
@@ -141,6 +149,11 @@
         --experiment-root '<experiment_root>'
 
     python -m app.cli.backtest experiment run-out-of-sample \
+        --freeze-id '<freeze_id>' \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
+
+    python -m app.cli.backtest experiment report \
         --freeze-id '<freeze_id>' \
         --experiment-root '<experiment_root>' \
         --output-root '<output_root>'
@@ -212,6 +225,11 @@ from app.services.backtest import (
     MONTHLY_RETURNS_KEY,
     POSITION_FILENAME,
     POSITION_TIME_DETAILS_KEY,
+    REPORT_STATUS_COMPLETED_NO_TRADES,
+    REPORT_STATUS_COMPLETED_WITH_TRADES,
+    REPORT_STATUS_FAILED,
+    REPORT_STATUS_NOT_EXECUTED,
+    REPORT_STATUS_NOT_RUN,
     RUN_STATUS_COMPLETED,
     RUN_STATUS_FAILED,
     RUN_STATUS_NOT_EXECUTED,
@@ -225,9 +243,11 @@ from app.services.backtest import (
     ExecutionEventRecord,
     ExperimentConditions,
     ExperimentFreezeRecord,
+    ExperimentInterval,
     ExperimentOutOfSampleRunRecord,
     ExperimentRanking,
     ExperimentRecord,
+    ExperimentReport,
     ExperimentRunRecord,
     FieldComparison,
     InstrumentMetadata,
@@ -235,6 +255,9 @@ from app.services.backtest import (
     LoadedExperimentPreview,
     MetricsComparison,
     MetricSide,
+    ReportMetric,
+    ReportResult,
+    ReportShortSample,
     ResultView,
     RunInput,
     ShortSampleInfo,
@@ -250,6 +273,7 @@ from app.services.backtest import (
     find_experiment_freeze,
     find_experiment_preview,
     find_experiment_run,
+    load_experiment_report,
     load_instrument_metadata,
     load_result_view,
     parse_experiment_freeze_payload,
@@ -278,6 +302,7 @@ __all__ = [
     "experiment_freeze_command",
     "experiment_preview_command",
     "experiment_rank_command",
+    "experiment_report_command",
     "experiment_run_command",
     "experiment_run_out_of_sample_command",
     "experiment_show_freeze_command",
@@ -512,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
         "experiment",
         help=(
             "策略研究实验（执行前参数组合与区间预览、样本内批量执行、"
-            "指标排序、候选选择冻结与独立样本外回测）"
+            "指标排序、候选选择冻结、独立样本外回测与分段报告）"
         ),
     )
     experiment_subparsers = experiment.add_subparsers(
@@ -776,6 +801,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="行情库根目录（默认取 Settings.market_root）",
     )
+    report = experiment_subparsers.add_parser(
+        "report",
+        help=(
+            "只读关联样本内选择、冻结依据与全部样本外验证尝试，"
+            "独立分段展示区间、状态、指标与单位（不访问行情库或数据库）"
+        ),
+    )
+    report.add_argument(
+        "--freeze-id",
+        required=True,
+        help="已发布冻结记录的 32 位小写十六进制冻结标识",
+    )
+    report.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（只读发现冻结、样本内运行与样本外尝试记录）",
+    )
+    report.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（只读发现并校验已发布结果包）",
+    )
     return parser
 
 
@@ -808,6 +857,8 @@ async def _run(args: argparse.Namespace) -> int:
                 return experiment_show_freeze_command(args)
             if args.experiment_command == "run-out-of-sample":
                 return experiment_run_out_of_sample_command(args)
+            if args.experiment_command == "report":
+                return experiment_report_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -1892,6 +1943,211 @@ def experiment_run_out_of_sample_command(
     )
     if record.status == RUN_STATUS_FAILED:
         return 1
+    return 0
+
+
+_REPORT_STATUS_LABELS: dict[str, str] = {
+    REPORT_STATUS_COMPLETED_WITH_TRADES: "已完成（成功，有交易）",
+    REPORT_STATUS_COMPLETED_NO_TRADES: "已完成（成功，零交易）",
+    REPORT_STATUS_FAILED: "失败",
+    REPORT_STATUS_NOT_EXECUTED: "未执行（预览判定无效）",
+    REPORT_STATUS_NOT_RUN: "未运行（尚无样本外验证记录）",
+}
+
+
+def _format_report_metric(metric: ReportMetric) -> str:
+    if metric.value is None:
+        reason = metric.unavailable_reason or "未记录原因"
+        raw = f"null（{reason}）"
+    else:
+        raw = str(metric.value)
+    unit = metric.unit if metric.unit is not None else "未记录"
+    return f"{metric.name}={raw}；单位 {unit}"
+
+
+def _format_report_short_sample(short: ReportShortSample) -> str:
+    if not short.recorded:
+        return "未记录"
+    flag = "是" if short.is_short_sample else "否"
+    return (
+        f"{flag}（已过 {short.elapsed_days} 天，"
+        f"阈值 {short.threshold_days} 天；{short.reason}）"
+    )
+
+
+def _print_report_interval(interval: ExperimentInterval) -> None:
+    print(
+        f"  请求区间：{interval.start_date.isoformat()} → "
+        f"{interval.end_date.isoformat()}（Asia/Shanghai，端点包含）"
+    )
+    print(
+        "  实际区间："
+        f"{format_utc_datetime(interval.first_session)} → "
+        f"{format_utc_datetime(interval.last_session)}"
+    )
+    print(f"  会话数：{interval.session_count}")
+
+
+def _print_report_conditions(conditions: ExperimentConditions) -> None:
+    resolved = conditions.resolved_spec
+    spec = resolved.spec
+    print("固定运行条件：")
+    print(f"  标的：{conditions.instrument_key}")
+    print(
+        "  初始资金："
+        + canonical_decimal(
+            conditions.initial_capital, name="initial_capital"
+        )
+    )
+    print(f"  回看窗口 lookback_bars：{conditions.lookback_bars}")
+    print(
+        "  年化无风险利率："
+        + canonical_decimal(
+            conditions.risk_free_rate_annual,
+            name="risk_free_rate_annual",
+        )
+    )
+    print(
+        "  交易规格：price_tick="
+        + canonical_decimal(
+            spec.price_tick, name="instrument_spec.price_tick"
+        )
+        + f"（来源 {resolved.sources.price_tick.value}），min_trade_unit="
+        + str(spec.min_trade_unit)
+        + f"（来源 {resolved.sources.min_trade_unit.value}），slippage="
+        + canonical_decimal(
+            spec.slippage, name="instrument_spec.slippage"
+        )
+        + "，fee_per_unit="
+        + canonical_decimal(
+            spec.fee_per_unit, name="instrument_spec.fee_per_unit"
+        )
+    )
+    if conditions.currency is not None:
+        print(f"  币种：{conditions.currency}")
+    else:
+        print(
+            "  币种：null（原因："
+            f"{conditions.currency_unavailable_reason or '未提供'}）"
+        )
+    print(
+        f"  行情 schema 版本："
+        f"{conditions.to_payload()['market_data']['schema_version']}；"
+        "价格口径：无复权"
+    )
+
+
+def _print_report_result(result: ReportResult) -> None:
+    print(f"  运行标识：{result.run_id}")
+    print(f"  行情快照：{result.data_snapshot_id}")
+    print(f"  平仓交易数：{result.trade_count}")
+    print(f"  短样本标记：{_format_report_short_sample(result.short_sample)}")
+    print("  指标（原值）：")
+    for metric in result.metrics:
+        print(f"    {_format_report_metric(metric)}")
+    print(f"  目标指标：{_format_report_metric(result.target_metric)}")
+
+
+def _print_experiment_report(report: ExperimentReport) -> None:
+    """打印只读分段报告的稳定中文摘要。"""
+    print(
+        "样本内与样本外分段报告（只读实验记录与结果包；"
+        "未访问行情库、数据库或执行策略）"
+    )
+    print(f"冻结标识：{report.freeze_id}")
+    print(f"冻结创建时间：{format_utc_datetime(report.freeze_created_at)}")
+    print(f"策略：{report.strategy_id}（版本 {report.strategy_version}）")
+    print(
+        "冻结所选参数："
+        f"{_format_experiment_parameters(report.parameters)}"
+    )
+    print(f"选择依据：{report.selection_rationale}")
+    print(
+        f"目标指标：{report.target_metric}"
+        f"（单位 {report.target_metric_unit}）"
+    )
+    print(f"排序方向：{report.sort_direction}")
+    _print_report_conditions(report.conditions)
+
+    print("========== 样本内段（冻结选择来源） ==========")
+    in_sample = report.in_sample
+    print(
+        f"状态：{_REPORT_STATUS_LABELS[in_sample.result.status]}"
+    )
+    print(f"实验运行记录标识：{in_sample.experiment_run_id}")
+    print(f"预览实验标识：{in_sample.preview_experiment_id}")
+    print(f"创建时间：{format_utc_datetime(in_sample.created_at)}")
+    print(
+        f"参数：{_format_experiment_parameters(in_sample.parameters)}"
+    )
+    _print_report_interval(in_sample.interval)
+    print(
+        f"所选组合：序号 {in_sample.selected_ordinal}；"
+        f"第 {in_sample.selected_rank} 名"
+    )
+    _print_report_result(in_sample.result)
+    print("样本内运行组合状态（按预览顺序）：")
+    for combination in in_sample.combinations:
+        marker = "（冻结所选）" if combination.selected else ""
+        print(
+            f"  序号 {combination.ordinal}："
+            f"{_format_experiment_parameters(combination.parameters)} → "
+            f"{_REPORT_STATUS_LABELS[combination.status]}{marker}"
+        )
+        if combination.status in (
+            REPORT_STATUS_COMPLETED_WITH_TRADES,
+            REPORT_STATUS_COMPLETED_NO_TRADES,
+        ):
+            print(f"    运行标识：{combination.run_id}")
+            print(f"    行情快照：{combination.data_snapshot_id}")
+            print(f"    平仓交易数：{combination.trade_count}")
+        elif combination.status == REPORT_STATUS_FAILED:
+            print(f"    失败原因：{combination.failure_reason}")
+        else:
+            for issue in combination.issues:
+                print(f"    字段 {issue.field}：{issue.reason}")
+
+    print("========== 样本外验证段（冻结样本外区间） ==========")
+    out_of_sample = report.out_of_sample
+    print(
+        "冻结样本外参数："
+        f"{_format_experiment_parameters(report.parameters)}"
+    )
+    _print_report_interval(out_of_sample.interval)
+    if not out_of_sample.attempts:
+        print(
+            f"状态：{_REPORT_STATUS_LABELS[REPORT_STATUS_NOT_RUN]}"
+        )
+        print("结果：无（未运行，不展示指标）")
+        return
+    total = len(out_of_sample.attempts)
+    for index, attempt in enumerate(out_of_sample.attempts, start=1):
+        print(f"--- 样本外验证尝试 {index}/{total} ---")
+        print(f"样本外运行记录标识：{attempt.out_of_sample_run_id}")
+        print(f"创建时间：{format_utc_datetime(attempt.created_at)}")
+        print(f"状态：{_REPORT_STATUS_LABELS[attempt.status]}")
+        print(
+            f"参数：{_format_experiment_parameters(attempt.parameters)}"
+        )
+        _print_report_interval(attempt.interval)
+        if attempt.result is not None:
+            _print_report_result(attempt.result)
+        else:
+            print(
+                "失败原因："
+                f"{attempt.failure_reason or '未记录原因'}"
+            )
+            print("结果：无（失败尝试不展示指标）")
+
+
+def experiment_report_command(args: argparse.Namespace) -> int:
+    """执行 ``experiment report``：只读关联并发两段报告，不写文件。"""
+    report = load_experiment_report(
+        args.experiment_root,
+        args.freeze_id,
+        args.output_root,
+    )
+    _print_experiment_report(report)
     return 0
 
 

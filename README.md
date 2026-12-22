@@ -14,8 +14,9 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 `python -m app.cli.backtest experiment preview`、样本内批量执行
 `python -m app.cli.backtest experiment run`、样本内指标排序
 `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
-`python -m app.cli.backtest experiment freeze|show-freeze` 与独立样本外回测
-`python -m app.cli.backtest experiment run-out-of-sample`（独立实验根目录发布不可变预览、
+`python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
+`python -m app.cli.backtest experiment run-out-of-sample` 与只读分段报告
+`python -m app.cli.backtest experiment report`（独立实验根目录发布不可变预览、
 运行、冻结与样本外运行记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
 运行按预览顺序执行样本内有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；
 排序只读核对结果包行情快照 / 固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，
@@ -24,7 +25,11 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 快照、指标与排序方向，拒绝失败 / 未执行 / 无定义 / 非当前实验候选且不自动回退，不读取
 样本外价格、不覆盖原记录；独立样本外回测仅从有效冻结记录启动，禁止临时覆盖版本 / 参数 /
 条件，新建账户与观察窗口且只用样本外区间日线重新预热，复用归属校验与日线执行规则独立发布
-结果包并追加不可变样本外运行记录，不改写样本内文件 / 未执行声明 / 排序 / 冻结内容；单标的
+结果包并追加不可变样本外运行记录，不改写样本内文件 / 未执行声明 / 排序 / 冻结内容；
+分段报告按冻结标识只读关联样本内选择、冻结依据与全部样本外验证尝试，两段独立展示区间 /
+会话数 / 参数 / 运行标识 / 快照 / 指标与单位，区分未执行 / 失败 / 成功零交易 / 有交易并
+保留短样本、无定义原因与真实零值，不计算跨区间差值、不拼接资金曲线、不自动判定通过或淘汰，
+断开行情库与数据库仍可复盘且不改写原记录；单标的
 日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
@@ -53,11 +58,13 @@ P0 策略研究与回测对比验收见
   `python -m app.cli.backtest experiment preview`、样本内批量执行
   `python -m app.cli.backtest experiment run`、样本内指标排序
   `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
-  `python -m app.cli.backtest experiment freeze|show-freeze` 与独立样本外回测
-  `python -m app.cli.backtest experiment run-out-of-sample`（预览只核对配置与参考日历，
+  `python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
+  `python -m app.cli.backtest experiment run-out-of-sample` 与只读分段报告
+  `python -m app.cli.backtest experiment report`（预览只核对配置与参考日历，
   运行按预览顺序执行样本内有效组合并原子发布结果包与独立运行记录，排序只读核对快照 /
   固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回，样本外仅从有效
-  冻结记录启动并独立发布结果包与不可变样本外运行记录），以及只读结果查询
+  冻结记录启动并独立发布结果包与不可变样本外运行记录，分段报告只读关联两段记录并独立展示
+  指标与限制），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -90,7 +97,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -541,6 +548,12 @@ python -m app.cli.backtest experiment run-out-of-sample \
     --freeze-id '<experiment_freeze_id>' \
     --experiment-root '<experiment_root>' \
     --output-root '<output_root>'
+
+# 样本内与样本外分段报告：只读关联冻结依据、样本内选择与全部样本外验证尝试
+python -m app.cli.backtest experiment report \
+    --freeze-id '<experiment_freeze_id>' \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -686,6 +699,16 @@ python -m app.cli.backtest experiment run-out-of-sample \
   区间、目标指标 / 排序方向与成功运行标识 / 快照 / 指标或失败原因；失败不留半成品结果包，
   既有样本内预览、运行、冻结记录、结果包、排序及单次运行未执行声明均不改写，重复运行
   或只修改样本外价格只追加新记录与结果包。首次交付不提供实验 HTTP 接口。
+- `experiment report` 按已发布 `--freeze-id` 只读关联冻结依据、样本内选择与全部样本外验证
+  尝试，只扫描实验根与结果根、不访问行情库 / 数据库 / 当前策略声明、不执行策略、不发布新
+  实验记录，报告前后全部记录与结果包字节不变。先校验冻结、样本内运行 / 预览、排序与结果包
+  及所选候选一致，再逐次校验样本外记录与结果包的标识、策略 / 参数、固定条件、区间 / 会话、
+  快照与指标记录一致；未知、冲突、损坏或篡改来源拒绝并返回非零退出。输出把样本内段与
+  样本外段分开列出请求 / 实际区间、会话数、参数、运行标识、行情快照、指标原值与单位，区分
+  未执行、失败、成功但零交易与有交易，保留短样本标记、指标无定义原因与真实零值；样本外尚无
+  尝试时明确标为“未运行”且不展示指标，失败尝试不展示指标。两段不计算同条件差值、不拼接
+  连续资金曲线，也不自动判定策略通过或淘汰。设计决策见
+  [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
 
 ### 结果包与指标
 
@@ -916,8 +939,8 @@ npm run build          # 生产构建
   数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
-- 实验后续阶段：样本内与样本外分段报告、失败重试与历史保留（已交付预览、样本内批量执行、
-  样本内排序、显式选择冻结与独立样本外回测，见上方“回测 V2”小节）；
+- 实验后续阶段：失败重试与历史保留（已交付预览、样本内批量执行、样本内排序、
+  显式选择冻结、独立样本外回测与只读分段报告，见上方“回测 V2”小节）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
