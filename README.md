@@ -61,7 +61,7 @@ vnpy/                            # 仓库根目录
 │   │   │       ├── router.py
 │   │   │       └── endpoints/   # health.py、items.py、market.py、trading.py
 │   │   ├── core/                # config / database / logging / exceptions / events（异步事件总线）
-│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators/strategy/environment/backtest/stop_loss/smoke_strategy）
+│   │   ├── domain/              # 纯领域层（enums/base/market/contracts/symbols/orders/trades/positions/accounts/quotes/offset_converter/pricing/bar_generator/indicators/strategy/environment/backtest/stop_loss/smoke_strategy/dual_ma_strategy/strategy_registry/strategy_catalog）
 │   │   ├── integrations/        # 网关 / 数据源异步端口（gateway.py、datafeed.py）
 │   │   ├── middleware/          # request_context.py
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
@@ -455,8 +455,10 @@ python -m app.cli.backtest strategies
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
   最小滚动观察窗口、参数声明（参数名、类型、必填性、取值范围）与关联约束；不执行策略、
-  不访问数据库或行情库、不产生任何结果文件。当前登记 `smoke-long` 版本 `1`，明确标注
-  “链路验证”且专属参数为空。只允许显式登记的本地策略，用户不能指定任意模块路径或提交代码。
+  不访问数据库或行情库、不产生任何结果文件。当前登记 `dual-ma-long` 版本 `1`（双均线
+  多头研究示例：必填整数参数 `fast_period` / `slow_period`，约束快周期严格小于慢周期，
+  所需最小滚动观察窗口为 `slow_period + 1`）与 `smoke-long` 版本 `1`（明确标注“链路验证”
+  且专属参数为空）。只允许显式登记的本地策略，用户不能指定任意模块路径或提交代码。
 - `run` 从本地显式策略登记表解析策略实例、标识与版本。用 `--strategy-id` 与
   `--strategy-version` 同时指定已登记策略（如 `smoke-long` / `1`），并用可重复的
   `--strategy-param NAME=VALUE` 传策略专属参数；两项完全省略且未给参数时继续运行默认
@@ -469,9 +471,9 @@ python -m app.cli.backtest strategies
   窗口、日期、策略身份与风险常量等环境运行条件字段为保留名，不能声明为策略专属参数
   或通过策略参数覆盖；合法参数按实际值传给策略并记入 v3 结果包
   `manifest.strategy.parameters`，仅改变参数值不提升策略版本。
-- 策略描述符声明的 `minimum_lookback_bars` 是策略要求的最小滚动观察窗口；
-  `--lookback-bars` 小于它是配置错误（读行情前失败并说明），不等于运行初期可见数据
-  不足时的正常预热等待。
+- 策略描述符声明的 `minimum_lookback_bars` 是策略要求的最小滚动观察窗口；声明参数相关
+  最小窗口的策略（如 `dual-ma-long`）按已校验参数计算最终窗口。`--lookback-bars` 小于
+  它是配置错误（读行情前失败并说明），不等于运行初期可见数据不足时的正常预热等待。
 - `smoke-long` 只用于产生成交验证链路，**不是可盈利策略**；平台不预选代码、区间或参数。
 - 上面命令中的占位符不是示例标的或推荐参数：标的、区间、初始资金、`lookback-bars`、
   无风险年利率（可显式填 `0`）、最小交易单位、滑点、每单位费用与输出根目录都由维护者运行时

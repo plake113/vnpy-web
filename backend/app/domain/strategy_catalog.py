@@ -1,4 +1,4 @@
-"""内置策略的显式登记清单（issue #72、#73）。
+"""内置策略的显式登记清单（issue #72、#73、#76）。
 
 新增内置策略必须把描述符与其显式实例构建器加入 ``_BUILTIN_STRATEGY_FACTORIES``；
 这里不做模块扫描、按名称反射或动态导入。每次调用
@@ -8,6 +8,10 @@
 
 from __future__ import annotations
 
+from app.domain.dual_ma_strategy import (
+    DUAL_MA_LONG_DESCRIPTOR,
+    DualMALongStrategy,
+)
 from app.domain.smoke_strategy import (
     SMOKE_LONG_DESCRIPTOR,
     SMOKE_LONG_STRATEGY_ID,
@@ -38,10 +42,32 @@ def _build_smoke_long(context: StrategyBuildContext) -> Policy:
     return SmokeLongStrategy(context.instrument_key, context.price_tick)
 
 
+def _build_dual_ma_long(context: StrategyBuildContext) -> Policy:
+    fast_period = context.parameters.get("fast_period")
+    slow_period = context.parameters.get("slow_period")
+    if (
+        isinstance(fast_period, bool)
+        or not isinstance(fast_period, int)
+        or isinstance(slow_period, bool)
+        or not isinstance(slow_period, int)
+    ):
+        raise ValueError(
+            "双均线策略需要整数参数 fast_period 与 slow_period："
+            f"{dict(context.parameters)!r}"
+        )
+    return DualMALongStrategy(
+        instrument_key=context.instrument_key,
+        price_tick=context.price_tick,
+        fast_period=fast_period,
+        slow_period=slow_period,
+    )
+
+
 #: 内置策略描述符与其显式实例构建器（按标识、版本唯一）。
 _BUILTIN_STRATEGY_FACTORIES: tuple[
     tuple[StrategyDescriptor, StrategyFactory], ...
 ] = (
+    (DUAL_MA_LONG_DESCRIPTOR, _build_dual_ma_long),
     (SMOKE_LONG_DESCRIPTOR, _build_smoke_long),
 )
 

@@ -2,8 +2,9 @@
 
 验证离线查询的可观察行为：
 
-- ``python -m app.cli.backtest strategies`` 打印本地显式登记的 smoke-long 版本 1，
-  标注链路验证、适用周期、最小滚动观察窗口、空专属参数与空关联约束；
+- ``python -m app.cli.backtest strategies`` 打印本地显式登记的双均线多头与
+  smoke-long 版本 1，smoke-long 标注链路验证、适用周期、最小滚动观察窗口、
+  空专属参数与空关联约束；
 - 查询不读取配置、不连接数据库或行情库，不创建回测结果或任何文件；
 - 列表按标识、版本稳定排序，并展示参数名、类型、必填性、取值范围与关联约束；
 - 命令不接受任意模块路径、模块参数或代码输入。
@@ -44,7 +45,12 @@ def test_strategies_lists_smoke_long_without_settings_database_or_market(
 
     assert exit_code == 0
     output = capsys.readouterr().out
-    assert "已登记策略：1 个" in output
+    assert "已登记策略：2 个" in output
+    assert "策略：dual-ma-long（版本 1）" in output
+    assert "参数：" in output
+    assert "fast_period" in output
+    assert "slow_period" in output
+    assert "fast_lt_slow" in output
     assert "策略：smoke-long（版本 1）" in output
     assert "用途：链路验证" in output
     assert "适用周期：d（日线）" in output

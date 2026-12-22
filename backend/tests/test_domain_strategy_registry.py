@@ -6,7 +6,8 @@
   必填性 / 取值范围与关联约束，并拒绝非法声明；
 - 注册表只包含显式登记项，按标识、版本稳定排序，同标识允许版本并存，重复登记
   同一标识与版本明确失败；
-- 内置登记表只有 smoke-long 版本 1，标注链路验证且无专属参数与关联约束；
+- 内置登记表显式登记双均线多头与 smoke-long 版本 1，smoke-long 标注链路验证且
+  无专属参数与关联约束；
 - 未登记策略不可见，注册表不执行模块扫描或动态导入。
 """
 
@@ -16,6 +17,11 @@ from decimal import Decimal
 
 import pytest
 
+from app.domain.dual_ma_strategy import (
+    DUAL_MA_LONG_DESCRIPTOR,
+    DUAL_MA_LONG_STRATEGY_ID,
+    DUAL_MA_LONG_STRATEGY_VERSION,
+)
 from app.domain.enums import Interval
 from app.domain.smoke_strategy import (
     SMOKE_LONG_DESCRIPTOR,
@@ -351,8 +357,11 @@ def test_builtin_registry_lists_smoke_long_as_link_check_with_no_parameters() ->
     registry = builtin_strategy_registry()
     descriptors = registry.descriptors()
 
-    assert len(descriptors) == 1
-    descriptor = descriptors[0]
+    assert len(descriptors) == 2
+    dual_ma, descriptor = descriptors
+    assert dual_ma is DUAL_MA_LONG_DESCRIPTOR
+    assert dual_ma.strategy_id == DUAL_MA_LONG_STRATEGY_ID == "dual-ma-long"
+    assert dual_ma.version == DUAL_MA_LONG_STRATEGY_VERSION == "1"
     assert descriptor is SMOKE_LONG_DESCRIPTOR
     assert descriptor.strategy_id == SMOKE_LONG_STRATEGY_ID == "smoke-long"
     assert descriptor.version == SMOKE_LONG_STRATEGY_VERSION == "1"
@@ -361,7 +370,10 @@ def test_builtin_registry_lists_smoke_long_as_link_check_with_no_parameters() ->
     assert descriptor.minimum_lookback_bars == 1
     assert descriptor.parameters == ()
     assert descriptor.constraints == ()
-    assert BUILTIN_STRATEGY_DESCRIPTORS == (SMOKE_LONG_DESCRIPTOR,)
+    assert BUILTIN_STRATEGY_DESCRIPTORS == (
+        DUAL_MA_LONG_DESCRIPTOR,
+        SMOKE_LONG_DESCRIPTOR,
+    )
 
 
 def test_builtin_registry_is_explicit_and_fresh_per_call() -> None:
@@ -371,8 +383,8 @@ def test_builtin_registry_is_explicit_and_fresh_per_call() -> None:
     assert first is not second
     with pytest.raises(ValueError, match="重复登记策略"):
         first.register(SMOKE_LONG_DESCRIPTOR)
-    assert len(first) == 1
-    assert len(second) == 1
+    assert len(first) == 2
+    assert len(second) == 2
 
 
 def test_smoke_descriptor_identity_matches_strategy_constants() -> None:

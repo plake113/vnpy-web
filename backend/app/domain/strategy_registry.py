@@ -35,6 +35,7 @@ __all__ = [
     "StrategyConstraint",
     "StrategyDescriptor",
     "StrategyFactory",
+    "LookbackResolver",
     "StrategyParameterSpec",
     "StrategyParameterType",
     "StrategyRegistry",
@@ -156,6 +157,9 @@ class StrategyParameterSpec:
 #: 关联约束的纯校验函数：输入已通过类型与范围校验的参数映射，返回是否满足约束。
 ConstraintCheck = Callable[[Mapping[str, int | Decimal]], bool]
 
+#: 按已校验策略参数计算最小滚动观察窗口的回调；用于依赖参数的最小窗口声明。
+LookbackResolver = Callable[[Mapping[str, int | Decimal]], int]
+
 
 @dataclass(frozen=True, slots=True)
 class StrategyConstraint:
@@ -200,6 +204,8 @@ class StrategyDescriptor:
     :param minimum_lookback_bars: 策略要求的最小滚动观察窗口（正整数）
     :param parameters: 专属参数声明；无专属参数时为空元组
     :param constraints: 跨参数关联约束声明；无约束时为空元组
+    :param minimum_lookback_bars_resolver: 可选参数相关最小窗口计算函数；
+        声明后最终最小窗口取静态下限与该函数结果的较大值
     """
 
     strategy_id: str
@@ -209,6 +215,7 @@ class StrategyDescriptor:
     minimum_lookback_bars: int
     parameters: tuple[StrategyParameterSpec, ...] = ()
     constraints: tuple[StrategyConstraint, ...] = ()
+    minimum_lookback_bars_resolver: LookbackResolver | None = None
 
     def __post_init__(self) -> None:
         _require_identifier(self.strategy_id, "策略标识", _STRATEGY_ID_PATTERN)
@@ -272,6 +279,15 @@ class StrategyDescriptor:
                     f"引用了未声明参数：{', '.join(unknown)}"
                 )
 
+        if (
+            self.minimum_lookback_bars_resolver is not None
+            and not callable(self.minimum_lookback_bars_resolver)
+        ):
+            raise ValueError(
+                f"策略 {self.strategy_id} 的最小滚动观察窗口计算函数必须可调用："
+                f"{self.minimum_lookback_bars_resolver!r}"
+            )
+
         object.__setattr__(self, "parameters", parameters)
         object.__setattr__(self, "constraints", constraints)
 
@@ -279,6 +295,39 @@ class StrategyDescriptor:
     def key(self) -> tuple[str, str]:
         """登记唯一键 ``(strategy_id, version)``。"""
         return (self.strategy_id, self.version)
+
+    def minimum_lookback_bars_for(
+        self,
+        parameters: Mapping[str, int | Decimal] | None = None,
+    ) -> int:
+        """计算策略要求的最小滚动观察窗口。
+
+        静态 ``minimum_lookback_bars`` 始终是最低下限；声明了参数相关计算函数时，
+        需传入已校验的策略参数并把结果与下限取较大值。
+        """
+        if self.minimum_lookback_bars_resolver is None:
+            return self.minimum_lookback_bars
+        if parameters is None:
+            raise ValueError(
+                f"策略 {self.strategy_id} 版本 {self.version} 的最小滚动观察窗口"
+                f"依赖策略参数：必须先校验并传入参数，不能只按静态下限判断"
+            )
+        validated = validate_strategy_parameters(self, parameters)
+        try:
+            resolved = self.minimum_lookback_bars_resolver(
+                MappingProxyType(validated)
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(
+                f"策略 {self.strategy_id} 版本 {self.version} "
+                f"无法根据当前参数计算最小滚动观察窗口：{exc}"
+            ) from exc
+        if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved <= 0:
+            raise ValueError(
+                f"策略 {self.strategy_id} 版本 {self.version} "
+                f"的最小滚动观察窗口计算函数必须返回正整数：{resolved!r}"
+            )
+        return max(self.minimum_lookback_bars, resolved)
 
 
 def _validate_parameter_value(
@@ -398,10 +447,13 @@ def validate_strategy_parameters(
 def validate_strategy_lookback_bars(
     descriptor: StrategyDescriptor,
     lookback_bars: object,
+    *,
+    parameters: Mapping[str, int | Decimal] | None = None,
 ) -> int:
     """校验运行回看窗口满足策略要求的最小滚动观察窗口。
 
     窗口过小是配置错误，明确区别于运行初期可见数据不足时的正常预热等待。
+    策略声明参数相关最小窗口时，调用方需传入已校验的参数映射。
     """
     if not isinstance(descriptor, StrategyDescriptor):
         raise ValueError(f"descriptor 必须是 StrategyDescriptor：{descriptor!r}")
@@ -411,7 +463,7 @@ def validate_strategy_lookback_bars(
         or lookback_bars <= 0
     ):
         raise ValueError(f"lookback_bars 必须是正整数：{lookback_bars!r}")
-    minimum = descriptor.minimum_lookback_bars
+    minimum = descriptor.minimum_lookback_bars_for(parameters)
     if lookback_bars < minimum:
         raise ValueError(
             f"lookback_bars={lookback_bars} 小于策略 {descriptor.strategy_id} "

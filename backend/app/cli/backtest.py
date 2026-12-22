@@ -350,7 +350,14 @@ def _format_strategy_descriptor(descriptor: StrategyDescriptor) -> list[str]:
             f"  适用周期：{descriptor.interval.value}"
             f"（{_INTERVAL_LABELS[descriptor.interval]}）"
         ),
-        f"  最小滚动观察窗口：{descriptor.minimum_lookback_bars} 根",
+        (
+            f"  最小滚动观察窗口：{descriptor.minimum_lookback_bars} 根"
+            + (
+                "（下限；实际按策略参数计算）"
+                if descriptor.minimum_lookback_bars_resolver is not None
+                else ""
+            )
+        ),
     ]
     if descriptor.parameters:
         lines.append("  参数：")
@@ -482,11 +489,13 @@ def _select_strategy(
             f"{selection.descriptor.interval.value}，当前日线运行仅支持 "
             f"{Interval.DAILY.value}"
         )
-    validate_strategy_lookback_bars(
-        selection.descriptor, getattr(args, "lookback_bars", None)
-    )
     parameters = _convert_strategy_parameters(
         selection.descriptor, assignments
+    )
+    validate_strategy_lookback_bars(
+        selection.descriptor,
+        getattr(args, "lookback_bars", None),
+        parameters=parameters,
     )
     return selection, parameters
 
