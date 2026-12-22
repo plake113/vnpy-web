@@ -157,6 +157,7 @@ class HistoryIngestService:
             entry_point=entry_point,
             request_start=request.start,
             request_end=request.end,
+            input_rows=result.input_rows,
         )
         try:
             written = await asyncio.to_thread(

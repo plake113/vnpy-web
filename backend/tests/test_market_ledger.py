@@ -384,7 +384,8 @@ def test_index_rebuilds_when_deleted_or_truncated(tmp_path: Path) -> None:
         first.batch_id,
         second.batch_id,
     }
-    assert index_path.is_file()
+    assert not index_path.exists()
+    assert ledger.rebuild_index() == 2
 
     # 索引尾行截断（异常尾行）→ 自动从记录分段重建完整索引
     index_path.write_bytes(index_path.read_bytes()[:-20])
@@ -392,7 +393,8 @@ def test_index_rebuilds_when_deleted_or_truncated(tmp_path: Path) -> None:
         first.batch_id,
         second.batch_id,
     }
-    assert index_path.read_bytes().endswith(b"\n")
+    assert not index_path.read_bytes().endswith(b"\n")
+    assert ledger.rebuild_index() == 2
 
     # 索引尾部完整但漏了最后一条（模拟提交点后崩溃）→ 需发现落后并重建
     lines = index_path.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -433,13 +435,13 @@ def test_tampered_record_or_index_is_rejected(tmp_path: Path) -> None:
     index_path = ledger_dir / "index-2024-01.jsonl"
 
     # 1) 篡改记录字段但不改摘要
-    original_record = record_path.read_text(encoding="utf-8")
+    original_record = record_path.read_bytes()
     payload = json.loads(original_record)
     payload["source"] = "CSV"
     record_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     with pytest.raises(LedgerIntegrityError, match="证据摘要"):
         ledger.lookup([record.batch_id])
-    record_path.write_text(original_record, encoding="utf-8")
+    record_path.write_bytes(original_record)
 
     # 2) 篡改记录中的 evidence_parameters 但不改摘要
     payload = json.loads(original_record)
@@ -447,16 +449,16 @@ def test_tampered_record_or_index_is_rejected(tmp_path: Path) -> None:
     record_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     with pytest.raises(LedgerIntegrityError, match="证据摘要"):
         ledger.lookup([record.batch_id])
-    record_path.write_text(original_record, encoding="utf-8")
+    record_path.write_bytes(original_record)
 
     # 3) 篡改索引里的摘要
-    original_index = index_path.read_text(encoding="utf-8")
+    original_index = index_path.read_bytes()
     entry = json.loads(original_index)
     entry["content_digest"] = "sha256:" + "0" * 64
     index_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
     with pytest.raises(LedgerIntegrityError, match="内容摘要"):
         ledger.lookup([record.batch_id])
-    index_path.write_text(original_index, encoding="utf-8")
+    index_path.write_bytes(original_index)
 
     # 4) 篡改非末尾索引偏移导致越界（末尾偏移不一致会被视为索引落后并重建）
     make_record(tmp_path, source="TEST")

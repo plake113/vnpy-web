@@ -226,24 +226,30 @@ def _normalize_evidence_payload(
     ):
         raise ValueError(f"拒绝写入：未知证据类型 {kind.value!r}")
 
+    found_proof = False
+    for key in _ADJUSTMENT_KEYS:
+        if key not in normalized_params:
+            continue
+        value = normalized_params[key]
+        if value is None and key in {"adj", "adjust"}:
+            found_proof = True
+            continue
+        if (
+            isinstance(value, str)
+            and value.strip().lower() in _NO_ADJUSTMENT_TOKENS
+        ):
+            found_proof = True
+            continue
+        raise ValueError(
+            f"拒绝写入：数据源参数 {key}={value!r} 不表示无复权或与证据冲突"
+        )
     if kind is AdjustmentEvidenceType.PROVIDER_PARAMETER:
-        found_proof = False
-        for key in _ADJUSTMENT_KEYS:
-            if key not in normalized_params:
-                continue
-            value = normalized_params[key]
-            if value is None and key in {"adj", "adjust"}:
-                found_proof = True
-                continue
+        for key in _CLAIM_KEYS:
             if (
-                isinstance(value, str)
-                and value.strip().lower() in _NO_ADJUSTMENT_TOKENS
+                key in normalized_params
+                and str(normalized_params[key]).strip().lower() not in _NO_ADJUSTMENT_TOKENS
             ):
-                found_proof = True
-                continue
-            raise ValueError(
-                f"拒绝写入：数据源参数 {key}={value!r} 不表示无复权或与证据冲突"
-            )
+                raise ValueError(f"拒绝写入：声明 {key} 与无复权参数冲突")
         if not found_proof:
             raise ValueError(
                 "拒绝写入：provider_parameter 证据缺少实际无复权参数"
@@ -316,6 +322,7 @@ class IngestAttribution:
     entry_point: str
     request_start: datetime
     request_end: datetime | None
+    input_rows: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -402,6 +409,7 @@ class IngestBatchRecord:
     evidence_digest: str
     content_digest: str
     record_version: int = LEDGER_RECORD_VERSION
+    daily_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -412,6 +420,7 @@ class IngestBatchRecord:
 
     def to_payload(self) -> dict[str, object]:
         return {
+            **({"daily_keys": list(self.daily_keys)} if self.daily_keys else {}),
             "record_version": self.record_version,
             "batch_id": self.batch_id,
             "source": self.source,
@@ -445,6 +454,7 @@ def make_batch_record(
     written_rows: int,
     recorded_at: datetime | None = None,
     batch_id: str | None = None,
+    daily_keys: tuple[str, ...] = (),
 ) -> IngestBatchRecord:
     """构造带规范化证据摘要与记录内容摘要的批次记录。"""
     normalized = validate_attribution(attribution)
@@ -453,6 +463,17 @@ def make_batch_record(
     parse_instrument_key(instrument_key)
     actual_start_utc = _utc(_require_aware(actual_start, "actual_start"))
     actual_end_utc = _utc(_require_aware(actual_end, "actual_end"))
+    start = _utc(attribution.request_start)
+    end = _utc(attribution.request_end) if attribution.request_end else None
+    if interval == Interval.DAILY:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        outside = actual_start_utc.astimezone(tz).date() < start.astimezone(tz).date() or (
+            end is not None and actual_end_utc.astimezone(tz).date() > end.astimezone(tz).date())
+    else:
+        outside = actual_start_utc < start or (end is not None and actual_end_utc > end)
+    if outside:
+        raise ValueError("实际行情时间超出请求区间")
     if actual_start_utc > actual_end_utc:
         raise ValueError("actual_start 不能晚于 actual_end")
     for name, value in (("input_rows", input_rows), ("written_rows", written_rows)):
@@ -500,6 +521,8 @@ def make_batch_record(
         "recorded_at": _iso(recorded),
         "evidence_digest": evidence_digest,
     }
+    if daily_keys:
+        payload["daily_keys"] = list(daily_keys)
     digest = _content_digest(payload)
     return IngestBatchRecord(
         batch_id=bid,
@@ -521,6 +544,7 @@ def make_batch_record(
         recorded_at=recorded,
         evidence_digest=evidence_digest,
         content_digest=digest,
+        daily_keys=daily_keys,
     )
 
 
@@ -636,6 +660,14 @@ def _payload_to_record(payload: object, *, context: str) -> IngestBatchRecord:
         "recorded_at": _iso(recorded_at),
         "evidence_digest": expected_evidence_digest,
     }
+    keys = payload.get("daily_keys", [])
+    if "daily_keys" in payload:
+        if (interval != Interval.DAILY.value or not isinstance(keys, list)
+            or len(keys) != written_rows or not all(isinstance(k, str) for k in keys)
+            or sorted(set(keys)) != keys or keys[0] != actual_start.isoformat()
+            or keys[-1] != actual_end.isoformat()):
+            raise LedgerIntegrityError(f"{context} 日线键集合与记录不一致")
+        canonical_payload["daily_keys"] = keys
     expected_content_digest = _content_digest(canonical_payload)
     if payload["content_digest"] != expected_content_digest:
         raise LedgerIntegrityError(f"{context} 记录内容摘要不匹配")
@@ -663,6 +695,7 @@ def _payload_to_record(payload: object, *, context: str) -> IngestBatchRecord:
         recorded_at=recorded_at,
         evidence_digest=expected_evidence_digest,
         content_digest=expected_content_digest,
+        daily_keys=tuple(keys),
     )
 
 
@@ -875,7 +908,7 @@ class MarketLedger:
             total += len(entries)
         return total
 
-    def _load_index_entries(self) -> dict[str, dict[str, object]]:
+    def _load_index_entries(self, *, repair: bool = False) -> dict[str, dict[str, object]]:
         """读取全部索引；缺失或尾部异常的索引月份从记录重建。"""
         entries: dict[str, dict[str, object]] = {}
         record_months = self._record_months()
@@ -921,12 +954,12 @@ class MarketLedger:
                             needs_rebuild = True
             if needs_rebuild:
                 rebuilt, _ = self._build_month_index(month)
-                self._write_month_index(month, rebuilt)
-                data = index_path.read_bytes()
-                lines, _ = self._read_complete_lines(data)
-            for offset, _length, raw in lines:
+                # 只有持写锁的追加方可以持久化修复，读者只补齐内存视图。
+                if repair:
+                    self._write_month_index(month, rebuilt)
+                parsed = list(enumerate(rebuilt))
+            for offset, payload in parsed:
                 context = f"{index_path.name}@{offset}"
-                payload = self._parse_index_payload(raw, context=context)
                 batch_id = str(payload["batch_id"])
                 if batch_id in entries:
                     raise LedgerIntegrityError(
@@ -1078,7 +1111,7 @@ class MarketLedger:
 
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
         self.repair_tails()
-        existing = self._load_index_entries()
+        existing = self._load_index_entries(repair=True)
         if record.batch_id in existing:
             raise LedgerIntegrityError(f"批次 ID 已存在，禁止覆盖：{record.batch_id}")
         month = _month_key(record.recorded_at)
@@ -1260,11 +1293,7 @@ def read_pending_transaction(market_root: str | Path) -> PendingTransaction | No
 def clear_pending_transaction(
     market_root: str | Path, batch_id: str | None = None
 ) -> None:
-    """删除未决事务日志与备份目录；先删备份再删 pending，失败可重入。
-
-    顺序很重要：若清理中途崩溃，pending 仍保留，恢复流程能在完整备份的帮助下重试；
-    先删 pending 会让残余备份失去归属，也可能在回滚未完成时误以为恢复结束。
-    """
+    """数据恢复或提交完成后先持久移除 pending，再回收不再需要的备份。"""
     root = Path(market_root)
     txn_dir = _txn_dir(root)
     pending = _pending_path(root)
@@ -1274,13 +1303,15 @@ def clear_pending_transaction(
         except PendingTransactionError:
             current = None
         batch_id = current.batch.batch_id if current is not None else None
+    pending.unlink(missing_ok=True)
+    if txn_dir.is_dir():
+        _fsync_directory(txn_dir)
     backups_dir = txn_dir / "backups"
     if backups_dir.is_dir():
         if batch_id is not None:
             shutil.rmtree(backups_dir / batch_id, ignore_errors=True)
         if backups_dir.is_dir() and not any(backups_dir.iterdir()):
             backups_dir.rmdir()
-    pending.unlink(missing_ok=True)
     if txn_dir.is_dir() and not any(txn_dir.iterdir()):
         with suppress(OSError):
             txn_dir.rmdir()
@@ -1333,7 +1364,7 @@ def recover_pending_transaction(market_root: str | Path) -> str | None:
             raise PendingTransactionError(
                 f"未决事务 {pending.batch.batch_id} 与已提交账本记录摘要不一致"
             )
-        # 已提交结果必须保留；清理失败可下次重试，pending 最后删除。
+        # 已提交结果必须保留，先清理临时文件再移除 pending。
         for target in pending.targets:
             _safe_relative(root, target.temp, "temp").unlink(missing_ok=True)
         clear_pending_transaction(root, pending.batch.batch_id)
@@ -1365,12 +1396,13 @@ def recover_pending_transaction(market_root: str | Path) -> str | None:
                 # 宁可牺牲恢复动作的原子性，也不能让未提交内容继续生效。
                 try:
                     shutil.copyfile(backup_path, target_path)
-                    with open(target_path, "rb") as handle:
+                    with open(target_path, "r+b") as handle:
                         os.fsync(handle.fileno())
                 finally:
                     restore_tmp.unlink(missing_ok=True)
         else:
             target_path.unlink(missing_ok=True)
+        _fsync_directory(target_path.parent)
         temp_path.unlink(missing_ok=True)
     clear_pending_transaction(root, pending.batch.batch_id)
     return "rolled_back"

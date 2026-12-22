@@ -463,9 +463,7 @@ def _rebuild_symbol_layout(target_root: Path) -> dict[str, int]:
     if not months:
         return {"months": 0, "years": 0}
     stage = target_root / "_migration_symbol_stage"
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True)
+    stage.mkdir(parents=True, exist_ok=False)
     years = sorted({month.split("-", 1)[0] for month in months})
     try:
         for month in months:
@@ -560,12 +558,9 @@ def _verify_meta(source_root: Path, target_root: Path) -> None:
 
 
 def _clear_incomplete_target(target_root: Path) -> None:
-    """清理带 in_progress 标记的目标内容，准备从源重做（目标独立目录）。"""
-    for entry in list(target_root.iterdir()):
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
+    """隔离原目录，保留中断产物和未知文件，禁止递归删除。"""
+    from uuid import uuid4
+    target_root.rename(target_root.with_name(f"{target_root.name}.incomplete-{uuid4().hex}"))
 
 
 def _base_marker(source_root: Path, target_root: Path, status: str) -> dict[str, Any]:
@@ -594,6 +589,19 @@ def migrate_market_attribution(
         verified = verify_migration(source_root, target_root)
         return {"status": "already_complete", **verified}
     if target_root.exists() and state == "in_progress":
+        saved = _read_marker(target_root)
+        expected = _base_marker(source_root, target_root, "in_progress")
+        if (
+            not saved
+            or any(saved.get(k) != v for k, v in expected.items() if k != "updated_at")
+            or not saved.get("started_at")
+        ):
+            raise MigrationError("未完成迁移的路径或版本不匹配，拒绝清理")
+        if any(
+            p.name not in {"1m", "d", "_meta", "_migration_symbol_stage"} or p.is_symlink()
+            for p in target_root.iterdir()
+        ):
+            raise MigrationError("目标包含未知文件，拒绝清理")
         _clear_incomplete_target(target_root)
     target_root.mkdir(parents=True, exist_ok=True)
     marker = _base_marker(source_root, target_root, "in_progress")

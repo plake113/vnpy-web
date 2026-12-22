@@ -175,7 +175,7 @@ async def test_rows_without_open_are_dropped(monkeypatch: pytest.MonkeyPatch) ->
                 },
                 {
                     "trade_time": "2026-11-17 09:32:00",
-                    "open": 3500,
+                    "open": 1,
                     "high": 1,
                     "low": 1,
                     "close": 1,
@@ -201,7 +201,7 @@ async def test_pagination_walks_back_from_oldest_row(monkeypatch: pytest.MonkeyP
         {"trade_time": "2026-11-17 09:31:00", "open": 1, "high": 1, "low": 1, "close": 1},
     ]
     page_two = [
-        {"trade_time": "2026-11-17 09:15:00", "open": 0, "high": 0, "low": 0, "close": 0},
+        {"trade_time": "2026-11-17 09:15:00", "open": 3, "high": 3, "low": 3, "close": 3},
     ]
     calls = install_fake_tushare(monkeypatch, [page_one, page_two])
 

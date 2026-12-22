@@ -61,6 +61,7 @@ from app.crud.trading import (
     get_position,
     get_quote,
     get_trade,
+    insert_missing_event,
     save_accounts,
     save_contracts,
     save_orders,
@@ -595,6 +596,7 @@ class PersistenceService:
         self._queue: asyncio.Queue[_QueueItem] = asyncio.Queue(maxsize=_QUEUE_SIZE)
         self._worker: asyncio.Task[None] | None = None
         self._stopped = False
+        self._drain_task: asyncio.Task[None] | None = None
         self._next_sequence = 0
         self._unresolved: dict[str, PersistenceFailure] = {}
 
@@ -804,12 +806,18 @@ class PersistenceService:
             error=error,
         )
 
-    async def _attempt_write(self, items: Sequence[_QueueItem]) -> None:
+    async def _attempt_write(
+        self, items: Sequence[_QueueItem], *, insert_only: bool = False
+    ) -> None:
         """用独立会话尝试写入一批事件；异常包装为带阶段的 ``_WriteAttemptError``。"""
         try:
             async with self._session_factory() as session:
                 try:
-                    await self._write_session(session, items)
+                    if insert_only:
+                        for item in items:
+                            insert_missing_event(session, item.data)
+                    else:
+                        await self._write_session(session, items)
                 except Exception as exc:
                     with contextlib.suppress(Exception):
                         await session.rollback()
@@ -1067,7 +1075,7 @@ class PersistenceService:
         - 成交按 ``trade_key`` 去重：库中已存在即确认成功；
         - 快照：库中不存在则写入；已存在且相同视为已生效；已存在但不同时，
           无法证明失败记录比库内状态更新，留待人工核对，禁止盲目覆盖；
-        - 本轮已按顺序写入的同键更早记录允许被更高顺序的记录覆盖；
+        - 同键冲突的快照全部留待人工核对；
         - 提交结果未知的记录先读回核对，核对失败则保留。
         """
         async with self._failure_lock:
@@ -1079,11 +1087,23 @@ class PersistenceService:
         manual_review: list[str] = []
         failed: list[str] = []
         updated_records: dict[str, FailureRecord] = {}
-        replayed_keys: dict[tuple[str, str], int] = {}
+        # sequence 在重启后归零。同键存在不同快照时不猜测先后。
+        snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+        ambiguous = set()
+        for record in records:
+            key = (record.topic, record.event_key)
+            if (
+                record.topic != Topics.TRADE.name
+                and snapshots.setdefault(key, record.payload) != record.payload
+            ):
+                ambiguous.add(key)
 
         for record in sorted(
             records, key=lambda item: (item.sequence, item.failure_id)
         ):
+            if (record.topic, record.event_key) in ambiguous:
+                manual_review.append(record.failure_id)
+                continue
             try:
                 data = _deserialize_payload(record.topic, record.payload)
                 event_key = _event_key(record.topic, data)
@@ -1110,26 +1130,18 @@ class PersistenceService:
             if existing is not None:
                 if record.topic == Topics.TRADE.name or existing == data:
                     replayed.append(record.failure_id)
-                    replayed_keys[(record.topic, record.event_key)] = record.sequence
-                    continue
-                previous_sequence = replayed_keys.get(
-                    (record.topic, record.event_key)
-                )
-                if previous_sequence is None or previous_sequence >= record.sequence:
+                else:
                     manual_review.append(record.failure_id)
-                    continue
+                continue
 
             try:
-                await self._attempt_write([item])
+                await self._attempt_write([item], insert_only=True)
             except _WriteAttemptError as error:
                 original = error.original
                 if error.phase == "commit" and not _is_data_error(original):
                     verdict = await self._verify_items([item])
                     if verdict is True:
                         replayed.append(record.failure_id)
-                        replayed_keys[(record.topic, record.event_key)] = (
-                            record.sequence
-                        )
                         continue
                 failed.append(record.failure_id)
                 updated_records[record.failure_id] = self._updated_record(
@@ -1139,20 +1151,13 @@ class PersistenceService:
 
             if await self._verify_items([item]) is True:
                 replayed.append(record.failure_id)
-                replayed_keys[(record.topic, record.event_key)] = record.sequence
             else:
                 failed.append(record.failure_id)
                 updated_records[record.failure_id] = record
 
-        resolved = set(replayed)
-        remaining_records = [
-            updated_records.get(record.failure_id, record)
-            for record in records
-            if record.failure_id not in resolved
-        ]
-        if len(remaining_records) != len(records) or updated_records:
+        if replayed or updated_records:
             async with self._failure_lock:
-                self._failure_store.save(remaining_records)
+                self._failure_store.reconcile(records, set(replayed), updated_records)
 
         for failure_id in replayed:
             self._unresolved.pop(failure_id, None)
@@ -1196,8 +1201,15 @@ class PersistenceService:
             for topic in _TOPICS:
                 self._event_bus.unsubscribe(topic, self._enqueue)
 
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._drain_task)
+        self._raise_if_unresolved()
+
+    async def _drain(self) -> None:
         try:
-            await self.flush()
+            if self._worker is not None:
+                await self._queue.join()
         finally:
             if self._worker is not None:
                 self._worker.cancel()

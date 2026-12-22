@@ -243,6 +243,7 @@ def validate_candidate_attribution(
         raise fail(f"批次账本读取失败：{exc}") from exc
 
     checked_per_batch: dict[str, int] = {}
+    daily_keys = {k: set(v.daily_keys) for k, v in records.items()}
     for index, (bar, batch_id) in enumerate(zip(bar_list, id_list, strict=True)):
         assert isinstance(batch_id, str)
         label = f"第 {index + 1} 行（ts={bar.ts.isoformat()}）"
@@ -292,6 +293,10 @@ def validate_candidate_attribution(
                 f"{record.actual_end.isoformat()}]"
             )
         checked_per_batch[batch_id] = checked_per_batch.get(batch_id, 0) + 1
+        if checked_per_batch[batch_id] > record.written_rows:
+            raise fail(f"{label} 批次 {batch_id} 超过已提交行数")
+        if record.daily_keys and _iso(bar.ts) not in daily_keys[batch_id]:
+            raise fail(f"{label} 时间不在批次 {batch_id} 已提交键集合中")
 
     summaries = tuple(
         _summary_from_record(records[batch_id], checked_rows=checked_per_batch[batch_id])

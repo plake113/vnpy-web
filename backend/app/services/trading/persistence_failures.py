@@ -28,6 +28,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from app.utils.file_lock import interprocess_lock
+
 __all__ = [
     "FailureCategory",
     "FailureRecord",
@@ -208,6 +210,11 @@ class FailureStore:
         return sorted(records, key=lambda record: (record.sequence, record.failure_id))
 
     def save(self, records: Sequence[FailureRecord]) -> None:
+        """显式替换也必须与增量更新互斥。"""
+        with interprocess_lock(self._path):
+            self._save_locked(records)
+
+    def _save_locked(self, records: Sequence[FailureRecord]) -> None:
         """原子替换失败记录文件。
 
         先写同目录临时文件并落盘，再 ``os.replace``；任一步失败都会清理临时文件
@@ -240,26 +247,44 @@ class FailureStore:
 
     def upsert(self, records: Sequence[FailureRecord]) -> list[FailureRecord]:
         """按 ``failure_id`` 去重合并后原子保存，返回合并后的全部记录。"""
-        if not records:
-            return self.load()
-        existing = {record.failure_id: record for record in self.load()}
-        for record in records:
-            existing[record.failure_id] = record
-        merged = sorted(
-            existing.values(),
-            key=lambda record: (record.sequence, record.failure_id),
-        )
-        self.save(merged)
-        return merged
+        with interprocess_lock(self._path):
+            if not records:
+                return self.load()
+            existing = {record.failure_id: record for record in self.load()}
+            for record in records:
+                existing[record.failure_id] = record
+            merged = sorted(
+                existing.values(),
+                key=lambda record: (record.sequence, record.failure_id),
+            )
+            self._save_locked(merged)
+            return merged
 
     def remove(self, failure_ids: Collection[str]) -> list[FailureRecord]:
         """移除指定记录并原子保存；返回剩余记录。"""
-        if not failure_ids:
-            return self.load()
-        existing = self.load()
-        remaining = [
-            record for record in existing if record.failure_id not in failure_ids
-        ]
-        if len(remaining) != len(existing):
-            self.save(remaining)
-        return remaining
+        with interprocess_lock(self._path):
+            if not failure_ids:
+                return self.load()
+            existing = self.load()
+            remaining = [
+                record for record in existing if record.failure_id not in failure_ids
+            ]
+            if len(remaining) != len(existing):
+                self._save_locked(remaining)
+            return remaining
+
+    def reconcile(self, original: Sequence[FailureRecord], resolved: set[str],
+                  updates: dict[str, FailureRecord]) -> None:
+        """重放期间不占锁，提交时只更新仍与原快照一致的记录。"""
+        before = {r.failure_id: r for r in original}
+        with interprocess_lock(self._path):
+            current = self.load()
+            remaining = []
+            for record in current:
+                key = record.failure_id
+                if before.get(key) != record:
+                    remaining.append(record)
+                elif key not in resolved:
+                    remaining.append(updates.get(key, record))
+            if remaining != current:
+                self._save_locked(remaining)

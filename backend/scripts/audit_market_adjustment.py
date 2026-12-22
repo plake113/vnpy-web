@@ -45,6 +45,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import get_settings  # noqa: E402
+from app.services.market_ledger import MarketLedger, _payload_to_record  # noqa: E402
 
 __all__ = [
     "AUDIT_TOOL_VERSION",
@@ -339,16 +340,20 @@ def _read_ledger(root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]
     record_paths = sorted(ledger_dir.glob("records-*.jsonl"))
     for path in record_paths:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            raw = path.read_bytes()
+            lines, complete = MarketLedger._read_complete_lines(raw)
+            if complete < len(raw):
+                summary["malformed_records"] += 1
         except OSError:
             summary["malformed_records"] += 1
             continue
-        for line in text.splitlines():
+        for _, _, line in lines:
             if not line.strip():
                 continue
             try:
                 payload = json.loads(line)
-            except json.JSONDecodeError:
+                _payload_to_record(payload, context=path.name)
+            except (ValueError, TypeError):
                 summary["malformed_records"] += 1
                 continue
             if not isinstance(payload, dict):
@@ -359,14 +364,10 @@ def _read_ledger(root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]
                 summary["malformed_records"] += 1
                 continue
             if batch_id in records:
+                records[batch_id]["ambiguous"] = True
                 summary["duplicate_batch_ids"] += 1
                 continue
-            records[batch_id] = {
-                "adjustment_mode": payload.get("adjustment_mode"),
-                "evidence_type": payload.get("evidence_type"),
-                "source": payload.get("source"),
-                "source_label": payload.get("source_label"),
-            }
+            records[batch_id] = payload
             for counter_name, payload_key in (
                 ("sources", "source"),
                 ("source_labels", "source_label"),
@@ -982,6 +983,7 @@ def _classify_delta(
     ]
     if missing_delta:
         result["status"] = "unverifiable"
+        result["logical_rows"] = None
         result["error"] = f"delta 文件缺少列：{missing_delta}"
         return result
 
@@ -1009,6 +1011,7 @@ def _classify_delta(
         )
     except Exception as exc:
         result["status"] = "unverifiable"
+        result["logical_rows"] = None
         result["error"] = f"读取 delta 失败：{type(exc).__name__}: {exc}"
         return result
 
@@ -1090,6 +1093,7 @@ def _classify_delta(
     ]
     if missing_main:
         result["status"] = "unverifiable"
+        result["logical_rows"] = None
         result["error"] = f"主布局文件缺少列：{missing_main}"
         return result
 
@@ -1233,6 +1237,7 @@ def _classify_delta(
                     )
     except Exception as exc:
         result["status"] = "unverifiable"
+        result["logical_rows"] = None
         result["error"] = f"delta 对比失败：{type(exc).__name__}: {exc}"
         return result
 
@@ -1439,10 +1444,24 @@ def _scan_result_packages(
                     )
             elif not batch_ids:
                 ledger_check = "no_batch_ids_in_validation"
+            elif len(batch_ids) != len(batches) or len(set(batch_ids)) != len(batch_ids):
+                ledger_check = "invalid_batch_list"
             elif not ledger_present:
                 ledger_check = "ledger_unavailable"
             elif any(batch_id not in ledger_records for batch_id in batch_ids):
                 ledger_check = "batches_missing_from_ledger"
+            elif any(
+                ledger_records[b["batch_id"]].get("ambiguous")
+                or ledger_records[b["batch_id"]].get("interval") != "d"
+                or ledger_records[b["batch_id"]].get("instrument_key") != package["instrument_key"]
+                or any(
+                    ledger_records[b["batch_id"]].get(k) != b.get(k)
+                    for k in ("content_digest", "evidence_digest")
+                )
+                for b in batches
+                if isinstance(b, dict) and isinstance(b.get("batch_id"), str)
+            ):
+                ledger_check = "batch_evidence_mismatch"
             elif any(
                 ledger_records[batch_id].get("adjustment_mode") != "none"
                 for batch_id in batch_ids

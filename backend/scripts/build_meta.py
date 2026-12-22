@@ -68,6 +68,20 @@ def write_meta(
 
     conn = duckdb.connect()
     meta_root = market_root / "_meta"
+    if schema_version == 3:
+        previous = meta_root / "schema.json"
+        if (
+            previous.is_file()
+            and json.loads(previous.read_text(encoding="utf-8")).get("schema_version") != 3
+        ):
+            raise ValueError("旧版行情库需显式迁移，不允许直接重建为 v3")
+        for interval, expected in (("1m", minute_columns), ("d", daily_columns)):
+            for path in (market_root / interval).rglob("data.parquet"):
+                columns = conn.execute(
+                    "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false)", [str(path)]
+                ).fetchall()
+                if tuple(row[0] for row in columns) != tuple(expected):
+                    raise ValueError(f"行情文件列与 v3 不符：{path}")
     meta_root.mkdir(parents=True, exist_ok=True)
 
     schema = {

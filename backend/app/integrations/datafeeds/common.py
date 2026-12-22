@@ -29,8 +29,9 @@ from datetime import datetime, timedelta
 from datetime import time as dt_time
 from typing import TypeVar
 
+from app.core.exceptions import BadRequestError
 from app.domain.enums import Interval
-from app.domain.market import BarData, TickData
+from app.domain.market import BarData, TickData, validate_ohlc_prices
 from app.integrations.datafeeds.errors import (
     DataFeedConfigError,
     DataFeedQueryError,
@@ -143,7 +144,14 @@ def as_float(value: object, default: float = 0.0) -> float:
 def dedupe_bars(bars: Iterable[BarData]) -> list[BarData]:
     """按 (``instrument_key``, 时间) 去重并升序；后出现的行覆盖先出现的行。"""
     unique: dict[tuple[str, datetime], BarData] = {}
-    for bar in bars:
+    for i, bar in enumerate(bars):
+        try:
+            validate_ohlc_prices(
+                bar.open_price, bar.high_price, bar.low_price, bar.close_price,
+                label=f"标的 {bar.instrument_key} 第 {i} 根 K 线（ts={bar.datetime.isoformat()}）",
+            )
+        except ValueError as exc:
+            raise BadRequestError(str(exc), code="INVALID_BAR") from exc
         unique[(bar.instrument_key, bar.datetime)] = bar
 
     return [unique[key] for key in sorted(unique, key=lambda item: (item[0], item[1]))]
