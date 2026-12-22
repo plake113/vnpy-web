@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95、#96。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -91,6 +91,19 @@
 跨区间同条件差值，不拼接连续资金曲线，也不判定策略优劣；来源缺失、重复、损坏或
 不一致时拒绝且不改写任何已有文件。
 
+``experiment retry`` 子命令按阶段（样本内 / 样本外）与原尝试标识定位最新一次失败
+尝试并追加独立不可变重试记录 ``experiment-retry.json``：保留策略版本、规范化参数、
+固定运行条件、区间、目标指标、排序方向与原失败原因，显式关联前一次尝试，不覆盖
+原记录或已完成组合结果包。样本内重试必须显式给出原运行标识与目标组合序号，并继续
+以已完成组合的行情快照作为一致性基准；样本外重试只能从有效冻结记录启动，必须复用
+冻结候选与原样本外区间，缺少有效冻结或配置被更改时拒绝，不自动切换候选；两次重试
+之间禁止临时覆盖策略版本、参数、区间或冻结标识。成功重试发布独立结果包并记录独立
+运行标识、行情快照与指标；失败重试保留失败原因且不引用运行标识或快照。只允许重试
+最新且状态为失败的尝试，已完成、未执行或已有后续重试的尝试拒绝重跑。
+``experiment retry-history`` 子命令只读按阶段与原尝试定位完整重试链，逐次展示原尝试
+与每次重试的关联、状态、运行标识、快照、指标或失败原因；不访问行情库、数据库、结果
+包或当前策略登记表，也不改写任何文件。
+
 用法::
 
     cd backend
@@ -158,6 +171,19 @@
         --experiment-root '<experiment_root>' \
         --output-root '<output_root>'
 
+    python -m app.cli.backtest experiment retry \
+        --stage '<in_sample|out_of_sample>' \
+        --attempt-id '<attempt_id>' \
+        [--combination-ordinal '<ordinal>'] \
+        --experiment-root '<experiment_root>' \
+        --output-root '<output_root>'
+
+    python -m app.cli.backtest experiment retry-history \
+        --stage '<in_sample|out_of_sample>' \
+        --attempt-id '<attempt_id>' \
+        [--combination-ordinal '<ordinal>'] \
+        --experiment-root '<experiment_root>'
+
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
 
@@ -216,6 +242,7 @@ from app.services.backtest import (
     EXPERIMENT_FILENAME,
     EXPERIMENT_FREEZE_FILENAME,
     EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME,
+    EXPERIMENT_RETRY_FILENAME,
     EXPERIMENT_RUN_FILENAME,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
@@ -237,6 +264,8 @@ from app.services.backtest import (
     SEASONAL_CALENDAR_MONTH_BUCKETS_KEY,
     SHORT_SAMPLE_KEY,
     SORT_DIRECTION_ASC,
+    STAGE_IN_SAMPLE,
+    STAGE_OUT_OF_SAMPLE,
     TRADE_FILENAME,
     BacktestComparison,
     ExecutionComparison,
@@ -248,6 +277,7 @@ from app.services.backtest import (
     ExperimentRanking,
     ExperimentRecord,
     ExperimentReport,
+    ExperimentRetryRecord,
     ExperimentRunRecord,
     FieldComparison,
     InstrumentMetadata,
@@ -259,6 +289,7 @@ from app.services.backtest import (
     ReportResult,
     ReportShortSample,
     ResultView,
+    RetryHistory,
     RunInput,
     ShortSampleInfo,
     assemble_instrument_spec,
@@ -269,6 +300,8 @@ from app.services.backtest import (
     build_result_package,
     compare_result_packages,
     execute_in_sample_combinations,
+    execute_in_sample_retry,
+    execute_out_of_sample_retry,
     execute_out_of_sample_run,
     find_experiment_freeze,
     find_experiment_preview,
@@ -276,15 +309,21 @@ from app.services.backtest import (
     load_experiment_report,
     load_instrument_metadata,
     load_result_view,
+    load_retry_history,
     parse_experiment_freeze_payload,
     parse_experiment_preview_payload,
     parse_experiment_run_payload,
+    prepare_in_sample_retry,
+    prepare_out_of_sample_retry,
     publish_experiment_freeze_record,
     publish_experiment_out_of_sample_run_record,
     publish_experiment_record,
+    publish_experiment_retry_record,
     publish_experiment_run_record,
     publish_result_package,
     rank_experiment_run,
+    require_retryable_target,
+    resolve_retry_target,
     run_daily_backtest,
     serialize_parameter_value,
     validate_experiment_freeze_descriptor,
@@ -303,6 +342,8 @@ __all__ = [
     "experiment_preview_command",
     "experiment_rank_command",
     "experiment_report_command",
+    "experiment_retry_command",
+    "experiment_retry_history_command",
     "experiment_run_command",
     "experiment_run_out_of_sample_command",
     "experiment_show_freeze_command",
@@ -537,7 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
         "experiment",
         help=(
             "策略研究实验（执行前参数组合与区间预览、样本内批量执行、"
-            "指标排序、候选选择冻结、独立样本外回测与分段报告）"
+            "指标排序、候选选择冻结、独立样本外回测、分段报告与失败重试历史）"
         ),
     )
     experiment_subparsers = experiment.add_subparsers(
@@ -825,6 +866,84 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="回测结果根目录（只读发现并校验已发布结果包）",
     )
+    retry = experiment_subparsers.add_parser(
+        "retry",
+        help=(
+            "按实验阶段与原尝试定位最新失败尝试并追加独立不可变重试记录；"
+            "保留原参数、条件、区间与失败原因，不覆盖原记录或已完成结果"
+        ),
+    )
+    retry.add_argument(
+        "--stage",
+        required=True,
+        choices=(STAGE_IN_SAMPLE, STAGE_OUT_OF_SAMPLE),
+        help="失败项所属阶段：in_sample 或 out_of_sample",
+    )
+    retry.add_argument(
+        "--attempt-id",
+        required=True,
+        help=(
+            "原尝试标识：样本内为 experiment_run_id，样本外为 "
+            "out_of_sample_run_id，也可为最新失败重试记录标识"
+        ),
+    )
+    retry.add_argument(
+        "--combination-ordinal",
+        default=None,
+        type=_parse_positive_int,
+        help="样本内目标组合序号（样本内必填；样本外不接受）",
+    )
+    retry.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（只读定位原记录与追加唯一新重试记录目录）",
+    )
+    retry.add_argument(
+        "--output-root",
+        required=True,
+        type=_parse_path,
+        help="回测结果根目录（核对快照并独立发布成功重试结果包）",
+    )
+    retry.add_argument(
+        "--market-root",
+        default=None,
+        type=_parse_path,
+        help="行情库根目录（默认取 Settings.market_root）",
+    )
+    retry_history = experiment_subparsers.add_parser(
+        "retry-history",
+        help=(
+            "只读按阶段与原尝试展示原尝试与完整重试链的关联、状态、"
+            "运行标识、指标或失败原因（不访问行情库、数据库或执行策略）"
+        ),
+    )
+    retry_history.add_argument(
+        "--stage",
+        required=True,
+        choices=(STAGE_IN_SAMPLE, STAGE_OUT_OF_SAMPLE),
+        help="原尝试所属阶段：in_sample 或 out_of_sample",
+    )
+    retry_history.add_argument(
+        "--attempt-id",
+        required=True,
+        help=(
+            "原尝试标识：样本内为 experiment_run_id，样本外为 "
+            "out_of_sample_run_id，也可为重试记录标识"
+        ),
+    )
+    retry_history.add_argument(
+        "--combination-ordinal",
+        default=None,
+        type=_parse_positive_int,
+        help="样本内目标组合序号（样本内必填；样本外不接受）",
+    )
+    retry_history.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help="实验根目录（只读发现原尝试与全部重试记录）",
+    )
     return parser
 
 
@@ -859,6 +978,10 @@ async def _run(args: argparse.Namespace) -> int:
                 return experiment_run_out_of_sample_command(args)
             if args.experiment_command == "report":
                 return experiment_report_command(args)
+            if args.experiment_command == "retry":
+                return experiment_retry_command(args)
+            if args.experiment_command == "retry-history":
+                return experiment_retry_history_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -2913,3 +3036,226 @@ def _print_summary(directory: Path) -> None:
 
 if __name__ == "__main__":  # pragma: no cover - 入口
     raise SystemExit(main())
+
+
+_RETRY_STATUS_LABELS: dict[str, str] = {
+    RUN_STATUS_COMPLETED: "已完成",
+    RUN_STATUS_FAILED: "失败",
+}
+
+_RETRY_ATTEMPT_KIND_LABELS: dict[str, str] = {
+    "experiment_run_combination": "样本内运行组合",
+    "out_of_sample_run": "样本外运行",
+    "experiment_retry": "重试尝试",
+}
+
+
+def _print_experiment_retry(
+    record: ExperimentRetryRecord,
+    directory: Path,
+) -> None:
+    """打印失败重试尝试记录的稳定中文摘要。"""
+    print(
+        "实验失败重试（追加独立不可变尝试记录；保留原参数、条件、区间"
+        "与原失败原因，不覆盖已有记录或已完成结果包）"
+    )
+    print(f"重试记录标识：{record.retry_id}")
+    print(f"创建时间：{format_utc_datetime(record.created_at)}")
+    print(f"阶段：{record.stage}")
+    print(f"策略：{record.strategy_id}（版本 {record.strategy_version}）")
+    if record.freeze_id is not None:
+        print(f"冻结标识：{record.freeze_id}")
+        print(f"组合序号：{record.combination_ordinal}（冻结所选候选）")
+    else:
+        print(f"组合序号：{record.combination_ordinal}")
+    print(f"样本内运行记录标识：{record.experiment_run_id}")
+    print(f"预览实验标识：{record.preview_experiment_id}")
+    print(f"参数：{_format_experiment_parameters(record.parameters)}")
+    _print_report_conditions(record.conditions)
+    print(
+        "前一次尝试类型："
+        f"{_RETRY_ATTEMPT_KIND_LABELS[record.previous_attempt_kind]}"
+        f"（{record.previous_attempt_kind}）"
+    )
+    print(f"前一次尝试标识：{record.previous_attempt_id}")
+    print(f"前一次失败原因：{record.previous_failure_reason}")
+    interval = record.interval
+    print(
+        f"区间：请求 {interval.start_date.isoformat()} → "
+        f"{interval.end_date.isoformat()}；实际 "
+        f"{format_utc_datetime(interval.first_session)} → "
+        f"{format_utc_datetime(interval.last_session)}"
+        f"（{interval.session_count} 个交易日）"
+    )
+    print(f"目标指标：{record.target_metric}")
+    print(f"排序方向：{record.sort_direction}")
+    print(f"状态：{_RETRY_STATUS_LABELS[record.status]}")
+    if record.status == RUN_STATUS_COMPLETED:
+        print(f"运行标识：{record.run_id}")
+        print(f"行情快照：{record.data_snapshot_id}")
+        metrics = record.metrics or {}
+        rendered = "；".join(
+            f"{key}={_format_run_metric_value(metrics, key)}"
+            for key in _RUN_METRIC_KEYS
+        )
+        print(f"指标：{rendered}")
+        print(
+            f"目标指标 {record.target_metric}："
+            f"{_format_run_metric_value(metrics, record.target_metric)}"
+        )
+    else:
+        print(f"失败原因：{record.failure_reason}")
+    print(f"重试记录：{directory / EXPERIMENT_RETRY_FILENAME}")
+
+
+def experiment_retry_command(
+    args: argparse.Namespace,
+    *,
+    market_store: MarketStore | None = None,
+    registry: StrategyRegistry | None = None,
+) -> int:
+    """执行 ``experiment retry``：定位最新失败尝试 → 复核 → 执行 → 追加记录。"""
+    target = resolve_retry_target(
+        args.experiment_root,
+        stage=args.stage,
+        attempt_id=args.attempt_id,
+        combination_ordinal=args.combination_ordinal,
+    )
+    require_retryable_target(target)
+    active_registry = (
+        builtin_strategy_registry() if registry is None else registry
+    )
+    selection = active_registry.select(
+        target.strategy_id, target.strategy_version
+    )
+    if selection.descriptor.interval is not Interval.DAILY:
+        raise ValueError(
+            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+            f"{selection.descriptor.interval.value}，实验重试仅支持 "
+            f"{Interval.DAILY.value}"
+        )
+    if target.stage == STAGE_IN_SAMPLE:
+        plan_in_sample = prepare_in_sample_retry(
+            target, selection, args.output_root
+        )
+        plan_out_of_sample = None
+    else:
+        plan_out_of_sample = prepare_out_of_sample_retry(
+            target, selection, args.output_root
+        )
+        plan_in_sample = None
+    settings = get_settings()
+    market_root = (
+        Path(args.market_root)
+        if args.market_root is not None
+        else settings.market_root
+    )
+    if not market_root.is_dir():
+        raise ValueError(f"行情库目录不存在：{market_root}")
+    owns_store = market_store is None
+    store = market_store or MarketStore(market_root)
+    try:
+        if plan_in_sample is not None:
+            record = execute_in_sample_retry(
+                store, selection, plan_in_sample
+            )
+        else:
+            assert plan_out_of_sample is not None
+            record = execute_out_of_sample_retry(
+                store, selection, plan_out_of_sample
+            )
+    finally:
+        if owns_store:
+            store.close()
+    directory = publish_experiment_retry_record(
+        record, args.experiment_root
+    )
+    _print_experiment_retry(record, directory)
+    if record.status == RUN_STATUS_FAILED:
+        return 1
+    return 0
+
+
+def _print_retry_history(history: RetryHistory) -> None:
+    """打印只读重试历史的稳定中文摘要。"""
+    print(
+        "重试历史（只读已发布实验记录；未访问行情库、数据库、结果包"
+        "或当前策略声明，未执行策略）"
+    )
+    print(f"阶段：{history.stage}")
+    print(
+        f"策略：{history.strategy_id}（版本 {history.strategy_version}）"
+    )
+    print(f"样本内运行记录标识：{history.experiment_run_id}")
+    print(f"预览实验标识：{history.preview_experiment_id}")
+    if history.freeze_id is not None:
+        print(f"冻结标识：{history.freeze_id}")
+    if history.combination_ordinal is not None:
+        print(f"组合序号：{history.combination_ordinal}")
+    print(
+        f"参数：{_format_experiment_parameters(history.attempts[0].parameters)}"
+    )
+    _print_report_conditions(history.conditions)
+    interval = history.interval
+    print(
+        f"区间：请求 {interval.start_date.isoformat()} → "
+        f"{interval.end_date.isoformat()}；实际 "
+        f"{format_utc_datetime(interval.first_session)} → "
+        f"{format_utc_datetime(interval.last_session)}"
+        f"（{interval.session_count} 个交易日）"
+    )
+    print(
+        f"目标指标：{history.target_metric}；"
+        f"排序方向：{history.sort_direction}"
+    )
+    print(
+        f"尝试记录统计：共 {len(history.attempts)} 次（按原尝试与追加顺序）"
+    )
+    for index, attempt in enumerate(history.attempts, start=1):
+        print(
+            f"--- 第 {index} 次尝试："
+            f"{_RETRY_ATTEMPT_KIND_LABELS[attempt.attempt_kind]} ---"
+        )
+        print(f"尝试类型：{attempt.attempt_kind}")
+        print(f"尝试标识：{attempt.attempt_id}")
+        if attempt.combination_ordinal is not None:
+            print(f"组合序号：{attempt.combination_ordinal}")
+        print(f"创建时间：{format_utc_datetime(attempt.created_at)}")
+        print(f"参数：{_format_experiment_parameters(attempt.parameters)}")
+        if attempt.previous_attempt_kind is not None:
+            print(
+                "前一次尝试："
+                f"{_RETRY_ATTEMPT_KIND_LABELS[attempt.previous_attempt_kind]}"
+                f"（{attempt.previous_attempt_kind}）"
+            )
+            print(f"前一次尝试标识：{attempt.previous_attempt_id}")
+            print(f"前一次失败原因：{attempt.previous_failure_reason}")
+        print(f"状态：{_RETRY_STATUS_LABELS[attempt.status]}")
+        if attempt.status == RUN_STATUS_COMPLETED:
+            print(f"运行标识：{attempt.run_id}")
+            print(f"行情快照：{attempt.data_snapshot_id}")
+            if attempt.metrics is not None:
+                rendered = "；".join(
+                    f"{key}={_format_run_metric_value(attempt.metrics, key)}"
+                    for key in _RUN_METRIC_KEYS
+                )
+                print(f"指标：{rendered}")
+        else:
+            if attempt.previous_attempt_kind is None:
+                print(f"原失败原因：{attempt.failure_reason}")
+            else:
+                print(f"失败原因：{attempt.failure_reason}")
+            for issue in attempt.issues:
+                print(f"字段 {issue.field}：{issue.reason}")
+
+
+def experiment_retry_history_command(args: argparse.Namespace) -> int:
+    """执行 ``experiment retry-history``：只读按原尝试展示完整重试链。"""
+    history = load_retry_history(
+        args.experiment_root,
+        stage=args.stage,
+        attempt_id=args.attempt_id,
+        combination_ordinal=args.combination_ordinal,
+    )
+    _print_retry_history(history)
+    return 0

@@ -1560,6 +1560,8 @@ def _execute_combination(
     preview: LoadedExperimentPreview,
     combination: ExperimentCombination,
     output_root: Path,
+    *,
+    expected_snapshot_id: str | None = None,
 ) -> ExperimentRunCombination:
     try:
         conditions = preview.conditions
@@ -1584,6 +1586,15 @@ def _execute_combination(
         )
         result = run_daily_backtest(store, run_input)
         _verify_run_context(result.context, preview.in_sample)
+        if (
+            expected_snapshot_id is not None
+            and result.context.data_snapshot_id != expected_snapshot_id
+        ):
+            raise ValueError(
+                "重试行情快照与已完成组合不一致："
+                f"{result.context.data_snapshot_id} != "
+                f"{expected_snapshot_id}；已停止，不发布结果包"
+            )
         package = build_result_package(result)
         metrics_payload = _parse_metrics_payload(
             package.files[METRICS_FILENAME]

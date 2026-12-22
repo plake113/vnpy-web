@@ -15,9 +15,10 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 `python -m app.cli.backtest experiment run`、样本内指标排序
 `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
 `python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
-`python -m app.cli.backtest experiment run-out-of-sample` 与只读分段报告
-`python -m app.cli.backtest experiment report`（独立实验根目录发布不可变预览、
-运行、冻结与样本外运行记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
+`python -m app.cli.backtest experiment run-out-of-sample`、只读分段报告
+`python -m app.cli.backtest experiment report` 与失败重试 / 只读重试历史
+`python -m app.cli.backtest experiment retry|retry-history`（独立实验根目录发布不可变预览、
+运行、冻结、样本外运行与重试记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
 运行按预览顺序执行样本内有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；
 排序只读核对结果包行情快照 / 固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，
 仅对已完成且有定义的指标按原精度稳定排序并保留排除原因；冻结只允许基于运行记录与排序结果
@@ -29,7 +30,10 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 分段报告按冻结标识只读关联样本内选择、冻结依据与全部样本外验证尝试，两段独立展示区间 /
 会话数 / 参数 / 运行标识 / 快照 / 指标与单位，区分未执行 / 失败 / 成功零交易 / 有交易并
 保留短样本、无定义原因与真实零值，不计算跨区间差值、不拼接资金曲线、不自动判定通过或淘汰，
-断开行情库与数据库仍可复盘且不改写原记录；单标的
+断开行情库与数据库仍可复盘且不改写原记录；失败重试按阶段与原尝试定位最新失败项，保留原
+参数 / 条件 / 区间 / 失败原因并追加不可变重试记录关联前一次尝试，样本外只复用有效冻结候选与
+原区间、缺少冻结或配置变化即拒绝且不自动换参，成功产生独立结果包、失败保留原因且不覆盖旧
+记录或已完成结果，只读重试历史可追溯完整尝试链；单标的
 日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
@@ -59,12 +63,14 @@ P0 策略研究与回测对比验收见
   `python -m app.cli.backtest experiment run`、样本内指标排序
   `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
   `python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
-  `python -m app.cli.backtest experiment run-out-of-sample` 与只读分段报告
-  `python -m app.cli.backtest experiment report`（预览只核对配置与参考日历，
+  `python -m app.cli.backtest experiment run-out-of-sample`、只读分段报告
+  `python -m app.cli.backtest experiment report` 与失败重试 / 只读重试历史
+  `python -m app.cli.backtest experiment retry|retry-history`（预览只核对配置与参考日历，
   运行按预览顺序执行样本内有效组合并原子发布结果包与独立运行记录，排序只读核对快照 /
   固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回，样本外仅从有效
   冻结记录启动并独立发布结果包与不可变样本外运行记录，分段报告只读关联两段记录并独立展示
-  指标与限制），以及只读结果查询
+  指标与限制，失败重试按阶段与原尝试追加不可变尝试并保留原因 / 关联前次 / 不覆盖旧记录或
+  已完成结果，只读历史可追溯完整尝试链），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -97,7 +103,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -554,6 +560,22 @@ python -m app.cli.backtest experiment report \
     --freeze-id '<experiment_freeze_id>' \
     --experiment-root '<experiment_root>' \
     --output-root '<output_root>'
+
+# 失败重试：按阶段与原尝试定位最新失败尝试并追加独立不可变重试记录
+# （样本内必须给 --combination-ordinal；样本外不接受该参数，且必须复用有效冻结记录）
+python -m app.cli.backtest experiment retry \
+    --stage '<in_sample|out_of_sample>' \
+    --attempt-id '<experiment_run_id | out_of_sample_run_id | retry_id>' \
+    [--combination-ordinal '<positive_integer>'] \
+    --experiment-root '<experiment_root>' \
+    --output-root '<output_root>'
+
+# 只读重试历史：按阶段与原尝试展示完整重试链（不访问行情库 / 数据库 / 执行策略）
+python -m app.cli.backtest experiment retry-history \
+    --stage '<in_sample|out_of_sample>' \
+    --attempt-id '<experiment_run_id | out_of_sample_run_id | retry_id>' \
+    [--combination-ordinal '<positive_integer>'] \
+    --experiment-root '<experiment_root>'
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -708,6 +730,35 @@ python -m app.cli.backtest experiment report \
   未执行、失败、成功但零交易与有交易，保留短样本标记、指标无定义原因与真实零值；样本外尚无
   尝试时明确标为“未运行”且不展示指标，失败尝试不展示指标。两段不计算同条件差值、不拼接
   连续资金曲线，也不自动判定策略通过或淘汰。设计决策见
+  [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
+- `experiment retry` 按 `--stage`（`in_sample` / `out_of_sample`）与 `--attempt-id` 定位
+  失败尝试：样本内必须显式给出 `--combination-ordinal`，按原 `experiment_run_id` 或最新
+  失败重试标识定位；样本外不接受组合序号，按原 `out_of_sample_run_id` 或最新失败重试标识
+  定位。只允许重试该原尝试重试链的最新一次且状态为 `failed` 的尝试；已完成、未执行、已有
+  后续重试、缺少可读失败原因或标识 / 阶段 / 组合不匹配时拒绝且不写任何记录或结果包。命令
+  不提供任何临时覆盖策略版本、参数、运行条件、区间或冻结标识的入口，每次沿用原记录的策略
+  身份、规范化参数、固定运行条件、区间、目标指标与排序方向，不自动切换候选或区间。
+- `experiment retry` 的样本内路径先只读复核原预览、运行记录、完整排序与结果包无异常，确认
+  目标仍为有效组合；以已完成组合的行情快照为基准独立执行该组合，发布结果包前若新快照与
+  基准不一致则按失败处理且不发布结果包，继续遵守快照一致性限制。样本外路径必须找到并严格
+  解析原有效冻结记录，按当前策略描述符与固定回看窗口复核冻结、引用样本内运行 / 预览、排序
+  与结果包一致性，并核对原样本外运行及重试链与冻结记录的标识引用、策略、参数、固定条件、
+  样本外区间、目标指标与排序方向完全一致；缺少冻结、冻结来源异常、策略定义变化或参数 /
+  条件 / 区间被篡改时拒绝作为同一次验证重试且不写文件，不自动切换候选。
+- 每次重试无论成功或失败都在 `--experiment-root` 下唯一新目录原子发布不可变
+  `experiment-retry.json`（`schema = "backtest.experiment_retry"`、`schema_version = 1`），
+  保存重试标识、UTC 创建时间、阶段、原运行 / 预览标识、组合序号、冻结标识（样本外）、策略
+  身份、规范化参数、固定运行条件、区间、目标指标 / 排序方向、前一次尝试类型 / 标识 / 失败
+  原因与状态；成功记录独立运行标识、行情快照与完整指标，失败只保留可读失败原因且无运行
+  标识 / 快照 / 指标、不留半成品结果包，失败不会被标为已验证成功。重试链严格线性（同一
+  前次尝试至多一个后续重试，禁止分叉、环、断链或跨阶段 / 配置不一致），损坏、未知版本、
+  冲突或篡改记录均拒绝；旧尝试、原记录、冻结、选择依据与已完成结果包字节保持不变，成功
+  重试结果包唯一。失败重试命令返回非零退出码。
+- `experiment retry-history` 按 `--stage`、`--attempt-id` 与样本内必需的
+  `--combination-ordinal`（样本外不接受）只读查回原尝试与完整重试链，逐次展示尝试类型 / 标识、创建时间、
+  参数、固定运行条件、区间、目标指标 / 排序方向、前一次尝试关联与失败原因、状态，以及成功
+  运行标识 / 快照 / 指标或失败原因；不访问行情库、数据库、当前策略声明或结果包，不执行策略、
+  不改写任何文件，未知 / 冲突 / 损坏 / 分叉或配置篡改链拒绝。设计决策见
   [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
 
 ### 结果包与指标
@@ -939,8 +990,8 @@ npm run build          # 生产构建
   数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
-- 实验后续阶段：失败重试与历史保留（已交付预览、样本内批量执行、样本内排序、
-  显式选择冻结、独立样本外回测与只读分段报告，见上方“回测 V2”小节）；
+- 实验后续阶段：验证区间复用与调参追溯（已交付预览、样本内批量执行、样本内排序、
+  显式选择冻结、独立样本外回测、只读分段报告与失败重试 / 历史保留，见上方“回测 V2”小节）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

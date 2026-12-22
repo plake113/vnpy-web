@@ -1,8 +1,10 @@
-"""实验记录的原子发布与发现（issue #90、#91、#93）。
+"""实验记录的原子发布与发现（issue #90、#91、#93、#96）。
 
 实验根目录独立于回测结果根目录；每个实验预览目录只包含不可变的
 ``experiment.json``，每个样本内批量运行目录只包含不可变的 ``experiment-run.json``，
-每个候选参数选择与冻结目录只包含不可变的 ``experiment-freeze.json``。
+每个候选参数选择与冻结目录只包含不可变的 ``experiment-freeze.json``，每个样本外
+运行目录只包含不可变的 ``experiment-out-of-sample-run.json``，每个失败重试尝试目录
+只包含不可变的 ``experiment-retry.json``。
 发布时先写入实验根下的隐藏临时目录，完整写入后以不覆盖语义原子改名到唯一最终
 目录；失败时清理临时目录，不留下半成品，也不覆盖已有实验记录或结果包。
 """
@@ -25,6 +27,7 @@ from app.services.backtest.experiment_freeze import ExperimentFreezeRecord
 from app.services.backtest.experiment_out_of_sample import (
     ExperimentOutOfSampleRunRecord,
 )
+from app.services.backtest.experiment_retry import ExperimentRetryRecord
 from app.services.backtest.experiment_run import ExperimentRunRecord
 from app.services.backtest.publish import _rename_noreplace, _write_artifact
 
@@ -34,20 +37,26 @@ __all__ = [
     "EXPERIMENT_FREEZE_TEMP_DIR_PREFIX",
     "EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME",
     "EXPERIMENT_OUT_OF_SAMPLE_RUN_TEMP_DIR_PREFIX",
+    "EXPERIMENT_RETRY_FILENAME",
+    "EXPERIMENT_RETRY_TEMP_DIR_PREFIX",
     "EXPERIMENT_RUN_FILENAME",
     "EXPERIMENT_RUN_TEMP_DIR_PREFIX",
     "EXPERIMENT_TEMP_DIR_PREFIX",
     "experiment_directory_name",
     "experiment_freeze_directory_name",
     "experiment_out_of_sample_run_directory_name",
+    "experiment_retry_directory_name",
     "experiment_run_directory_name",
+    "discover_experiment_retry_records",
     "find_experiment_freeze",
     "find_experiment_out_of_sample_run",
     "find_experiment_preview",
+    "find_experiment_retry",
     "find_experiment_run",
     "publish_experiment_freeze_record",
     "publish_experiment_out_of_sample_run_record",
     "publish_experiment_record",
+    "publish_experiment_retry_record",
     "publish_experiment_run_record",
 ]
 
@@ -63,6 +72,9 @@ EXPERIMENT_FREEZE_FILENAME = "experiment-freeze.json"
 #: 单个样本外运行目录内的唯一记录文件名；发布后不可改写。
 EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME = "experiment-out-of-sample-run.json"
 
+#: 单个重试尝试目录内的唯一记录文件名；发布后不可改写。
+EXPERIMENT_RETRY_FILENAME = "experiment-retry.json"
+
 #: 实验预览根下的隐藏临时目录前缀。
 EXPERIMENT_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-"
 
@@ -76,6 +88,9 @@ EXPERIMENT_FREEZE_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-freeze-"
 EXPERIMENT_OUT_OF_SAMPLE_RUN_TEMP_DIR_PREFIX = (
     ".tmp-backtest-experiment-out-of-sample-run-"
 )
+
+#: 实验重试尝试根下的隐藏临时目录前缀。
+EXPERIMENT_RETRY_TEMP_DIR_PREFIX = ".tmp-backtest-experiment-retry-"
 
 _MAX_COLLISION_ATTEMPTS = 10_000
 _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
@@ -169,6 +184,21 @@ def experiment_out_of_sample_run_directory_name(
         record_id=record.out_of_sample_run_id,
         attempt=attempt,
         fallback_slug="experiment-out-of-sample",
+    )
+
+
+def experiment_retry_directory_name(
+    record: ExperimentRetryRecord, *, attempt: int = 0
+) -> str:
+    """生成实验重试尝试目录名：UTC 时间戳 + 策略标识片段 + 重试标识短哈希。"""
+    if not isinstance(record, ExperimentRetryRecord):
+        raise ValueError(f"record 必须是 ExperimentRetryRecord：{record!r}")
+    return _record_directory_name(
+        created_at=record.created_at,
+        strategy_id=record.strategy_id,
+        record_id=record.retry_id,
+        attempt=attempt,
+        fallback_slug="experiment-retry",
     )
 
 
@@ -270,6 +300,44 @@ def _publish_experiment_out_of_sample_run_directory(
     raise FileExistsError(
         f"无法为实验样本外运行 {record.out_of_sample_run_id!r} 生成不冲突的"
         f"实验目录：已尝试 {_MAX_COLLISION_ATTEMPTS} 个目录名"
+    )
+
+
+def _publish_experiment_retry_directory(
+    temp_dir: Path,
+    root: Path,
+    record: ExperimentRetryRecord,
+) -> Path:
+    for attempt in range(_MAX_COLLISION_ATTEMPTS):
+        target = root / experiment_retry_directory_name(
+            record, attempt=attempt
+        )
+        try:
+            _rename_noreplace(temp_dir, target)
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                continue
+            raise
+        return target
+    raise FileExistsError(
+        f"无法为实验重试 {record.retry_id!r} 生成不冲突的实验目录："
+        f"已尝试 {_MAX_COLLISION_ATTEMPTS} 个目录名"
+    )
+
+
+def _serialize_experiment_retry_record(
+    record: ExperimentRetryRecord,
+) -> str:
+    payload = record.to_payload()
+    return (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+            indent=2,
+        )
+        + "\n"
     )
 
 
@@ -436,6 +504,31 @@ def publish_experiment_out_of_sample_run_record(
         return _publish_experiment_out_of_sample_run_directory(
             temp_dir, root, record
         )
+    except BaseException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+def publish_experiment_retry_record(
+    record: ExperimentRetryRecord,
+    experiment_root: Path | str,
+) -> Path:
+    """把失败重试尝试记录原子发布到实验根下的唯一新目录并返回目录路径。
+
+    :raises ValueError: ``record`` 或根目录参数非法
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    :raises OSError: 写文件或发布失败（临时目录已清理）
+    """
+    if not isinstance(record, ExperimentRetryRecord):
+        raise ValueError(f"record 必须是 ExperimentRetryRecord：{record!r}")
+    root = _prepare_experiment_root(experiment_root)
+    content = _serialize_experiment_retry_record(record)
+    temp_dir = Path(
+        tempfile.mkdtemp(prefix=EXPERIMENT_RETRY_TEMP_DIR_PREFIX, dir=root)
+    )
+    try:
+        _write_artifact(temp_dir / EXPERIMENT_RETRY_FILENAME, content)
+        return _publish_experiment_retry_directory(temp_dir, root, record)
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
@@ -637,5 +730,93 @@ def find_experiment_out_of_sample_run(
         raise ValueError(
             f"样本外运行记录标识冲突：{out_of_sample_run_id} 对应 {len(matches)} 个"
             f"运行记录目录（{names}），已停止"
+        )
+    return matches[0]
+
+
+def discover_experiment_retry_records(
+    experiment_root: Path | str,
+) -> list[tuple[Path, Mapping[str, Any]]]:
+    """只读枚举实验根下所有已发布重试尝试记录目录。
+
+    只扫描非隐藏直接子目录中的 ``experiment-retry.json``；已发布记录若缺失文件内容或
+    无法解析为 JSON 对象则明确拒绝，避免损坏记录被静默跳过而丢失尝试链或允许分叉。
+    结果按目录名稳定排序。
+
+    :raises ValueError: 实验根不存在或发现损坏的重试记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    root = _existing_experiment_root(experiment_root)
+    results: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / EXPERIMENT_RETRY_FILENAME
+        if not record_path.exists():
+            continue
+        payload = (
+            _read_json_object(record_path)
+            if record_path.is_file()
+            else None
+        )
+        if payload is None:
+            raise ValueError(
+                f"已发布重试记录 {entry.name}/{EXPERIMENT_RETRY_FILENAME} "
+                "无法解析为 JSON 对象或已损坏，已停止"
+            )
+        results.append((entry, payload))
+    return results
+
+
+def find_experiment_retry(
+    experiment_root: Path | str,
+    retry_id: str,
+) -> tuple[Path, Mapping[str, Any]]:
+    """按重试标识在实验根下发现唯一的已发布重试尝试记录。
+
+    只扫描实验根的非隐藏直接子目录及其 ``experiment-retry.json``；隐藏临时目录忽略，
+    已发布但无法解析的文件明确按损坏拒绝。找不到是未知标识，多个匹配是标识冲突，
+    均拒绝。
+
+    :raises ValueError: 重试标识非法、实验根不存在、发现损坏记录或未找到/冲突匹配记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    if (
+        not isinstance(retry_id, str)
+        or _EXPERIMENT_ID_PATTERN.fullmatch(retry_id) is None
+    ):
+        raise ValueError(
+            f"retry_id 必须是 32 位小写十六进制 UUID：{retry_id!r}"
+        )
+    root = _existing_experiment_root(experiment_root)
+    matches: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / EXPERIMENT_RETRY_FILENAME
+        if not record_path.exists():
+            continue
+        payload = (
+            _read_json_object(record_path)
+            if record_path.is_file()
+            else None
+        )
+        if payload is None:
+            raise ValueError(
+                f"已发布重试记录 {entry.name}/{EXPERIMENT_RETRY_FILENAME} "
+                "无法解析为 JSON 对象或已损坏，已停止"
+            )
+        if payload.get("retry_id") == retry_id:
+            matches.append((entry, payload))
+    if not matches:
+        raise ValueError(
+            f"未知重试记录标识：{retry_id}；实验根 {root} 下未找到匹配的 "
+            f"{EXPERIMENT_RETRY_FILENAME}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(directory.name for directory, _ in matches)
+        raise ValueError(
+            f"重试记录标识冲突：{retry_id} 对应 {len(matches)} 个重试记录目录"
+            f"（{names}），已停止"
         )
     return matches[0]
