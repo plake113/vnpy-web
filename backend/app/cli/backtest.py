@@ -1,6 +1,6 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95、#96。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95、#96、#97。
 
 ``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
 真实日线回测并原子发布六类结果产物：
@@ -104,6 +104,15 @@
 与每次重试的关联、状态、运行标识、快照、指标或失败原因；不访问行情库、数据库、结果
 包或当前策略登记表，也不改写任何文件。
 
+``experiment interval-history`` 子命令只读按冻结标识、显式样本外区间或全部区间查询
+验证区间复用与调参追溯：扫描实验根下全部已发布冻结、样本外运行与失败重试记录，按
+样本外验证区间归组并逐项核对引用、固定配置、区间实际会话与重试链；标明同一验证区间
+是否已复用及原因，列出相关实验标识、冻结记录与全部样本外尝试，区分首次验证、原配置
+失败重试、看过样本外结果后的改参复验与同配置重复验证，并在改参复验中列出相对前一
+验证的策略 / 参数变化。更换候选或新建实验不会抹掉区间使用事实；标记仅作研究提示，
+不自动禁止实验、不调整排序、不替研究者作出取舍；不访问行情库、数据库、结果包或当前
+策略声明，不执行策略，也不改写任何文件。
+
 用法::
 
     cd backend
@@ -184,6 +193,12 @@
         [--combination-ordinal '<ordinal>'] \
         --experiment-root '<experiment_root>'
 
+    python -m app.cli.backtest experiment interval-history \
+        --experiment-root '<experiment_root>' \
+        [--freeze-id '<freeze_id>'] \
+        [--out-of-sample-start '<YYYY-MM-DD>' \
+         --out-of-sample-end '<YYYY-MM-DD>']
+
     所有占位符由维护者运行时显式提供，没有内置标的、区间、筛选建议或默认数值。
 """
 
@@ -244,6 +259,11 @@ from app.services.backtest import (
     EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME,
     EXPERIMENT_RETRY_FILENAME,
     EXPERIMENT_RUN_FILENAME,
+    HISTORY_ATTEMPT_FAILURE_RETRY,
+    HISTORY_ATTEMPT_FIRST_VALIDATION,
+    HISTORY_ATTEMPT_PARAMETER_CHANGE_REVALIDATION,
+    HISTORY_ATTEMPT_SAME_CONFIG_REVALIDATION,
+    HISTORY_RESEARCH_HINT,
     MANIFEST_FILENAME,
     METRIC_STATUS_DEFINED,
     METRIC_STATUS_MISSING,
@@ -280,8 +300,11 @@ from app.services.backtest import (
     ExperimentRetryRecord,
     ExperimentRunRecord,
     FieldComparison,
+    HistoryParameterChange,
     InstrumentMetadata,
     InstrumentSpecPreset,
+    IntervalHistoryAttempt,
+    IntervalHistoryFreeze,
     LoadedExperimentPreview,
     MetricsComparison,
     MetricSide,
@@ -292,6 +315,8 @@ from app.services.backtest import (
     RetryHistory,
     RunInput,
     ShortSampleInfo,
+    ValidationIntervalHistory,
+    ValidationIntervalHistoryReport,
     assemble_instrument_spec,
     build_experiment_freeze_record,
     build_experiment_record,
@@ -310,6 +335,7 @@ from app.services.backtest import (
     load_instrument_metadata,
     load_result_view,
     load_retry_history,
+    load_validation_interval_history,
     parse_experiment_freeze_payload,
     parse_experiment_preview_payload,
     parse_experiment_run_payload,
@@ -339,6 +365,7 @@ __all__ = [
     "build_parser",
     "compare_result_command",
     "experiment_freeze_command",
+    "experiment_interval_history_command",
     "experiment_preview_command",
     "experiment_rank_command",
     "experiment_report_command",
@@ -578,7 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
         "experiment",
         help=(
             "策略研究实验（执行前参数组合与区间预览、样本内批量执行、"
-            "指标排序、候选选择冻结、独立样本外回测、分段报告与失败重试历史）"
+            "指标排序、候选选择冻结、独立样本外回测、分段报告、失败重试历史"
+            "与验证区间复用 / 调参追溯）"
         ),
     )
     experiment_subparsers = experiment.add_subparsers(
@@ -944,6 +972,47 @@ def build_parser() -> argparse.ArgumentParser:
         type=_parse_path,
         help="实验根目录（只读发现原尝试与全部重试记录）",
     )
+    interval_history = experiment_subparsers.add_parser(
+        "interval-history",
+        help=(
+            "只读按冻结标识或显式样本外区间查询验证区间复用与调参追溯，"
+            "列出相关实验、冻结、样本外尝试与失败重试（不访问行情库或数据库）"
+        ),
+    )
+    interval_history.add_argument(
+        "--experiment-root",
+        required=True,
+        type=_parse_path,
+        help=(
+            "实验根目录（只读扫描全部已发布冻结、样本外运行与失败重试记录）"
+        ),
+    )
+    interval_history.add_argument(
+        "--freeze-id",
+        default=None,
+        help=(
+            "可选：冻结标识；按该冻结所在验证区间查回同区间全部相关记录"
+            "（不能与显式区间同时使用）"
+        ),
+    )
+    interval_history.add_argument(
+        "--out-of-sample-start",
+        default=None,
+        type=_parse_date,
+        help=(
+            "可选：验证区间起始交易日（Asia/Shanghai，含端点，YYYY-MM-DD；"
+            "须与结束日成对提供）"
+        ),
+    )
+    interval_history.add_argument(
+        "--out-of-sample-end",
+        default=None,
+        type=_parse_date,
+        help=(
+            "可选：验证区间结束交易日（Asia/Shanghai，含端点，YYYY-MM-DD；"
+            "须与开始日成对提供）"
+        ),
+    )
     return parser
 
 
@@ -982,6 +1051,8 @@ async def _run(args: argparse.Namespace) -> int:
                 return experiment_retry_command(args)
             if args.experiment_command == "retry-history":
                 return experiment_retry_history_command(args)
+            if args.experiment_command == "interval-history":
+                return experiment_interval_history_command(args)
             raise SystemExit(f"未知实验子命令：{args.experiment_command}")
         raise SystemExit(f"未知子命令：{args.command}")
     except (AppException, SQLAlchemyError, ValueError, OSError) as exc:
@@ -3034,10 +3105,6 @@ def _print_summary(directory: Path) -> None:
     print(f"结果目录：{directory}")
 
 
-if __name__ == "__main__":  # pragma: no cover - 入口
-    raise SystemExit(main())
-
-
 _RETRY_STATUS_LABELS: dict[str, str] = {
     RUN_STATUS_COMPLETED: "已完成",
     RUN_STATUS_FAILED: "失败",
@@ -3259,3 +3326,280 @@ def experiment_retry_history_command(args: argparse.Namespace) -> int:
     )
     _print_retry_history(history)
     return 0
+
+_HISTORY_CLASSIFICATION_LABELS: dict[str, str] = {
+    HISTORY_ATTEMPT_FIRST_VALIDATION: "首次验证",
+    HISTORY_ATTEMPT_FAILURE_RETRY: "原配置失败重试",
+    HISTORY_ATTEMPT_PARAMETER_CHANGE_REVALIDATION: "改参复验",
+    HISTORY_ATTEMPT_SAME_CONFIG_REVALIDATION: "同配置重复验证",
+}
+
+
+def _history_classification_label(
+    classification: str,
+    reviewed_prior_result: bool,
+) -> str:
+    if classification == HISTORY_ATTEMPT_PARAMETER_CHANGE_REVALIDATION:
+        if reviewed_prior_result:
+            return "看过样本外结果后的改参复验"
+        return "改参复验（此前尚无已完成样本外结果）"
+    return _HISTORY_CLASSIFICATION_LABELS.get(
+        classification, classification
+    )
+
+
+def _format_history_change_value(value: int | str | None) -> str:
+    if value is None:
+        return "（无）"
+    return str(value)
+
+
+def _format_history_parameter_changes(
+    changes: Sequence[HistoryParameterChange],
+) -> str:
+    if not changes:
+        return "无"
+    rendered: list[str] = []
+    for change in changes:
+        if change.field == "strategy_id":
+            label = "策略标识"
+        elif change.field == "strategy_version":
+            label = "策略版本"
+        elif change.field.startswith("parameters."):
+            label = f"参数 {change.field.removeprefix('parameters.')}"
+        else:
+            label = change.field
+        rendered.append(
+            f"{label}: {_format_history_change_value(change.previous)} → "
+            f"{_format_history_change_value(change.current)}"
+        )
+    return "；".join(rendered)
+
+
+def _print_interval_history_freeze(
+    freeze: IntervalHistoryFreeze,
+    index: int,
+    total: int,
+) -> None:
+    print(f"  --- 冻结记录 {index}/{total} ---")
+    print(f"  冻结标识：{freeze.freeze_id}")
+    print(f"  冻结创建时间：{format_utc_datetime(freeze.created_at)}")
+    print(f"  预览实验标识：{freeze.preview_experiment_id}")
+    print(f"  样本内运行记录标识：{freeze.experiment_run_id}")
+    print(f"  策略：{freeze.strategy_id}（版本 {freeze.strategy_version}）")
+    print(
+        f"  冻结参数：{_format_experiment_parameters(freeze.parameters)}"
+    )
+    print(
+        "  复验分类："
+        f"{_history_classification_label(freeze.classification, freeze.reviewed_prior_result)}"
+    )
+    print(
+        "  是否在已有已完成样本外结果后复验："
+        f"{'是' if freeze.reviewed_prior_result else '否'}"
+    )
+    print(
+        "  相对前一验证的参数变化："
+        f"{_format_history_parameter_changes(freeze.parameter_changes)}"
+    )
+    print(f"  选择依据：{freeze.selection_rationale}")
+    print(
+        f"  目标指标：{freeze.target_metric}；"
+        f"排序方向：{freeze.sort_direction}"
+    )
+    print(
+        f"  样本内请求区间：{freeze.in_sample.start_date.isoformat()} → "
+        f"{freeze.in_sample.end_date.isoformat()}"
+    )
+    print(
+        f"  样本外请求区间：{freeze.out_of_sample.start_date.isoformat()} → "
+        f"{freeze.out_of_sample.end_date.isoformat()}"
+    )
+    print(
+        "  本冻结记录下独立样本外验证次数："
+        f"{freeze.original_attempt_count}；"
+        f"原配置失败重试次数：{freeze.retry_count}"
+    )
+    _print_report_conditions(freeze.conditions)
+
+
+def _print_interval_history_attempt(
+    attempt: IntervalHistoryAttempt,
+    index: int,
+    total: int,
+) -> None:
+    print(f"  --- 尝试记录 {index}/{total} ---")
+    print(f"  尝试标识：{attempt.attempt_id}")
+    print(
+        "  尝试类型："
+        f"{_RETRY_ATTEMPT_KIND_LABELS.get(attempt.record_kind, attempt.record_kind)}"
+        f"（{attempt.record_kind}）"
+    )
+    print(
+        "  复验分类："
+        f"{_history_classification_label(attempt.classification, attempt.reviewed_prior_result)}"
+    )
+    print(f"  创建时间：{format_utc_datetime(attempt.created_at)}")
+    print(f"  冻结标识：{attempt.freeze_id}")
+    print(f"  预览实验标识：{attempt.preview_experiment_id}")
+    print(f"  样本内运行记录标识：{attempt.experiment_run_id}")
+    print(
+        f"  策略：{attempt.strategy_id}（版本 {attempt.strategy_version}）"
+    )
+    print(f"  参数：{_format_experiment_parameters(attempt.parameters)}")
+    print(
+        f"  目标指标：{attempt.target_metric}；"
+        f"排序方向：{attempt.sort_direction}"
+    )
+    if attempt.parameter_changes:
+        print(
+            "  相对前一验证的参数变化："
+            f"{_format_history_parameter_changes(attempt.parameter_changes)}"
+        )
+    print(
+        "  是否已有已完成样本外结果："
+        f"{'是' if attempt.reviewed_prior_result else '否'}"
+    )
+    if attempt.previous_attempt_id is not None:
+        previous_kind = attempt.previous_attempt_kind or "未记录"
+        print(
+            "  前一次尝试类型："
+            f"{_RETRY_ATTEMPT_KIND_LABELS.get(previous_kind, previous_kind)}"
+            f"（{previous_kind}）"
+        )
+        print(f"  前一次尝试标识：{attempt.previous_attempt_id}")
+        print(f"  前一次失败原因：{attempt.previous_failure_reason}")
+    print(f"  状态：{_RETRY_STATUS_LABELS[attempt.status]}")
+    if attempt.status == RUN_STATUS_COMPLETED:
+        print(f"  运行标识：{attempt.run_id}")
+        print(f"  行情快照：{attempt.data_snapshot_id}")
+        metrics = attempt.metrics or {}
+        rendered = "；".join(
+            f"{key}={_format_run_metric_value(metrics, key)}"
+            for key in _RUN_METRIC_KEYS
+        )
+        print(f"  指标：{rendered}")
+        print(
+            f"  目标指标 {attempt.target_metric}："
+            f"{_format_run_metric_value(metrics, attempt.target_metric)}"
+        )
+    else:
+        print(f"  失败原因：{attempt.failure_reason}")
+
+
+def _print_validation_interval_history(
+    report: ValidationIntervalHistoryReport,
+) -> None:
+    """打印只读验证区间复用与调参追溯摘要。"""
+    print(
+        "验证区间复用与调参追溯（只读已发布实验记录；未访问行情库、数据库、"
+        "结果包或当前策略声明，未执行策略）"
+    )
+    if report.freeze_id_filter is not None:
+        print(
+            f"筛选条件：冻结标识 {report.freeze_id_filter}"
+            "（查回该冻结所在验证区间的全部相关记录）"
+        )
+    elif (
+        report.out_of_sample_start_filter is not None
+        and report.out_of_sample_end_filter is not None
+    ):
+        print(
+            "筛选条件：验证区间 "
+            f"{report.out_of_sample_start_filter.isoformat()} → "
+            f"{report.out_of_sample_end_filter.isoformat()}"
+        )
+    else:
+        print("筛选条件：全部验证区间")
+    print(f"研究提示：{HISTORY_RESEARCH_HINT}")
+    if not report.intervals:
+        print("结果：未发现任何已发布验证区间记录")
+        return
+    total = len(report.intervals)
+    for interval_index, history in enumerate(
+        report.intervals, start=1
+    ):
+        _print_interval_history_section(
+            history, interval_index, total
+        )
+    print(f"研究提示：{HISTORY_RESEARCH_HINT}")
+
+
+def _print_interval_history_section(
+    history: ValidationIntervalHistory,
+    index: int,
+    total: int,
+) -> None:
+    print(
+        f"========== 验证区间 {index}/{total}："
+        f"{history.start_date.isoformat()} → "
+        f"{history.end_date.isoformat()} =========="
+    )
+    print(
+        f"请求验证区间：{history.start_date.isoformat()} → "
+        f"{history.end_date.isoformat()}（Asia/Shanghai，端点包含）"
+    )
+    print(
+        "实际区间："
+        f"{format_utc_datetime(history.first_session)} → "
+        f"{format_utc_datetime(history.last_session)}"
+    )
+    print(f"会话数：{history.session_count}")
+    print(
+        f"区间复用标记：{'已复用' if history.reused else '未复用'}"
+    )
+    print(f"是否已复用：{'是' if history.reused else '否'}")
+    print(f"复用说明：{history.reuse_reason}")
+    print(
+        "相关实验标识（预览实验）："
+        + (
+            "，".join(history.related_experiment_ids)
+            if history.related_experiment_ids
+            else "无"
+        )
+    )
+    print(
+        "相关样本内运行记录标识："
+        + (
+            "，".join(history.related_experiment_run_ids)
+            if history.related_experiment_run_ids
+            else "无"
+        )
+    )
+    print(
+        f"冻结记录数：{history.freeze_count}；"
+        f"独立样本外验证次数：{history.original_attempt_count}；"
+        f"原配置失败重试次数：{history.retry_count}"
+    )
+    print("冻结与选择记录（按验证先后顺序）：")
+    for freeze_index, freeze in enumerate(history.freezes, start=1):
+        _print_interval_history_freeze(
+            freeze, freeze_index, len(history.freezes)
+        )
+    print(
+        "样本外验证尝试记录（按时间顺序，含原尝试与失败重试；"
+        "区分原配置失败重试与看过结果后的改参复验）："
+    )
+    if not history.attempts:
+        print("  无（该验证区间尚无已发布样本外验证尝试）")
+        return
+    for attempt_index, attempt in enumerate(history.attempts, start=1):
+        _print_interval_history_attempt(
+            attempt, attempt_index, len(history.attempts)
+        )
+
+
+def experiment_interval_history_command(args: argparse.Namespace) -> int:
+    """执行 ``experiment interval-history``：只读查询区间复用与调参追溯。"""
+    report = load_validation_interval_history(
+        args.experiment_root,
+        freeze_id=args.freeze_id,
+        out_of_sample_start=args.out_of_sample_start,
+        out_of_sample_end=args.out_of_sample_end,
+    )
+    _print_validation_interval_history(report)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - 入口
+    raise SystemExit(main())

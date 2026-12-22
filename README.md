@@ -16,8 +16,9 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
 `python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
 `python -m app.cli.backtest experiment run-out-of-sample`、只读分段报告
-`python -m app.cli.backtest experiment report` 与失败重试 / 只读重试历史
-`python -m app.cli.backtest experiment retry|retry-history`（独立实验根目录发布不可变预览、
+`python -m app.cli.backtest experiment report`、失败重试 / 只读重试历史
+`python -m app.cli.backtest experiment retry|retry-history` 与验证区间复用 / 调参追溯
+`python -m app.cli.backtest experiment interval-history`（独立实验根目录发布不可变预览、
 运行、冻结、样本外运行与重试记录；预览只核对配置与参考交易日历，不执行策略、不读取候选或样本外价格；
 运行按预览顺序执行样本内有效组合，每组独立运行并原子发布结果包，单组失败不影响其他结果；
 排序只读核对结果包行情快照 / 固定条件 / 环境与指标记录一致性，有异常即停止跨条件排序，
@@ -33,7 +34,10 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 断开行情库与数据库仍可复盘且不改写原记录；失败重试按阶段与原尝试定位最新失败项，保留原
 参数 / 条件 / 区间 / 失败原因并追加不可变重试记录关联前一次尝试，样本外只复用有效冻结候选与
 原区间、缺少冻结或配置变化即拒绝且不自动换参，成功产生独立结果包、失败保留原因且不覆盖旧
-记录或已完成结果，只读重试历史可追溯完整尝试链；单标的
+记录或已完成结果，只读重试历史可追溯完整尝试链；验证区间复用历史只读扫描全部冻结、
+样本外运行与重试记录，按样本外区间归组并标明是否已复用及相关实验 / 冻结 / 验证记录，
+区分首次验证、原配置失败重试、看过样本外结果后的改参复验与同配置重复验证，改参复验
+列出相对前一验证的策略 / 参数变化，标记仅作研究提示、不阻止实验或调整排序；单标的
 日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
@@ -64,13 +68,15 @@ P0 策略研究与回测对比验收见
   `python -m app.cli.backtest experiment rank`、候选参数显式选择冻结
   `python -m app.cli.backtest experiment freeze|show-freeze`、独立样本外回测
   `python -m app.cli.backtest experiment run-out-of-sample`、只读分段报告
-  `python -m app.cli.backtest experiment report` 与失败重试 / 只读重试历史
-  `python -m app.cli.backtest experiment retry|retry-history`（预览只核对配置与参考日历，
+  `python -m app.cli.backtest experiment report`、失败重试 / 只读重试历史
+  `python -m app.cli.backtest experiment retry|retry-history` 与验证区间复用 / 调参追溯
+  `python -m app.cli.backtest experiment interval-history`（预览只核对配置与参考日历，
   运行按预览顺序执行样本内有效组合并原子发布结果包与独立运行记录，排序只读核对快照 /
   固定条件一致性并稳定排序，冻结显式选择合格候选并保存依据且只读可查回，样本外仅从有效
   冻结记录启动并独立发布结果包与不可变样本外运行记录，分段报告只读关联两段记录并独立展示
   指标与限制，失败重试按阶段与原尝试追加不可变尝试并保留原因 / 关联前次 / 不覆盖旧记录或
-  已完成结果，只读历史可追溯完整尝试链），以及只读结果查询
+  已完成结果，只读历史可追溯完整尝试链，验证区间历史按区间标明是否复用并区分失败重试 /
+  改参复验 / 同配置重复验证且只读不改写任何文件），以及只读结果查询
   `GET /api/v1/backtests`（支持策略 / 版本 / 标的 / 创建时间筛选的稳定分页列表）、
   `GET /api/v1/backtests/{run_id}`
   （按 `run_id` 精确发现、不把标识拼入路径、不访问行情库或数据库、不重算指标）与
@@ -103,7 +109,7 @@ vnpy/                            # 仓库根目录
 │   ├── scripts/                 # 开发 / 数据侧脚本（gen_schema、_meta、布局、时间与归属迁移等）
 │   ├── app/
 │   │   ├── main.py              # 应用工厂 + 生命周期 + 中间件装配
-│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history
+│   │   ├── cli/                 # 命令行入口（python -m app.cli.<name>）：db.py 建库、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history/interval-history
 │   │   ├── api/
 │   │   │   ├── deps.py          # SessionDep / SettingsDep / PaginationDep / ServiceDep / MarketStoreDep
 │   │   │   ├── router.py        # 聚合 v1 路由
@@ -117,7 +123,7 @@ vnpy/                            # 仓库根目录
 │   │   ├── models/              # base.py（Base + TimestampMixin）、item.py、market_data.py（instruments）、trading.py
 │   │   ├── schemas/             # common.py、health.py、item.py、market_data.py、trading.py
 │   │   ├── crud/                # base.py（通用 CRUD）、item.py、instruments.py、trading.py
-│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行、样本内指标排序、独立样本外回测与留痕）
+│   │   ├── services/            # market_store.py（Parquet + DuckDB 行情库）、market_ledger.py（批次账本 / 事务恢复）、item.py、trading/（OMS、运行时、持久化、查询）、backtest/（真实日线、归属校验、结果包、发布、指标、只读查看、离线对比、实验预览、样本内批量执行、样本内指标排序、独立样本外回测、验证区间复用 / 调参追溯与留痕）
 │   │   └── utils/               # pagination.py、timezone.py（UTC 边界）
 │   ├── tests/                   # conftest.py、接口 / 领域 / 端口契约 / OMS / 持久化测试
 │   ├── Dockerfile
@@ -576,6 +582,14 @@ python -m app.cli.backtest experiment retry-history \
     --attempt-id '<experiment_run_id | out_of_sample_run_id | retry_id>' \
     [--combination-ordinal '<positive_integer>'] \
     --experiment-root '<experiment_root>'
+
+# 验证区间复用与调参追溯：只读按冻结标识、显式样本外区间或全部区间查询历史标记
+# （不访问行情库 / 数据库 / 结果包 / 当前策略声明，不改写任何文件）
+python -m app.cli.backtest experiment interval-history \
+    --experiment-root '<experiment_root>' \
+    [--freeze-id '<experiment_freeze_id>'] \
+    [--out-of-sample-start '<YYYY-MM-DD>' \
+     --out-of-sample-end '<YYYY-MM-DD>']
 ```
 
 - `strategies` 只读本地显式登记表，按策略标识、版本稳定排序，打印用途、适用周期、
@@ -760,6 +774,20 @@ python -m app.cli.backtest experiment retry-history \
   运行标识 / 快照 / 指标或失败原因；不访问行情库、数据库、当前策略声明或结果包，不执行策略、
   不改写任何文件，未知 / 冲突 / 损坏 / 分叉或配置篡改链拒绝。设计决策见
   [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
+- `experiment interval-history` 只读按 `--experiment-root` 扫描全部已发布冻结、样本外运行
+  与失败重试记录，按请求的样本外验证区间归组；可传 `--freeze-id` 或成对的
+  `--out-of-sample-start` / `--out-of-sample-end`（两者不能同时使用；拒绝缺项、逆序、
+  非法格式、未知冻结与未找到区间），不传筛选时列出全部区间。每个区间标明是否已复用
+  （同一区间多个冻结记录，或样本外原尝试与失败重试合计超过一次）及原因，列出相关预览
+  实验标识、样本内运行记录标识、全部冻结记录与全部样本外尝试（含原尝试与失败重试）；
+  冻结与尝试区分首次验证、原配置失败重试、看过样本外结果后的改参复验（列出相对前一验证
+  的策略 / 参数变化）、改参复验（此前尚无已完成样本外结果）与同配置重复验证。失败尝试
+  保持失败状态与原因、不标为成功；新建实验、更换候选或追加尝试不会抹掉或覆盖已有记录与
+  结果包。查询逐项核对记录严格解析、标识唯一、冻结 / 样本外 / 重试引用与固定配置一致、
+  重试链线性及同一请求区间实际会话一致，损坏 / 冲突 / 断链 / 篡改 / 会话不一致均拒绝且
+  不写文件；不访问行情库、数据库、结果包或当前策略声明，不执行策略、不发布新记录，进程
+  重启后仍可查回。复用与改参标记仅作研究提示，不自动禁止实验、不调整排序、不替研究者
+  作出取舍。设计决策见 [ADR-0016](docs/adr/0016-实验记录与留痕设计.md)。
 
 ### 结果包与指标
 
@@ -990,8 +1018,6 @@ npm run build          # 生产构建
   数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
-- 实验后续阶段：验证区间复用与调参追溯（已交付预览、样本内批量执行、样本内排序、
-  显式选择冻结、独立样本外回测、只读分段报告与失败重试 / 历史保留，见上方“回测 V2”小节）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；

@@ -85,7 +85,15 @@
   重试必须复核有效冻结记录及来源，复用冻结候选与原样本外区间，缺少冻结或配置被更改即拒绝且
   不自动换参；成功记录独立运行标识 / 快照 / 指标，失败保留原因且无结果字段；重试链严格线性，
   拒绝分叉 / 环 / 断链 / 损坏 / 篡改；只读历史不访问行情库 / 数据库 / 当前策略声明或结果包、
-  不执行策略、不改写文件；详见 ADR-0016）；口径见
+  不执行策略、不改写文件；详见 ADR-0016）与验证区间复用 / 调参追溯
+  `python -m app.cli.backtest experiment interval-history`（只读扫描全部已发布冻结、样本外
+  运行与失败重试记录，按请求的样本外验证区间归组并逐项核对严格解析、标识唯一、引用与固定
+  配置一致、重试链线性及同一请求区间实际会话一致；标明区间是否已复用及原因，列出相关
+  实验 / 冻结 / 验证记录，区分首次验证、原配置失败重试、看过样本外结果后的改参复验、
+  改参复验（此前尚无已完成样本外结果）与同配置重复验证，改参复验列出相对前一验证的策略 /
+  参数变化；失败不标成功，新建实验、更换候选或追加尝试不抹掉历史，进程重启后可只读查回；
+  不访问行情库 / 数据库 / 结果包 / 当前策略声明、不执行策略、不改写文件；标记仅作研究
+  提示，不自动禁止实验、不调整排序、不替研究者作出取舍；详见 ADR-0016）；口径见
   `docs/design/2026-12-21-回测V2设计与指标口径.md`。结果包只读查询 API
   `GET /api/v1/backtests/{run_id}` 从 `BACKTEST_RESULT_ROOT` 按运行标识发现并返回单次详情
   （不把标识拼入路径、不访问行情库或数据库、不重算指标、无写接口；详见 ADR-0008），
@@ -106,10 +114,10 @@
   `ingest_batch_id` 无复权归属与 `_meta` 批次账本，回测在策略调用 / 发布前严格校验归属
   （旧 `NULL` 行拒绝）；真实库迁移与切换待 #69 盘点方案及维护者明确批准。
   首版只交付单标的日线文件结果包、CLI、执行前实验预览、样本内批量执行、样本内指标排序、
-  候选显式选择冻结、独立样本外回测、只读分段报告、失败重试与只读重试历史，以及只读列表
-  （含筛选）/ 单次详情 / 逐日净值、持仓 / 执行事件账本 / 平仓交易明细 / 离线对比 API，
-  尚未接入写接口、数据库结果表、前端页面或任务调度，实验后续阶段（验证区间复用与调参追溯）
-  尚未交付；纸面 / 回放网关与 OMS 交易链路尚未开始；
+  候选显式选择冻结、独立样本外回测、只读分段报告、失败重试与只读重试历史、验证区间复用与
+  调参追溯（只读历史），以及只读列表（含筛选）/ 单次详情 / 逐日净值、持仓 / 执行事件账本 /
+  平仓交易明细 / 离线对比 API，尚未接入写接口、数据库结果表、前端页面或任务调度；
+  纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
 - 尚未包含：实时行情推送（tick）、任务队列、CI/CD（详见 README「尚未包含」）；
@@ -120,8 +128,8 @@
 ```text
 backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
-├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history
-├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比与实验预览 / 样本内批量执行 / 样本内指标排序 / 候选选择冻结 / 独立样本外回测 / 分段报告 / 留痕
+├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history/interval-history
+├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比与实验预览 / 样本内批量执行 / 样本内指标排序 / 候选选择冻结 / 独立样本外回测 / 分段报告 / 验证区间复用与调参追溯 / 留痕
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
 ├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务

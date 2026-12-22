@@ -47,6 +47,8 @@ __all__ = [
     "experiment_out_of_sample_run_directory_name",
     "experiment_retry_directory_name",
     "experiment_run_directory_name",
+    "discover_experiment_freeze_records",
+    "discover_experiment_out_of_sample_run_records",
     "discover_experiment_retry_records",
     "find_experiment_freeze",
     "find_experiment_out_of_sample_run",
@@ -732,6 +734,77 @@ def find_experiment_out_of_sample_run(
             f"运行记录目录（{names}），已停止"
         )
     return matches[0]
+
+
+def _discover_strict_record_entries(
+    experiment_root: Path | str,
+    *,
+    filename: str,
+    label: str,
+) -> list[tuple[Path, Mapping[str, Any]]]:
+    """只读枚举实验根下某类已发布记录目录，并严格拒绝损坏文件。
+
+    只扫描非隐藏直接子目录中的目标记录文件；文件存在但不是普通文件或内容
+    无法解析为 JSON 对象时明确拒绝，不静默跳过损坏记录。结果按目录名稳定排序。
+    """
+    root = _existing_experiment_root(experiment_root)
+    results: list[tuple[Path, Mapping[str, Any]]] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        record_path = entry / filename
+        if not record_path.exists():
+            continue
+        payload = (
+            _read_json_object(record_path)
+            if record_path.is_file()
+            else None
+        )
+        if payload is None:
+            raise ValueError(
+                f"已发布{label} {entry.name}/{filename} "
+                "无法解析为 JSON 对象或已损坏，已停止"
+            )
+        results.append((entry, payload))
+    return results
+
+
+def discover_experiment_freeze_records(
+    experiment_root: Path | str,
+) -> list[tuple[Path, Mapping[str, Any]]]:
+    """只读枚举实验根下所有已发布候选选择与冻结记录目录。
+
+    只扫描非隐藏直接子目录中的 ``experiment-freeze.json``；已发布记录若缺失
+    文件内容或无法解析为 JSON 对象则明确拒绝，避免损坏记录被静默跳过而丢失
+    区间使用事实。结果按目录名稳定排序。
+
+    :raises ValueError: 实验根不存在或发现损坏的冻结记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    return _discover_strict_record_entries(
+        experiment_root,
+        filename=EXPERIMENT_FREEZE_FILENAME,
+        label="冻结记录",
+    )
+
+
+def discover_experiment_out_of_sample_run_records(
+    experiment_root: Path | str,
+) -> list[tuple[Path, Mapping[str, Any]]]:
+    """只读枚举实验根下所有已发布样本外运行记录目录。
+
+    只扫描非隐藏直接子目录中的 ``experiment-out-of-sample-run.json``；已发布
+    记录若缺失文件内容或无法解析为 JSON 对象则明确拒绝，避免损坏记录被静默
+    跳过而丢失区间使用事实。结果按目录名稳定排序。
+
+    :raises ValueError: 实验根不存在或发现损坏的样本外运行记录
+    :raises NotADirectoryError: 实验根路径存在但不是目录
+    """
+    return _discover_strict_record_entries(
+        experiment_root,
+        filename=EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME,
+        label="样本外运行记录",
+    )
 
 
 def discover_experiment_retry_records(
