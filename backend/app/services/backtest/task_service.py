@@ -463,6 +463,8 @@ class BacktestTaskService:
                 current = state.tasks.get(task_id)
                 if current is None:
                     raise TaskTransitionError("任务记录不存在")
+                if current.is_terminal:
+                    raise TaskTransitionError("任务已进入终态，不可再迁移")
                 updated = transform(current, now)
                 active_task_id = (
                     None

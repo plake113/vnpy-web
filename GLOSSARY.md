@@ -318,5 +318,8 @@ P2 实验在独立实验根目录内按阶段追加不可变记录的方式：�
 **任务失败阶段与可修正原因**：
 任务执行按 `preparing`（配置还原、元数据读取与交易规格组装）→ `loading`（参考交易日历、区间与候选日线加载、逐会话对齐与批次归属校验）→ `simulating`（V2 引擎运行）→ `packaging`（结果包构建）→ `publishing` 单调推进，失败保留当时阶段。执行失败任务仍为 HTTP 200 的 `failed` 记录，`error.code = "BACKTEST_TASK_EXECUTION_FAILED"`，`error.message` 为脱敏稳定提示，`error.details` 含稳定 `reason`（如 `PRICE_TICK_CONFLICT`、`REFERENCE_CALENDAR_MISMATCH`、`CANDIDATE_BARS_MISSING`、`ATTRIBUTION_REJECTED`）、可修正的请求字段 `fields`（如有）与 `instrument_key` / `start_date` / `end_date` 标的区间；不产生结果包、不暴露运行标识、不泄露原始异常或本机路径。修正请求字段或行情批次后用新的 `Idempotency-Key` 提交即可，原失败记录继续按 `task_id` 可查且内容不被覆盖。
 
+**回测任务阶段与时刻 (`stage` / `can_cancel` / 任务时间戳)**：
+任务详情持久返回 `created_at`、`started_at`、`updated_at` 与 `finished_at`（统一 UTC）。`accepted` 记录 `stage = null`、`started_at = null`、`finished_at = null` 且 `updated_at = created_at`；执行器开始处理时写入 `started_at` 并进入 `preparing`，随后按 `loading` → `simulating` → `packaging` → `publishing` 单调推进并在每次阶段迁移更新 `updated_at`，未结束任务的 `finished_at` 保持 `null`；终态保留最后执行阶段并写入 `finished_at`，此后任何状态迁移或查询都不再改写记录。`can_cancel` 仅在 `accepted` / `running` 为真，`publishing` 与终态均为假。任务详情与原只读结果查询不触发恢复、发布或重新计算；后台计算进行期间健康检查、任务查询与历史结果读取仍可响应，查询前后隐藏状态文件与已有结果包字节保持不变。
+
 **回测任务离线复盘与任务结果分离**：
 回测任务身份 `task_id` 回答一次请求的调度与执行状态，已发布结果包身份 `run_id` 回答实际产生的回测结果；只有 `succeeded` 任务暴露 `run_id`，失败、取消或中断任务没有结果入口且不能从结果接口查到。成功任务返回的 `run_id` 可直接定位原只读结果接口的列表、详情、逐日、持仓、执行与平仓交易明细，复盘不依赖数据库、行情库、合约元数据或隐藏任务状态，不重算指标、不改写结果包，六类结果产物在查询前后逐字节不变。CLI 发布的历史结果包保持纯结果语义、不补造任务记录；结果包被移走或损坏时，原结果查询保留既有 `404 BACKTEST_RESULT_NOT_FOUND` / `409 BACKTEST_RESULT_CORRUPT` 错误，任务详情仍记录曾经成功及原 `run_id`。任务标识与运行标识只按精确匹配查找，不会被解释为文件路径，响应不泄露本机路径。

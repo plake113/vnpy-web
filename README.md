@@ -1124,6 +1124,15 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   会话读取合约元数据，独立打开并在结束时关闭 `MarketStore`，不共享请求作用域资源。
   后台按 `accepted` → `running`（`preparing` → `loading` → `simulating` →
   `packaging`）推进任务，并在打包完成后预分配运行标识。
+- 任务详情持久记录 `created_at`、`started_at`、`updated_at` 与 `finished_at`（统一
+  UTC）：`accepted` 尚未开始，`stage` / `started_at` / `finished_at` 均为空且
+  `updated_at = created_at`；执行器开始时写入 `started_at` 并进入 `preparing`，
+  随后按 `loading` → `simulating` → `packaging` → `publishing` 单调推进并在阶段
+  迁移时更新 `updated_at`，未结束时 `finished_at` 保持为空；终态保留最后执行阶段
+  并写入 `finished_at`，此后任何迁移或查询都不再改写记录。`can_cancel` 仅在
+  `accepted` / `running` 为真，`publishing` 与终态为假。后台计算暂停或进行期间，
+  健康检查、任务查询与原只读结果接口仍可响应；任务与结果查询只读，不触发恢复、
+  发布或重新计算，查询前后状态文件与已有结果包字节保持不变。
 - 进入发布前，服务在短状态锁内把任务从 `running` 切到 `publishing`，同时持久化内部
   发布意图（预分配 `run_id`、预期 `manifest.json` 字节 SHA-256 与解析后的实际交易
   规格）；发布意图落盘成功后才调用现有同卷原子发布。发布后按运行标识扫描可见结果

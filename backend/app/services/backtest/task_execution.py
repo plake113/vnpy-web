@@ -7,7 +7,10 @@
 - 每次执行独立创建 SQLAlchemy 异步引擎 / 会话读取合约元数据，完成后释放引擎；
 - 每次执行独立打开并在 ``finally`` 中关闭 :class:`MarketStore`；
 - 复用 :func:`prepare_single_backtest` 与
-  :func:`publish_prepared_single_backtest`，不拼装 CLI 命令。
+  :func:`publish_prepared_single_backtest`，不拼装 CLI 命令；
+- 开始执行时写入 ``started_at`` 并按 ``preparing`` → ``loading`` → ``simulating``
+  → ``packaging`` → ``publishing`` 单调推进阶段，每次迁移更新 ``updated_at``；
+  终态保留最后阶段并写入 ``finished_at``，时间统一使用 UTC，终态后不再改写。
 
 发布前预分配运行标识并保存内部发布意图（运行标识、预期 manifest 字节的
 SHA-256 与实际交易规格）；发布意图先随任务状态原子落盘，之后才调用原子发布。
