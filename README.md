@@ -87,9 +87,12 @@ P1 只读结果 API 与 P2 样本外验证验收见
   `GET /api/v1/backtests/{run_id}/positions`（逐日持仓分页明细）、
   `GET /api/v1/backtests/{run_id}/executions`（执行事件账本分页明细）与
   `GET /api/v1/backtests/{run_id}/trades`（平仓交易分页明细）与
-  `GET /api/v1/backtests/compare`（按基准 A / 候选 B 运行标识离线对比），以及离线策略目录
+  `GET /api/v1/backtests/compare`（按基准 A / 候选 B 运行标识离线对比）、离线策略目录
   `GET /api/v1/backtest-strategies`（分页列出已登记日线策略、用途、周期、静态窗口下限、
-  参数声明与关联约束，不访问数据库、行情库或结果根）；
+  参数声明与关联约束，不访问数据库、行情库或结果根）与配置预检
+  `POST /api/v1/backtest-tasks/validate`（离线校验配置结构、策略参数与最小观察窗口，
+  返回规范化请求及仍需运行时核对的数据项，不访问数据库、行情库或结果根，不写任务、
+  不占名额）；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -978,6 +981,43 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 “链路验证”。响应只暴露离线声明，不包含实例工厂、校验回调、窗口计算回调或本机路径。
 非法分页参数返回统一 `422` 错误结构与 `details` 字段位置；查询不依赖写入开关、数据库、
 行情库、元数据或结果根，也不产生任何文件写入。
+
+### 配置预检 API
+
+`POST /api/v1/backtest-tasks/validate` 离线预检单次日线回测配置（实现票 #117 · BT04）：
+校验必填配置结构、策略标识与版本、策略参数、合约键（`symbol.MIC`）、日期先后、
+初始资金、回看窗口与交易条件，返回**规范化请求**、按策略与参数计算的**实际最小滚动
+观察窗口**，以及仍需在运行时核对的 `runtime_checks_required` 数据项与提示 `notice`。
+请求示例：
+
+```json
+{
+  "strategy_id": "dual-ma-long",
+  "strategy_version": "1",
+  "strategy_parameters": { "fast_period": 5, "slow_period": 20 },
+  "instrument_key": "600000.XSHG",
+  "start_date": "2024-01-01",
+  "end_date": "2024-01-24",
+  "initial_capital": "100000",
+  "lookback_bars": 21,
+  "risk_free_rate_annual": "0",
+  "min_trade_unit": 100,
+  "slippage": "0",
+  "fee_per_unit": "0"
+}
+```
+
+- 双均线 5/20 与 10/20 均返回 `required_lookback_bars = 21`；`lookback_bars` 小于实际
+  窗口、快慢周期相等或未知策略版本返回统一 `422` 错误结构与字段位置（`details`），
+  基础非法输入（重复 JSON 键、布尔冒充整数、非法 MIC、逆序日期、同时提供两个来源字段、
+  超范围十进制等）同样返回字段级反馈且不回显提交的路径或表达式值。
+- 无参数策略必须显式传入空对象 `strategy_parameters: {}`，省略该字段返回 `422`。
+- 规范化请求统一十进制规范字符串、策略参数按名排序并保留 ISO 日期；`price_tick` 省略时
+  输出 `null` 以区别于显式值，可选复跑来源字段仅在提供时输出。
+- 预检是纯配置校验：不访问数据库、行情库、结果根或写入开关，不读取候选价格、不验证
+  行级批次归属或真实交易日历、不创建任务、不占执行名额、不写任何文件；`notice` 与
+  `runtime_checks_required` 明确说明合约元数据、交易日历、行情完整性与批次归属仍需在
+  实际运行时核对。
 
 ## API 约定
 

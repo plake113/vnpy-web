@@ -274,6 +274,13 @@ from app.services.backtest.package import (
     ResultPackage,
     build_result_package,
 )
+from app.services.backtest.preflight import (
+    PREFLIGHT_NOTICE,
+    RUNTIME_CHECKS_REQUIRED,
+    decode_backtest_request_json,
+    validate_backtest_preflight,
+    validate_backtest_request,
+)
 from app.services.backtest.publish import (
     publish_result_package,
     result_directory_name,
@@ -431,10 +438,12 @@ __all__ = [
     "EXPERIMENT_RETRY_SCHEMA_VERSION",
     "EXPERIMENT_RETRY_TEMP_DIR_PREFIX",
     "EXPERIMENT_RUN_TEMP_DIR_PREFIX",
+    "PREFLIGHT_NOTICE",
     "PREVIOUS_ATTEMPT_KIND_EXPERIMENT_RETRY",
     "PREVIOUS_ATTEMPT_KIND_IN_SAMPLE_COMBINATION",
     "PREVIOUS_ATTEMPT_KIND_OUT_OF_SAMPLE_RUN",
     "RETRY_STATUSES",
+    "RUNTIME_CHECKS_REQUIRED",
     "RUN_STATUSES",
     "RUN_STATUS_COMPLETED",
     "RUN_STATUS_FAILED",
@@ -515,6 +524,7 @@ __all__ = [
     "build_result_package",
     "compare_result_packages",
     "compare_result_views",
+    "decode_backtest_request_json",
     "discover_experiment_freeze_records",
     "discover_experiment_out_of_sample_run_records",
     "discover_experiment_retry_records",
@@ -573,6 +583,8 @@ __all__ = [
     "BarAttribution",
     "load_daily_bars_with_attribution",
     "validate_backtest_configuration",
+    "validate_backtest_preflight",
+    "validate_backtest_request",
     "validate_candidate_attribution",
     "validate_candidate_bars",
     "validate_experiment_freeze_descriptor",

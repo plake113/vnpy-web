@@ -106,6 +106,21 @@ class ServiceUnavailableError(AppException):
     code = "SERVICE_UNAVAILABLE"
 
 
+class ValidationFailedError(AppException):
+    """请求体字段校验失败（与 FastAPI 请求校验保持同一 422 错误结构）。"""
+
+    status_code = 422
+    code = "VALIDATION_ERROR"
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        details: Any = None,
+    ) -> None:
+        super().__init__(message or "请求参数校验失败", details=details)
+
+
 def _error_response(
     status_code: int,
     code: str,

@@ -116,7 +116,9 @@
   首版只交付单标的日线文件结果包、CLI、执行前实验预览、样本内批量执行、样本内指标排序、
   候选显式选择冻结、独立样本外回测、只读分段报告、失败重试与只读重试历史、验证区间复用与
   调参追溯（只读历史），以及只读列表（含筛选）/ 单次详情 / 逐日净值、持仓 / 执行事件账本 /
-  平仓交易明细 / 离线对比 API 与离线策略目录 API `GET /api/v1/backtest-strategies`，
+  平仓交易明细 / 离线对比 API、离线策略目录 API `GET /api/v1/backtest-strategies` 与
+  离线配置预检 API `POST /api/v1/backtest-tasks/validate`（返回规范化请求与实际最小
+  观察窗口，不访问数据库 / 行情库 / 结果根、不写任务、不占名额），
   尚未接入写接口、数据库结果表、前端页面或任务调度；
   纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
@@ -130,7 +132,7 @@
 backend/app/
 ├── api/         路由层：参数解析、依赖注入、调用 service、返回 schema
 ├── cli/         命令行入口（`python -m app.cli.<name>`）：db.py 建库（部署启动第一步）、market_history.py 行情导入、backtest.py 回测 run/show/strategies/compare 与 experiment preview/run/rank/freeze/show-freeze/run-out-of-sample/report/retry/retry-history/interval-history
-├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比与实验预览 / 样本内批量执行 / 样本内指标排序 / 候选选择冻结 / 独立样本外回测 / 分段报告 / 验证区间复用与调参追溯 / 留痕
+├── services/    业务层：事务边界、业务规则、异常转换、跨 CRUD 编排；market_store.py 是 Parquet 行情库唯一入口；backtest/ 是回测运行、结果包、发布、指标、只读查看、离线对比、离线策略目录与配置预检 / 实验预览 / 样本内批量执行 / 样本内指标排序 / 候选选择冻结 / 独立样本外回测 / 分段报告 / 验证区间复用与调参追溯 / 留痕
 ├── domain/      领域层：按业务概念拆分的纯 Python 模型（enums / market / orders 等），不镜像 vnpy 目录
 ├── integrations/ 外部系统端口与适配器：异步网关 Gateway / 历史数据源 DataFeed（CSV / TuShare / XT）
 ├── crud/        数据访问层：纯数据库读写，不提交事务

@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
     backtest_strategies,
+    backtest_tasks,
     backtests,
     health,
     items,
@@ -23,6 +24,11 @@ router.include_router(
     backtest_strategies.router,
     prefix="/backtest-strategies",
     tags=["backtest-strategies"],
+)
+router.include_router(
+    backtest_tasks.router,
+    prefix="/backtest-tasks",
+    tags=["backtest-tasks"],
 )
 router.include_router(backtests.router, prefix="/backtests", tags=["backtests"])
 router.include_router(trading.router, tags=["trading"])
