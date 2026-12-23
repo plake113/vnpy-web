@@ -46,10 +46,12 @@ from app.services.backtest.configuration import (
     ExplicitBacktestConfig,
     validate_backtest_configuration,
 )
+from app.services.backtest.encoding import canonical_decimal
 
 __all__ = [
     "PREFLIGHT_NOTICE",
     "RUNTIME_CHECKS_REQUIRED",
+    "canonicalize_backtest_request_shape",
     "decode_backtest_request_json",
     "validate_backtest_preflight",
     "validate_backtest_request",
@@ -475,6 +477,189 @@ def _parse_strategy_parameters(
                 break
         errors.append(_error(location, message, "value_error"))
         return None
+
+
+def _parse_strategy_parameters_shape(
+    payload: dict[str, object],
+    errors: list[dict[str, object]],
+) -> dict[str, int | str] | None:
+    """不访问策略登记表，按提交结构规范化参数并保留整数字段类型。"""
+    if "strategy_parameters" not in payload:
+        return None
+    raw = payload["strategy_parameters"]
+    if not isinstance(raw, dict):
+        errors.append(
+            _error(
+                ("body", "strategy_parameters"),
+                "strategy_parameters 必须是对象",
+                "dict_type",
+            )
+        )
+        return None
+    converted: dict[str, int | str] = {}
+    valid = True
+    for name in raw:
+        loc = ("body", "strategy_parameters", name)
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            errors.append(
+                _error(loc, "策略参数名必须是无首尾空白的非空字符串", "string_type")
+            )
+            valid = False
+            continue
+        value = raw[name]
+        if isinstance(value, bool):
+            errors.append(
+                _error(
+                    loc,
+                    f"策略参数 {name} 必须是整数或有限十进制字符串",
+                    "int_type",
+                )
+            )
+            valid = False
+            continue
+        if isinstance(value, int):
+            converted[name] = value
+            continue
+        if isinstance(value, str):
+            parsed = _decimal_from_text(value)
+            if parsed is None:
+                errors.append(
+                    _error(
+                        loc,
+                        f"策略参数 {name} 必须是有限十进制字符串",
+                        "decimal_string",
+                    )
+                )
+                valid = False
+                continue
+            converted[name] = canonical_decimal(
+                parsed, name=f"strategy_parameters.{name}"
+            )
+            continue
+        errors.append(
+            _error(
+                loc,
+                f"策略参数 {name} 必须是整数或有限十进制字符串",
+                "string_type",
+            )
+        )
+        valid = False
+    if not valid:
+        return None
+    return {name: converted[name] for name in sorted(converted)}
+
+
+def canonicalize_backtest_request_shape(payload: object) -> dict[str, Any]:
+    """按提交结构规范化请求，不解析策略描述符、参数语义或最小观察窗口。
+
+    用于已受理请求的幂等重放比对：只校验字段集合、必填项与基础类型边界，输出与
+    完整预检 ``normalized_request`` 相同的规范形状（十进制固定点无尾零、参数名
+    排序、显式 / 省略 ``price_tick`` 可区分），不访问策略登记表、数据库、行情库
+    或结果根。结构非法时抛出字段级 ``422``，由调用方回退到完整预检给出原始反馈。
+    """
+    if not isinstance(payload, dict):
+        raise ValidationFailedError(
+            details=[_error(("body",), "请求体必须是 JSON 对象", "object_type")]
+        )
+
+    errors: list[dict[str, object]] = []
+    for key in sorted(payload):
+        if key not in ALLOWED_REQUEST_FIELDS:
+            errors.append(
+                _error(("body", key), "不允许的字段", "extra_forbidden")
+            )
+    for key in REQUIRED_REQUEST_FIELDS:
+        if key not in payload:
+            errors.append(_error(("body", key), "缺少必填字段", "missing"))
+
+    strategy_id = _parse_non_empty_string(payload, "strategy_id", errors)
+    strategy_version = _parse_non_empty_string(payload, "strategy_version", errors)
+    instrument_key = _parse_instrument_key_field(payload, errors)
+    start_date = _parse_date_field(payload, "start_date", errors)
+    end_date = _parse_date_field(payload, "end_date", errors)
+    if start_date is not None and end_date is not None and start_date > end_date:
+        errors.append(
+            _error(
+                ("body", "end_date"),
+                "start_date 不能晚于 end_date",
+                "date_order",
+            )
+        )
+    initial_capital = _parse_decimal_field(
+        payload, "initial_capital", errors, strictly_positive=True
+    )
+    lookback_bars = _parse_positive_int_field(payload, "lookback_bars", errors)
+    risk_free_rate_annual = _parse_decimal_field(
+        payload, "risk_free_rate_annual", errors, non_negative=True
+    )
+    min_trade_unit = _parse_positive_int_field(payload, "min_trade_unit", errors)
+    price_tick = _parse_decimal_field(
+        payload, "price_tick", errors, strictly_positive=True
+    )
+    slippage = _parse_decimal_field(payload, "slippage", errors, non_negative=True)
+    fee_per_unit = _parse_decimal_field(
+        payload, "fee_per_unit", errors, non_negative=True
+    )
+    source_task_id = _parse_non_empty_string(payload, "source_task_id", errors)
+    source_run_id = _parse_non_empty_string(payload, "source_run_id", errors)
+    if "source_task_id" in payload and "source_run_id" in payload:
+        errors.append(
+            _error(
+                ("body", "source_run_id"),
+                "source_task_id 与 source_run_id 至多提供一个",
+                "value_error",
+            )
+        )
+    parameters = _parse_strategy_parameters_shape(payload, errors)
+
+    if errors:
+        raise ValidationFailedError(details=errors)
+    if (
+        strategy_id is None
+        or strategy_version is None
+        or parameters is None
+        or instrument_key is None
+        or start_date is None
+        or end_date is None
+        or initial_capital is None
+        or lookback_bars is None
+        or risk_free_rate_annual is None
+        or min_trade_unit is None
+        or slippage is None
+        or fee_per_unit is None
+    ):
+        raise ValidationFailedError(
+            details=[_error(("body",), "请求参数校验失败", "value_error")]
+        )
+
+    normalized: dict[str, Any] = {
+        "strategy_id": strategy_id,
+        "strategy_version": strategy_version,
+        "strategy_parameters": parameters,
+        "instrument_key": instrument_key,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "initial_capital": canonical_decimal(
+            initial_capital, name="initial_capital"
+        ),
+        "lookback_bars": lookback_bars,
+        "risk_free_rate_annual": canonical_decimal(
+            risk_free_rate_annual, name="risk_free_rate_annual"
+        ),
+        "min_trade_unit": min_trade_unit,
+        "price_tick": (
+            None
+            if price_tick is None
+            else canonical_decimal(price_tick, name="price_tick")
+        ),
+        "slippage": canonical_decimal(slippage, name="slippage"),
+        "fee_per_unit": canonical_decimal(fee_per_unit, name="fee_per_unit"),
+    }
+    if source_task_id is not None:
+        normalized["source_task_id"] = source_task_id
+    if source_run_id is not None:
+        normalized["source_run_id"] = source_run_id
+    return normalized
 
 
 def validate_backtest_request(

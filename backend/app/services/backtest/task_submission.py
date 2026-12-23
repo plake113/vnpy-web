@@ -8,10 +8,13 @@
   本机路径，也不写入任何状态；
 - 按 ``BACKTEST_TASKS_ENABLED`` 与 ``BACKTEST_RESULT_ROOT`` 检查写入前置条件：
   默认关闭、结果根未配置、不存在 / 不是目录或不可写时返回可区分的 ``503``，
-  不创建旁路目录、不写任务记录或结果包，也不访问数据库或行情库。
+  不创建旁路目录、不写任务记录或结果包，也不访问数据库或行情库；
+- 提供不访问策略登记表的提交结构归一化探针，供入口在完整预检前只读查找已受理
+  幂等记录（运行中 / 终态同键重放不要求原策略仍可用）；探针不输出错误、不写文件，
+  JSON / 请求头 / 基础结构非法时返回空并回退完整预检。
 
 任务状态记录、执行名额与后台执行由受理服务（:mod:`task_service`）和后台执行器
-（:mod:`task_execution`）接入；本模块只负责请求校验与写入前置门禁，不写任何文件。
+（:mod:`task_execution`）接入；本模块负责请求校验、重放探针与写入前置门禁，不写任何文件。
 """
 
 from __future__ import annotations
@@ -21,12 +24,17 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import ServiceUnavailableError, ValidationFailedError
 from app.domain.strategy_registry import StrategyRegistry
 from app.schemas.backtest_workflow import BacktestPreflightRead
-from app.services.backtest.preflight import validate_backtest_preflight
+from app.services.backtest.preflight import (
+    canonicalize_backtest_request_shape,
+    decode_backtest_request_json,
+    validate_backtest_preflight,
+)
 from app.services.backtest.query import (
     BACKTEST_RESULT_ROOT_NOT_CONFIGURED,
     BACKTEST_RESULT_ROOT_UNAVAILABLE,
@@ -40,8 +48,10 @@ __all__ = [
     "BACKTEST_TASKS_DISABLED",
     "IDEMPOTENCY_KEY_HEADER",
     "PreparedBacktestTaskSubmission",
+    "ProbedTaskSubmission",
     "ensure_task_write_ready",
     "parse_idempotency_key",
+    "probe_task_submission_replay",
     "resolve_task_query_root",
     "validate_task_submission",
 ]
@@ -64,6 +74,14 @@ class PreparedBacktestTaskSubmission:
 
     idempotency_key: str
     preflight: BacktestPreflightRead
+
+
+@dataclass(frozen=True, slots=True)
+class ProbedTaskSubmission:
+    """仅通过结构归一化与请求头校验的提交快照，用于幂等重放预判。"""
+
+    idempotency_key: str
+    canonical_request: dict[str, Any]
 
 
 def _header_error(message: str, type_: str) -> dict[str, object]:
@@ -143,6 +161,28 @@ def validate_task_submission(
     return PreparedBacktestTaskSubmission(
         idempotency_key=key,
         preflight=preflight,
+    )
+
+
+def probe_task_submission_replay(
+    raw_body: bytes | str,
+    idempotency_key: str | None,
+) -> ProbedTaskSubmission | None:
+    """尝试只按提交结构规范化请求，用于在完整预检前查找已受理任务。
+
+    不访问策略登记表、数据库、行情库或结果根。JSON、请求头或基础结构非法时
+    返回 ``None``，由调用方回退到 :func:`validate_task_submission` 以获得与
+    普通提交一致的字段级 ``422`` 反馈；本函数自身不输出错误、不写任何文件。
+    """
+    try:
+        payload = decode_backtest_request_json(raw_body)
+        key = parse_idempotency_key(idempotency_key)
+        canonical = canonicalize_backtest_request_shape(payload)
+    except ValidationFailedError:
+        return None
+    return ProbedTaskSubmission(
+        idempotency_key=key,
+        canonical_request=canonical,
     )
 
 

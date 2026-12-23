@@ -9,8 +9,10 @@
   错误返回 ``422`` 字段级反馈，写入门禁不满足返回可区分的 ``503``，均不写任务、
   旁路目录或结果文件。取得唯一执行名额后把任务标识、规范化请求、提交键与创建
   时间原子写入结果根的隐藏状态文件并返回 ``202``（同键同配置重放返回 ``200``）；
-  同键异参或已有活动任务返回 ``409``；状态写入失败返回 ``503`` 且不确认受理；
-  执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。开启写开关时应用生命
+  重放先按提交结构归一化并在状态锁内只读查找已受理记录，运行中与终态均返回原任务，
+  忽略对象键顺序与十进制尾零，且不要求原策略仍登记或执行器仍可用；同键异参（含显式
+  ``price_tick`` 改为省略）或已有活动任务返回 ``409``；状态写入失败返回 ``503`` 且
+  不确认受理；执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。开启写开关时应用生命
   周期启动后台执行器：请求在受理记录落盘后返回 ``202``，后台独立管理数据库会话
   与行情读取资源，发布前保存内部发布意图，核对唯一完整结果包后才暴露 ``run_id``；
   执行器不可用时通过门禁仍返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``；
@@ -25,7 +27,7 @@ from typing import Annotated
 from fastapi import APIRouter, Header, Request, Response
 
 from app.api.deps import BacktestTaskExecutorDep, SettingsDep
-from app.core.exceptions import ServiceUnavailableError
+from app.core.exceptions import ConflictError, ServiceUnavailableError
 from app.schemas.backtest_workflow import (
     BacktestPreflightRead,
     BacktestTaskErrorRead,
@@ -41,6 +43,7 @@ from app.services.backtest.task_submission import (
     BACKTEST_TASK_STORAGE_UNAVAILABLE,
     IDEMPOTENCY_KEY_HEADER,
     ensure_task_write_ready,
+    probe_task_submission_replay,
     resolve_task_query_root,
     validate_task_submission,
 )
@@ -148,8 +151,37 @@ async def create_backtest_task(
         ),
     ],
 ) -> BacktestTaskRead:
-    """校验提交、取得唯一名额并持久化任务记录，再由执行器接管。"""
+    """校验提交、取得唯一名额并持久化任务记录，再由执行器接管。
+
+    回执丢失后的同键重放先按提交结构归一化并在状态锁内只读查找，命中时直接
+    返回原任务，不要求原策略仍登记、执行器仍可用或重新执行；结构非法或未命中
+    才进入完整预检与受理流程。
+    """
     raw = await request.body()
+    probe = probe_task_submission_replay(raw, idempotency_key)
+    if probe is not None:
+        try:
+            replay_root = resolve_task_query_root(settings)
+            replay_record = BacktestTaskService(
+                BacktestTaskStore(replay_root)
+            ).replay_existing(
+                probe.idempotency_key,
+                probe.canonical_request,
+            )
+        except ConflictError as exc:
+            ensure_task_write_ready(settings)
+            raise exc
+        except ServiceUnavailableError:
+            replay_record = None
+        if replay_record is not None:
+            ensure_task_write_ready(settings)
+            response.status_code = 200
+            response.headers["Location"] = (
+                f"{settings.api_v1_prefix}/backtest-tasks/"
+                f"{replay_record.task_id}"
+            )
+            return _task_read(replay_record)
+
     prepared = validate_task_submission(raw, idempotency_key)
     root = ensure_task_write_ready(settings)
     if executor is None:

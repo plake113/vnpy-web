@@ -96,8 +96,9 @@ P1 只读结果 API 与 P2 样本外验证验收见
   不写任务、不占名额）、任务提交入口 `POST /api/v1/backtest-tasks`（复用预检并校验
   必填 `Idempotency-Key`，按 `BACKTEST_TASKS_ENABLED` 与结果根可写性返回可区分的
   503；通过门禁时取得唯一执行名额并原子写入隐藏任务状态后返回 202 与 `Location`，
-  同键同配置重放 200、同键异参或活动名额被占返回 409，写入失败返回 503 且不确认
-  受理，执行器启动失败保留可查 failed 并释放名额；开启写入时应用生命周期启动
+  同键同配置重放（运行中与终态均可，忽略对象键顺序与十进制尾零，不要求原策略仍可用）
+  200、同键异参 / 显式 `price_tick` 改为省略 / 活动名额被占返回 409，写入失败返回 503
+  且不确认受理，执行器启动失败保留可查 failed 并释放名额；开启写入时应用生命周期启动
   单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
@@ -1043,7 +1044,8 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 ### 回测任务提交、后台执行与结果发布
 
-`POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09）
+`POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
+#123 · BT10）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、后台计算、
 结果发布核对与离线复盘：
 
@@ -1066,9 +1068,13 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   （`schema = "backtest.tasks"`、`schema_version = 1`，同目录隐藏临时文件 `fsync`
   后 `os.replace` 替换；结果发现跳过隐藏条目，状态文件不会被当作结果包）。同一提交键
   同规范化配置幂等重放返回原任务（首次 `202`，重放 `200`，`Location` 指向任务详情）；
-  同键异参返回 `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一结果根唯一
-  执行名额被占用返回 `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id`
-  给出活动任务标识。
+  运行中与终态重放均直接返回当前任务且不重新执行、不新增结果包（结果至多一份）；
+  对象键顺序与十进制尾零不影响规范化配置相等性，显式 `price_tick` 与省略仍视为不同
+  配置。同键异参（含把显式 `price_tick` 改为省略）返回
+  `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一结果根唯一执行名额被占用返回
+  `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id` 给出活动任务标识。重放先按
+  提交结构归一化并在状态锁内只读查找已受理记录，命中时不再走完整预检，因此不要求原
+  策略 / 版本仍登记或执行器仍可用；结构非法或未命中时才进入完整预检与受理流程。
 - 状态文件写入失败返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不确认受理、不留下
   状态或临时文件、不消耗提交键并释放名额；受理后执行器启动失败时，任务保留为可查的
   `failed`（`started_at = null`、`run_id = null`、`error.code =

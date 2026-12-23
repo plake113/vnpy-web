@@ -138,6 +138,13 @@ def _busy_error(active_task_id: str | None) -> ConflictError:
     )
 
 
+def _idempotency_conflict_error() -> ConflictError:
+    return ConflictError(
+        "同一 Idempotency-Key 对应不同的提交配置",
+        code=BACKTEST_IDEMPOTENCY_CONFLICT,
+    )
+
+
 def _storage_error() -> ServiceUnavailableError:
     return ServiceUnavailableError(
         "回测任务状态存储不可用，无法确认本次受理",
@@ -197,10 +204,7 @@ class BacktestTaskService:
                 existing = state.find_submission(prepared.idempotency_key)
                 if existing is not None:
                     if _request_digest(dict(existing.request)) != request_digest:
-                        raise ConflictError(
-                            "同一 Idempotency-Key 对应不同的提交配置",
-                            code=BACKTEST_IDEMPOTENCY_CONFLICT,
-                        )
+                        raise _idempotency_conflict_error()
                     return TaskSubmissionOutcome(record=existing, created=False)
 
                 if state.active_task_id is not None:
@@ -257,6 +261,39 @@ class BacktestTaskService:
                 created=True,
             )
         return TaskSubmissionOutcome(record=created_record, created=True)
+
+    def replay_existing(
+        self,
+        idempotency_key: str,
+        canonical_request: Mapping[str, Any],
+    ) -> BacktestTaskRecord | None:
+        """按提交键找回已受理任务；只读状态，不要求执行器或策略仍可用。
+
+        未找到提交键返回 ``None``；找到但规范化配置摘要不一致抛出
+        ``409 BACKTEST_IDEMPOTENCY_CONFLICT``；不触发执行、不写状态文件。
+        """
+        if not isinstance(idempotency_key, str) or not idempotency_key:
+            raise ValueError("idempotency_key 必须是非空字符串")
+        if not isinstance(canonical_request, Mapping):
+            raise ValueError("canonical_request 必须是映射")
+        request_digest = _request_digest(canonical_request)
+        try:
+            self._store.state_path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _storage_error() from exc
+        try:
+            with self._store.state_lock():
+                state = self._store.load_state_locked()
+        except TaskStoreError as exc:
+            raise _storage_error() from exc
+        existing = state.find_submission(idempotency_key)
+        if existing is None:
+            return None
+        if _request_digest(dict(existing.request)) != request_digest:
+            raise _idempotency_conflict_error()
+        return existing
 
     def _finalize_startup_failure(
         self,
