@@ -21,6 +21,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.crud.instruments import get_instrument
 from app.domain.environment import InstrumentSpec, validate_instrument_spec
 from app.domain.symbols import parse_instrument_key
+from app.services.backtest.rejections import (
+    FEE_PER_UNIT_MISSING,
+    INSTRUMENT_SPEC_INVALID,
+    MIN_TRADE_UNIT_CONFLICT,
+    MIN_TRADE_UNIT_MISSING,
+    PRICE_TICK_CONFLICT,
+    PRICE_TICK_MISSING,
+    SLIPPAGE_MISSING,
+    BacktestInputRejection,
+)
 
 __all__ = [
     "InstrumentMetadata",
@@ -170,9 +180,12 @@ def assemble_instrument_spec(
 
     if meta_tick is not None:
         if preset.price_tick is not None and preset.price_tick != meta_tick:
-            raise ValueError(
+            raise BacktestInputRejection(
                 f"price_tick 冲突：元数据 tick_size={meta_tick!r} "
-                f"与预设 price_tick={preset.price_tick!r} 不一致"
+                f"与预设 price_tick={preset.price_tick!r} 不一致",
+                reason=PRICE_TICK_CONFLICT,
+                fields=("price_tick",),
+                instrument_key=instrument_key,
             )
         price_tick = meta_tick
         price_tick_source = SpecFieldSource.METADATA
@@ -180,15 +193,21 @@ def assemble_instrument_spec(
         price_tick = preset.price_tick
         price_tick_source = SpecFieldSource.PRESET
     else:
-        raise ValueError(
-            "缺少 price_tick：元数据 tick_size 为空且预设未提供，不使用隐式默认"
+        raise BacktestInputRejection(
+            "缺少 price_tick：元数据 tick_size 为空且预设未提供，不使用隐式默认",
+            reason=PRICE_TICK_MISSING,
+            fields=("price_tick",),
+            instrument_key=instrument_key,
         )
 
     if meta_lot is not None:
         if preset.min_trade_unit is not None and preset.min_trade_unit != meta_lot:
-            raise ValueError(
+            raise BacktestInputRejection(
                 f"min_trade_unit 冲突：元数据 lot_size={meta_lot!r} "
-                f"与预设 min_trade_unit={preset.min_trade_unit!r} 不一致"
+                f"与预设 min_trade_unit={preset.min_trade_unit!r} 不一致",
+                reason=MIN_TRADE_UNIT_CONFLICT,
+                fields=("min_trade_unit",),
+                instrument_key=instrument_key,
             )
         min_trade_unit = meta_lot
         min_trade_unit_source = SpecFieldSource.METADATA
@@ -196,28 +215,44 @@ def assemble_instrument_spec(
         min_trade_unit = preset.min_trade_unit
         min_trade_unit_source = SpecFieldSource.PRESET
     else:
-        raise ValueError(
-            "缺少 min_trade_unit：元数据 lot_size 为空且预设未提供，不使用隐式默认"
+        raise BacktestInputRejection(
+            "缺少 min_trade_unit：元数据 lot_size 为空且预设未提供，不使用隐式默认",
+            reason=MIN_TRADE_UNIT_MISSING,
+            fields=("min_trade_unit",),
+            instrument_key=instrument_key,
         )
 
     if preset.slippage is None:
-        raise ValueError(
-            "缺少 slippage：数据库没有费用/滑点字段，必须由显式预设提供，不使用隐式默认"
+        raise BacktestInputRejection(
+            "缺少 slippage：数据库没有费用/滑点字段，必须由显式预设提供，不使用隐式默认",
+            reason=SLIPPAGE_MISSING,
+            fields=("slippage",),
+            instrument_key=instrument_key,
         )
     if preset.fee_per_unit is None:
-        raise ValueError(
-            "缺少 fee_per_unit：数据库没有费用/滑点字段，必须由显式预设提供，不使用隐式默认"
+        raise BacktestInputRejection(
+            "缺少 fee_per_unit：数据库没有费用/滑点字段，必须由显式预设提供，不使用隐式默认",
+            reason=FEE_PER_UNIT_MISSING,
+            fields=("fee_per_unit",),
+            instrument_key=instrument_key,
         )
 
-    spec = validate_instrument_spec(
-        InstrumentSpec(
-            instrument_key=instrument_key,
-            price_tick=price_tick,
-            min_trade_unit=min_trade_unit,
-            slippage=preset.slippage,
-            fee_per_unit=preset.fee_per_unit,
+    try:
+        spec = validate_instrument_spec(
+            InstrumentSpec(
+                instrument_key=instrument_key,
+                price_tick=price_tick,
+                min_trade_unit=min_trade_unit,
+                slippage=preset.slippage,
+                fee_per_unit=preset.fee_per_unit,
+            )
         )
-    )
+    except ValueError as exc:
+        raise BacktestInputRejection(
+            str(exc),
+            reason=INSTRUMENT_SPEC_INVALID,
+            instrument_key=instrument_key,
+        ) from exc
     return ResolvedInstrumentSpec(
         spec=spec,
         sources=InstrumentSpecSources(

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from app.services.backtest.package import (
     build_result_package,
 )
 from app.services.backtest.publish import publish_result_package
+from app.services.backtest.rejections import BacktestInputRejection
 from app.services.backtest.run import (
     RunInput,
     RunResult,
@@ -115,6 +117,7 @@ def prepare_single_backtest(
     registry: StrategyRegistry | None = None,
     run_id: str | None = None,
     created_at: datetime | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> PreparedSingleBacktest:
     """运行一次日线回测并在发布前返回完整 v3 结果包（只读、不写文件）。
 
@@ -124,11 +127,16 @@ def prepare_single_backtest(
     :param registry: 可选策略登记表（仅校验未校验配置时使用）
     :param run_id: 可选显式运行标识；缺省由结果包生成随机标识
     :param created_at: 可选带时区的生成时刻；缺省取当前 UTC 时间
+    :param on_stage: 可选阶段回调；按准备、加载、模拟、打包顺序接收阶段名
     :returns: 完整结果包与运行结果，尚未写入任何结果目录
     :raises ValueError: 配置、运行身份、交易规格、策略实例或行情归属校验失败
     """
     if not isinstance(store, MarketStore):
         raise ValueError(f"store 必须是 MarketStore：{store!r}")
+    if on_stage is not None and not callable(on_stage):
+        raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
+    if on_stage is not None:
+        on_stage("preparing")
     if isinstance(configuration, ExplicitBacktestConfig):
         validated = validate_backtest_configuration(
             configuration,
@@ -150,11 +158,18 @@ def prepare_single_backtest(
         slippage=config.slippage,
         fee_per_unit=config.fee_per_unit,
     )
-    resolved_spec = assemble_instrument_spec(
-        config.instrument_key,
-        preset,
-        metadata=metadata,
-    )
+    try:
+        resolved_spec = assemble_instrument_spec(
+            config.instrument_key,
+            preset,
+            metadata=metadata,
+        )
+    except BacktestInputRejection as exc:
+        raise exc.with_context(
+            instrument_key=config.instrument_key,
+            start_date=config.start_date,
+            end_date=config.end_date,
+        ) from exc
     resolved_strategy = validated.selection.build(
         instrument_key=config.instrument_key,
         price_tick=resolved_spec.spec.price_tick,
@@ -174,7 +189,9 @@ def prepare_single_backtest(
         strategy_parameters=resolved_strategy.parameters,
         metadata=metadata,
     )
-    result = run_daily_backtest(store, run_input)
+    result = run_daily_backtest(store, run_input, on_stage=on_stage)
+    if on_stage is not None:
+        on_stage("packaging")
     package = build_result_package(
         result,
         run_id=run_id,

@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -41,6 +41,7 @@ from app.services.backtest.attribution import (
 )
 from app.services.backtest.daily_range import load_validated_daily_input
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
+from app.services.backtest.rejections import BacktestInputRejection
 from app.services.backtest.spec import (
     InstrumentMetadata,
     InstrumentSpecPreset,
@@ -367,17 +368,27 @@ def _compute_data_snapshot_id(
     return f"sha256:{digest.hexdigest()}"
 
 
-def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
+def run_daily_backtest(
+    store: MarketStore,
+    run_input: RunInput,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+) -> RunResult:
     """运行一次单标的日线 V2 内存回测并返回运行上下文与结果。
 
     调用链固定为：参考日历 → 区间与逐会话完整性校验 → 日线适配 → 规格组装 →
     显式 ``AlwaysTradable`` → V2 引擎。策略实例在调用前已由 :class:`RunInput`
-    校验为可调用，本服务不写结果文件、不访问数据库。
+    校验为可调用，本服务不写结果文件、不访问数据库。可选的 ``on_stage`` 在数据
+    加载前与引擎运行前分别接收 ``loading``、``simulating``，不影响默认调用。
 
     :raises ValueError: 运行输入非法、区间/数据/规格校验失败
     """
     if not isinstance(run_input, RunInput):
         raise ValueError(f"run_input 必须是 RunInput：{run_input!r}")
+    if on_stage is not None and not callable(on_stage):
+        raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
+    if on_stage is not None:
+        on_stage("loading")
 
     validated = load_validated_daily_input(
         store,
@@ -388,11 +399,20 @@ def run_daily_backtest(store: MarketStore, run_input: RunInput) -> RunResult:
     validation = validated.validation
     if validation is None:
         raise ValueError("候选日线缺少归属校验结果，拒绝运行")
-    resolved_spec = assemble_instrument_spec(
-        run_input.instrument_key,
-        run_input.spec_preset,
-        metadata=run_input.metadata,
-    )
+    try:
+        resolved_spec = assemble_instrument_spec(
+            run_input.instrument_key,
+            run_input.spec_preset,
+            metadata=run_input.metadata,
+        )
+    except BacktestInputRejection as exc:
+        raise exc.with_context(
+            instrument_key=run_input.instrument_key,
+            start_date=run_input.start_date,
+            end_date=run_input.end_date,
+        ) from exc
+    if on_stage is not None:
+        on_stage("simulating")
     overlay = AlwaysTradable()
     environment = BacktestEnvironment(
         calendar=validated.calendar,

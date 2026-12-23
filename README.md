@@ -104,8 +104,12 @@ P1 只读结果 API 与 P2 样本外验证验收见
   单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
-  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额；拒绝时无写入，
-  默认只读查询不受影响）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
+  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额；执行失败按
+  preparing（配置 / 元数据 / 交易规格）与 loading（参考日历 / 候选日线 / 批次归属）
+  等实际阶段保留，详情返回 HTTP 200 failed、稳定 `error.details.reason`、可修正字段
+  `fields`（如有）及 `instrument_key` / `start_date` / `end_date`，不产生结果；修正后
+  用新提交键可正常提交，原失败记录仍可按任务标识查询；拒绝时无写入，默认只读查询
+  不受影响）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
   任务记录，结果包移走或损坏保留原 404 / 409 错误而任务仍记录曾经成功，失败任务
@@ -1118,11 +1122,16 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   校验均一致），核对通过后才把任务记为 `succeeded` 并暴露 `run_id`；结果包可直接
   通过原只读结果 API 查询。
 - 执行异常使仍未发布的任务记为 `failed`（`error.code =
-  "BACKTEST_TASK_EXECUTION_FAILED"`、`run_id = null`、阶段保留失败位置并释放名额）。
-  发布调用失败后核对结果根：确认无对应可见结果时记 `failed`（`error.code =
-  "BACKTEST_TASK_PUBLISH_FAILED"`、`run_id = null`）并释放名额；若完整匹配结果包
-  实际已发布则记 `succeeded`。结果根不可读、存在重复标识、包损坏或摘要 / 规格不符
-  时保留 `publishing` 与发布意图，标记 `recovery_required = true` 和脱敏原因
+  "BACKTEST_TASK_EXECUTION_FAILED"`、`run_id = null`、阶段保留实际失败位置并释放名额）。
+  `preparing` 阶段失败（如 `price_tick` / `min_trade_unit` 冲突或缺失）返回可修正
+  `error.details.fields`；`loading` 阶段失败（参考日历不符、候选缺行、无有效批次归属等）
+  返回稳定 `error.details.reason` 与 `instrument_key` / `start_date` / `end_date`
+  标的区间；`error.message` 为脱敏提示，不产生结果包、不暴露原始异常或本机路径。
+  修正请求字段或行情批次后用新的 `Idempotency-Key` 提交即可，原失败记录仍可按
+  `task_id` 查询且内容不变。发布调用失败后核对结果根：确认无对应可见结果时记
+  `failed`（`error.code = "BACKTEST_TASK_PUBLISH_FAILED"`、`run_id = null`）并释放名额；
+  若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、包损坏或
+  摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true` 和脱敏原因
   （`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
   删除结果，并继续占用执行名额直到后续恢复核对；错误不泄露异常原文或本机路径。
 - 未配置可用执行器时，通过门禁的合法请求仍返回

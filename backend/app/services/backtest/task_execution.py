@@ -61,6 +61,7 @@ from app.services.backtest.package import (
     MANIFEST_SCHEMA,
     RESULT_SCHEMA_VERSION,
 )
+from app.services.backtest.rejections import BacktestInputRejection
 from app.services.backtest.single_run import (
     PreparedSingleBacktest,
     prepare_single_backtest,
@@ -120,6 +121,13 @@ _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 _EXECUTION_FAILED_MESSAGE = "回测任务执行失败"
 _PUBLISH_FAILED_MESSAGE = "回测结果发布失败"
 _PUBLISH_UNCONFIRMED_MESSAGE = "回测结果发布未确认，需要核对完整结果包"
+_STAGE_BY_NAME: dict[str, TaskStage] = {
+    "preparing": TaskStage.PREPARING,
+    "loading": TaskStage.LOADING,
+    "simulating": TaskStage.SIMULATING,
+    "packaging": TaskStage.PACKAGING,
+}
+_REQUEST_CONTEXT_KEYS = ("instrument_key", "start_date", "end_date")
 
 
 class PublishVerificationStatus(StrEnum):
@@ -507,6 +515,27 @@ def _execution_error() -> BacktestTaskError:
     )
 
 
+def _execution_error_from_exception(
+    exc: Exception,
+    request: Mapping[str, Any],
+) -> BacktestTaskError:
+    """把结构化输入拒绝转为稳定原因、可修正字段与标的区间；其余保持脱敏泛化。"""
+    if not isinstance(exc, BacktestInputRejection):
+        return _execution_error()
+    details = exc.to_details()
+    for key in _REQUEST_CONTEXT_KEYS:
+        if key in details:
+            continue
+        value = request.get(key)
+        if isinstance(value, str) and value.strip():
+            details[key] = value
+    return BacktestTaskError(
+        code=BACKTEST_TASK_EXECUTION_FAILED,
+        message=exc.public_message(),
+        details=details,
+    )
+
+
 def _publish_failed_error() -> BacktestTaskError:
     return BacktestTaskError(
         code=BACKTEST_TASK_PUBLISH_FAILED,
@@ -676,7 +705,7 @@ class BacktestTaskBackgroundExecutor:
         slot_can_release = True
         try:
             try:
-                service.start_task(task_id)
+                started = service.start_task(task_id)
             except TaskTransitionError:
                 logger.warning("回测任务无法开始执行 task_id=%s", task_id)
                 try:
@@ -695,14 +724,24 @@ class BacktestTaskBackgroundExecutor:
                 validated = validated_configuration_from_task_request(
                     handle.record.request
                 )
-                service.advance_task(task_id, stage=TaskStage.LOADING)
                 metadata = asyncio.run(
                     _load_metadata_with_fresh_engine(
                         self._database_url,
                         validated.config.instrument_key,
                     )
                 )
-                service.advance_task(task_id, stage=TaskStage.SIMULATING)
+                last_stage = started.stage or TaskStage.PREPARING
+
+                def on_stage(name: str) -> None:
+                    nonlocal last_stage
+                    stage = _STAGE_BY_NAME.get(name)
+                    if stage is None:
+                        raise ValueError(f"未知执行阶段：{name!r}")
+                    if stage is last_stage:
+                        return
+                    service.advance_task(task_id, stage=stage)
+                    last_stage = stage
+
                 run_id = uuid.uuid4().hex
                 created_at = datetime.now(UTC)
                 market_store = MarketStore(self._market_root)
@@ -713,6 +752,7 @@ class BacktestTaskBackgroundExecutor:
                         metadata=metadata,
                         run_id=run_id,
                         created_at=created_at,
+                        on_stage=on_stage,
                     )
                 finally:
                     market_store.close()
@@ -737,7 +777,7 @@ class BacktestTaskBackgroundExecutor:
                 slot_can_release = self._mark_failed_safely(
                     service,
                     task_id,
-                    _execution_error(),
+                    _execution_error_from_exception(exc, handle.record.request),
                     allow_publishing=True,
                     slot=handle.slot,
                 )

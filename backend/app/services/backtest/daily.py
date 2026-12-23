@@ -28,6 +28,11 @@ from app.domain.environment import TradingCalendar
 from app.domain.market import BarData, validate_ohlc_prices
 from app.domain.strategy import Bar
 from app.domain.symbols import parse_instrument_key
+from app.services.backtest.rejections import (
+    CANDIDATE_BARS_EMPTY,
+    REFERENCE_CALENDAR_UNAVAILABLE,
+    BacktestInputRejection,
+)
 from app.services.market_store import MarketStore
 
 __all__ = [
@@ -254,9 +259,11 @@ def load_daily_bars_with_attribution(
         instrument_key, Interval.DAILY, start, end
     )
     if not raw_items:
-        raise ValueError(
+        raise BacktestInputRejection(
             f"行情库没有 {instrument_key} 在区间 [{start.isoformat()}, "
-            f"{end.isoformat()}) 内的日线"
+            f"{end.isoformat()}) 内的日线",
+            reason=CANDIDATE_BARS_EMPTY,
+            instrument_key=instrument_key,
         )
     raw_bars = [item.bar for item in raw_items]
     bars = adapt_daily_bars(raw_bars, instrument_key=instrument_key)
@@ -299,8 +306,9 @@ def load_reference_calendar(
     _require_range(start, end)
     raw_bars = store.bars(REFERENCE_CALENDAR_INSTRUMENT_KEY, Interval.DAILY, start, end)
     if not raw_bars:
-        raise ValueError(
+        raise BacktestInputRejection(
             f"参考指数 {REFERENCE_CALENDAR_INSTRUMENT_KEY} 在区间 "
-            f"[{start.isoformat()}, {end.isoformat()}) 内没有日线，无法构造交易日历"
+            f"[{start.isoformat()}, {end.isoformat()}) 内没有日线，无法构造交易日历",
+            reason=REFERENCE_CALENDAR_UNAVAILABLE,
         )
     return reference_calendar_from_bars(raw_bars)

@@ -20,6 +20,10 @@ from app.domain.market import (
     BarHistoryEvidence,
 )
 from app.domain.strategy import Bar
+from app.services.backtest.rejections import (
+    ATTRIBUTION_REJECTED,
+    BacktestInputRejection,
+)
 from app.services.market_ledger import (
     IngestBatchRecord,
     LedgerIntegrityError,
@@ -196,10 +200,16 @@ def validate_candidate_attribution(
     if not isinstance(ledger, MarketLedger):
         raise ValueError(f"ledger 必须是 MarketLedger：{ledger!r}")
 
-    def fail(reason: str) -> ValueError:
-        return ValueError(
+    def fail(reason: str) -> BacktestInputRejection:
+        return BacktestInputRejection(
             f"标的 {instrument_key} 日期范围 {start_date.isoformat()}.."
-            f"{end_date.isoformat()} 候选日线归属校验失败：{reason}"
+            f"{end_date.isoformat()} 候选日线归属校验失败：{reason}",
+            reason=ATTRIBUTION_REJECTED,
+            instrument_key=(
+                instrument_key if isinstance(instrument_key, str) else None
+            ),
+            start_date=start_date if isinstance(start_date, date) else None,
+            end_date=end_date if isinstance(end_date, date) else None,
         )
 
     if not isinstance(instrument_key, str) or not instrument_key.strip():

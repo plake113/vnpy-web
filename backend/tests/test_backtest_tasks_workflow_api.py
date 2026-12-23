@@ -405,7 +405,7 @@ async def test_execution_failure_hides_run_id_and_releases_slot(
         failed_task_id = failed_response.json()["task_id"]
         failed = await _poll_terminal(client, failed_task_id)
         assert failed["status"] == "failed"
-        assert failed["stage"] == "simulating"
+        assert failed["stage"] == "preparing"
         assert failed["run_id"] is None
         assert failed["recovery_required"] is False
         assert failed["finished_at"] is not None

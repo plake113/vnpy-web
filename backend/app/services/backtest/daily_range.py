@@ -31,6 +31,17 @@ from app.services.backtest.daily import (
     load_daily_bars_with_attribution,
     load_reference_calendar,
 )
+from app.services.backtest.rejections import (
+    CANDIDATE_BARS_EMPTY,
+    CANDIDATE_BARS_INVALID,
+    CANDIDATE_BARS_LOAD_FAILED,
+    CANDIDATE_BARS_MISALIGNED,
+    CANDIDATE_BARS_MISSING,
+    INVALID_DATE_RANGE,
+    REFERENCE_CALENDAR_MISMATCH,
+    REFERENCE_CALENDAR_UNAVAILABLE,
+    BacktestInputRejection,
+)
 from app.services.market_store import MarketStore
 
 __all__ = [
@@ -129,19 +140,31 @@ def resolve_date_range(
     checked_start = _require_date(start_date, "start_date")
     checked_end = _require_date(end_date, "end_date")
     if checked_start > checked_end:
-        raise ValueError(
+        raise BacktestInputRejection(
             f"起始交易日 {checked_start.isoformat()} 不能晚于结束交易日 "
-            f"{checked_end.isoformat()}"
+            f"{checked_end.isoformat()}",
+            reason=INVALID_DATE_RANGE,
+            fields=("start_date", "end_date"),
+            start_date=checked_start,
+            end_date=checked_end,
         )
 
     local_dates = tuple(_local_date(moment) for moment in calendar.sessions)
     if checked_start not in local_dates:
-        raise ValueError(
-            f"起始交易日 {checked_start.isoformat()} 不是参考交易日历的交易日"
+        raise BacktestInputRejection(
+            f"起始交易日 {checked_start.isoformat()} 不是参考交易日历的交易日",
+            reason=REFERENCE_CALENDAR_MISMATCH,
+            fields=("start_date",),
+            start_date=checked_start,
+            end_date=checked_end,
         )
     if checked_end not in local_dates:
-        raise ValueError(
-            f"结束交易日 {checked_end.isoformat()} 不是参考交易日历的交易日"
+        raise BacktestInputRejection(
+            f"结束交易日 {checked_end.isoformat()} 不是参考交易日历的交易日",
+            reason=REFERENCE_CALENDAR_MISMATCH,
+            fields=("end_date",),
+            start_date=checked_start,
+            end_date=checked_end,
         )
 
     selected = tuple(
@@ -150,8 +173,12 @@ def resolve_date_range(
         if checked_start <= local <= checked_end
     )
     if not selected:
-        raise ValueError(
-            f"区间 [{checked_start.isoformat()}, {checked_end.isoformat()}] 内没有参考交易日"
+        raise BacktestInputRejection(
+            f"区间 [{checked_start.isoformat()}, {checked_end.isoformat()}] 内没有参考交易日",
+            reason=REFERENCE_CALENDAR_MISMATCH,
+            fields=("start_date", "end_date"),
+            start_date=checked_start,
+            end_date=checked_end,
         )
     return DailyDateRange(
         start_date=checked_start,
@@ -182,24 +209,40 @@ def validate_candidate_bars(
 
     bar_list = list(bars)
     if not bar_list:
-        raise ValueError(f"标的 {instrument_key!r} 在所选区间没有真实日线")
+        raise BacktestInputRejection(
+            f"标的 {instrument_key!r} 在所选区间没有真实日线",
+            reason=CANDIDATE_BARS_EMPTY,
+            instrument_key=instrument_key,
+        )
 
     previous: datetime | None = None
     for index, bar in enumerate(bar_list):
         label = f"bars[{index}]"
         if not isinstance(bar, Bar):
-            raise ValueError(f"{label} 必须是 Bar：{bar!r}")
+            raise BacktestInputRejection(
+                f"{label} 必须是 Bar：{bar!r}",
+                reason=CANDIDATE_BARS_INVALID,
+                instrument_key=instrument_key,
+            )
         if not _is_aware(bar.ts):
-            raise ValueError(f"{label}.ts 必须是带时区的 datetime：{bar.ts!r}")
+            raise BacktestInputRejection(
+                f"{label}.ts 必须是带时区的 datetime：{bar.ts!r}",
+                reason=CANDIDATE_BARS_INVALID,
+                instrument_key=instrument_key,
+            )
         if previous is not None:
             if bar.ts == previous:
-                raise ValueError(
-                    f"标的 {instrument_key!r} 的 bar 时间重复：{bar.ts.isoformat()}"
+                raise BacktestInputRejection(
+                    f"标的 {instrument_key!r} 的 bar 时间重复：{bar.ts.isoformat()}",
+                    reason=CANDIDATE_BARS_MISALIGNED,
+                    instrument_key=instrument_key,
                 )
             if bar.ts < previous:
-                raise ValueError(
+                raise BacktestInputRejection(
                     f"标的 {instrument_key!r} 的 bars 必须严格递增："
-                    f"{bar.ts.isoformat()} < {previous.isoformat()}"
+                    f"{bar.ts.isoformat()} < {previous.isoformat()}",
+                    reason=CANDIDATE_BARS_MISALIGNED,
+                    instrument_key=instrument_key,
                 )
         previous = bar.ts
 
@@ -207,9 +250,11 @@ def validate_candidate_bars(
     index_by_ts = {moment: index for index, moment in enumerate(sessions)}
     for bar in bar_list:
         if bar.ts not in index_by_ts:
-            raise ValueError(
+            raise BacktestInputRejection(
                 f"标的 {instrument_key!r} 的 bar 时间 {bar.ts.isoformat()} "
-                "不在所选参考交易日历中（非会话日或多余时刻）"
+                "不在所选参考交易日历中（非会话日或多余时刻）",
+                reason=CANDIDATE_BARS_MISALIGNED,
+                instrument_key=instrument_key,
             )
 
     first_index = index_by_ts[bar_list[0].ts]
@@ -219,19 +264,25 @@ def validate_candidate_bars(
         actual_set = set(actual)
         missing = [moment for moment in expected if moment not in actual_set]
         missing_dates = ", ".join(_local_date(moment).isoformat() for moment in missing)
-        raise ValueError(
-            f"标的 {instrument_key!r} 自首个有效会话起缺少交易日 bar：{missing_dates}"
+        raise BacktestInputRejection(
+            f"标的 {instrument_key!r} 自首个有效会话起缺少交易日 bar：{missing_dates}",
+            reason=CANDIDATE_BARS_MISSING,
+            instrument_key=instrument_key,
         )
     if len(actual) > len(expected):
-        raise ValueError(
+        raise BacktestInputRejection(
             f"标的 {instrument_key!r} 自首个有效会话起的 bar 数量与交易日历不一致："
-            f"期望 {len(expected)} 根，实际 {len(actual)} 根"
+            f"期望 {len(expected)} 根，实际 {len(actual)} 根",
+            reason=CANDIDATE_BARS_MISALIGNED,
+            instrument_key=instrument_key,
         )
     for expected_ts, actual_ts in zip(expected, actual, strict=True):
         if expected_ts != actual_ts:
-            raise ValueError(
+            raise BacktestInputRejection(
                 f"标的 {instrument_key!r} 的 bar 未与交易日历对齐："
-                f"期望 {expected_ts.isoformat()}，实际 {actual_ts.isoformat()}"
+                f"期望 {expected_ts.isoformat()}，实际 {actual_ts.isoformat()}",
+                reason=CANDIDATE_BARS_MISALIGNED,
+                instrument_key=instrument_key,
             )
     return tuple(bar_list)
 
@@ -255,32 +306,75 @@ def load_validated_daily_input(
     checked_start = _require_date(start_date, "start_date")
     checked_end = _require_date(end_date, "end_date")
     if checked_start > checked_end:
-        raise ValueError(
+        raise BacktestInputRejection(
             f"起始交易日 {checked_start.isoformat()} 不能晚于结束交易日 "
-            f"{checked_end.isoformat()}"
+            f"{checked_end.isoformat()}",
+            reason=INVALID_DATE_RANGE,
+            fields=("start_date", "end_date"),
+            instrument_key=instrument_key,
+            start_date=checked_start,
+            end_date=checked_end,
         )
 
     query_start, query_end = local_date_query_bounds(checked_start, checked_end)
     try:
         reference_calendar = load_reference_calendar(store, query_start, query_end)
     except ValueError as exc:
-        raise ValueError(
+        reason = (
+            exc.reason
+            if isinstance(exc, BacktestInputRejection)
+            else REFERENCE_CALENDAR_UNAVAILABLE
+        )
+        fields = exc.fields if isinstance(exc, BacktestInputRejection) else ()
+        raise BacktestInputRejection(
             f"参考日历 {REFERENCE_CALENDAR_INSTRUMENT_KEY} 日期范围 "
-            f"{checked_start.isoformat()}..{checked_end.isoformat()} 读取失败：{exc}"
+            f"{checked_start.isoformat()}..{checked_end.isoformat()} 读取失败：{exc}",
+            reason=reason,
+            fields=fields,
+            instrument_key=instrument_key,
+            start_date=checked_start,
+            end_date=checked_end,
         ) from exc
-    date_range = resolve_date_range(reference_calendar, checked_start, checked_end)
+    try:
+        date_range = resolve_date_range(
+            reference_calendar, checked_start, checked_end
+        )
+    except BacktestInputRejection as exc:
+        raise exc.with_context(
+            instrument_key=instrument_key,
+            start_date=checked_start,
+            end_date=checked_end,
+        ) from exc
     try:
         attributed = load_daily_bars_with_attribution(
             store, instrument_key, query_start, query_end
         )
     except ValueError as exc:
-        raise ValueError(
+        reason = (
+            exc.reason
+            if isinstance(exc, BacktestInputRejection)
+            else CANDIDATE_BARS_LOAD_FAILED
+        )
+        fields = exc.fields if isinstance(exc, BacktestInputRejection) else ()
+        raise BacktestInputRejection(
             f"标的 {instrument_key} 日期范围 {checked_start.isoformat()}.."
-            f"{checked_end.isoformat()} 候选日线读取或归属列校验失败：{exc}"
+            f"{checked_end.isoformat()} 候选日线读取或归属列校验失败：{exc}",
+            reason=reason,
+            fields=fields,
+            instrument_key=instrument_key,
+            start_date=checked_start,
+            end_date=checked_end,
         ) from exc
-    validated_bars = validate_candidate_bars(
-        instrument_key, attributed.bars, date_range.calendar
-    )
+    try:
+        validated_bars = validate_candidate_bars(
+            instrument_key, attributed.bars, date_range.calendar
+        )
+    except BacktestInputRejection as exc:
+        raise exc.with_context(
+            instrument_key=instrument_key,
+            start_date=checked_start,
+            end_date=checked_end,
+        ) from exc
     id_by_ts = {
         bar.ts: batch_id
         for bar, batch_id in zip(

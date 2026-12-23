@@ -342,7 +342,7 @@ def _assert_cross_process_outcome(
         active_body = active["body"]
         assert active_body["task_id"] == task_id
         assert active_body["status"] == "running"
-        assert active_body["stage"] == "simulating"
+        assert active_body["stage"] == "preparing"
         assert active_body["run_id"] is None
 
         active_replay = output["active_replay"]
