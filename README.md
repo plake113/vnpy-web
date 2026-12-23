@@ -123,7 +123,10 @@ P1 只读结果 API 与 P2 样本外验证验收见
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
   任务记录，结果包移走或损坏保留原 404 / 409 错误而任务仍记录曾经成功，失败任务
-  无结果入口，标识不会被解释为文件路径）；
+  无结果入口，标识不会被解释为文件路径）；正常停服时应用生命周期先停止受理新任务，未开始
+  任务按取消规则直接收尾为 `cancelled`、计算中任务受理取消并在检查点安全停止为
+  `cancelled`、已进入发布的任务等待完成且已有结果包保持完整，退出后释放后台线程、
+  数据库引擎 / 会话、行情读取资源与执行名额，重新启动可读回原终态并提交下一次任务；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -247,7 +250,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 与任务取消入口返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 与任务取消入口返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；正常停服先停止受理新任务，未开始 / 计算中任务按取消规则收尾，已进入发布的任务等待完成并保留已有结果包，退出后释放线程、会话、行情资源与执行名额；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1062,9 +1065,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
-#130 · BT17、#132 · BT19、#133 · BT20）
+#130 · BT17、#132 · BT19、#133 · BT20、#134 · BT21）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
-重试、后台计算、按交易会话报告进度、结果发布核对与离线复盘；`POST
+重试、后台计算、按交易会话报告进度、结果发布核对、正常停服收尾与离线复盘；`POST
 /api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19、#133 · BT20）取消尚未发布的任务：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
@@ -1198,7 +1201,16 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   本机路径。
 - 未配置可用执行器时，通过门禁的合法请求仍返回
   `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不伪造 `202` 已受理回执；受控执行器可在
-  测试中通过应用状态显式注入或禁用。应用关闭时停止接收新任务并等待后台线程结束。
+  测试中通过应用状态显式注入或禁用。
+- 正常停服（应用生命周期退出）先撤下执行器入口并立即停止受理新任务：新提交返回
+  `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不写状态、不占名额，原提交键的只读重放
+  仍返回原任务。尚未开始（`accepted`）的任务按取消规则直接转为 `cancelled`
+  （`started_at = null`、`finished_at` 有值、无结果、无错误，迟到启动回调不再改写
+  终态）；计算中（`running`）的任务受理为 `cancel_requested`，工作单元在下一检查点
+  安全停止为 `cancelled` 并保留最后阶段与进度、不产生可见结果；已进入 `publishing`
+  的任务不取消，等待发布与核对流程完成并按实际结果收尾，已有结果包不删除且逐字节
+  保持。退出后后台执行线程、工作数据库引擎 / 会话、`MarketStore` 读取资源与执行名额
+  均释放；重新启动后可按原任务标识读回终态，并可提交下一次研究正常完成。
 
 ## API 约定
 

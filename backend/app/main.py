@@ -27,6 +27,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
 from app.services.backtest.task_execution import BacktestTaskBackgroundExecutor
+from app.services.backtest.task_service import reconcile_owned_unpublished_tasks
 from app.services.trading.persistence import PersistenceService
 from app.services.trading.push import EventPushService
 from app.services.trading.runtime import TradingRuntime
@@ -133,23 +134,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("回测结果根目录：%s", settings.backtest_result_root)
 
     async def stop_background_executor() -> None:
-        if background_executor is None:
-            return
-        await asyncio.to_thread(background_executor.stop)
-        if (
-            getattr(app.state, "backtest_task_executor", None)
-            is background_executor
-        ):
+        # 先撤下执行器入口以立即停止接单，再等待未发布任务按取消规则收尾、
+        # 已进入发布的任务完成；测试注入的执行器同样在停服时失效。
+        current_executor = getattr(app.state, "backtest_task_executor", None)
+        if current_executor is not None:
             delattr(app.state, "backtest_task_executor")
+        if background_executor is not None:
+            await asyncio.to_thread(background_executor.stop)
+        if settings.backtest_result_root is not None:
+            await asyncio.to_thread(
+                reconcile_owned_unpublished_tasks,
+                settings.backtest_result_root,
+            )
 
     try:
         yield
     finally:
         cleanup_steps = (
+            ("backtest_task_executor", stop_background_executor),
             ("persistence", persistence.stop),
             ("push", push.stop),
             ("runtime", runtime.close),
-            ("backtest_task_executor", stop_background_executor),
             ("engine", dispose_engine),
         )
         first_error: BaseException | None = None

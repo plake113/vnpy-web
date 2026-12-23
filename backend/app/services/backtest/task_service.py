@@ -26,9 +26,10 @@ import json
 import logging
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from app.core.exceptions import (
@@ -69,6 +70,8 @@ __all__ = [
     "TaskExecutor",
     "TaskSubmissionOutcome",
     "TaskTransitionError",
+    "process_owned_task_ids",
+    "reconcile_owned_unpublished_tasks",
 ]
 
 logger = logging.getLogger(__name__)
@@ -122,6 +125,84 @@ def _release_slot_safely(slot: TaskExecutionSlot | None, task_id: str) -> None:
         logger.warning("回测任务终态释放执行名额异常 task_id=%s", task_id)
 
 
+def process_owned_task_ids(root: Path | str) -> tuple[str, ...]:
+    """返回本进程为指定物理结果根登记执行名额的任务标识。
+
+    仅用于停服时识别本进程受理、尚未进入发布的任务；不访问状态文件，
+    也不包含其他进程持有的活动任务。结果根等价路径按解析后的物理路径比较。
+    """
+    raw_root = Path(root)
+    try:
+        resolved = raw_root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return ()
+    with _SLOT_REGISTRY_LOCK:
+        items = list(_TASK_SLOTS.items())
+    owned: list[str] = []
+    for task_id, slot in items:
+        try:
+            slot_root = slot.root.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if slot_root == resolved:
+            owned.append(task_id)
+    return tuple(sorted(owned))
+
+
+def reconcile_owned_unpublished_tasks(
+    root: Path | str,
+    *,
+    exclude_task_ids: Collection[str] = (),
+) -> None:
+    """正常停服时按取消规则收尾本进程持有名额、尚未进入发布的活动任务。
+
+    应用生命周期在执行器停止后调用：处理测试注入执行器或已脱离当前执行器、但仍在
+    本进程登记名额的 ``accepted`` / ``running`` / ``cancel_requested`` 活动任务；
+    已进入 ``publishing`` 的任务保持原样等待发布完成，其他进程持有名额的任务不触碰。
+    """
+    try:
+        store = BacktestTaskStore(root)
+    except ValueError:
+        return
+    owned = set(process_owned_task_ids(store.root))
+    if not owned:
+        return
+    try:
+        state = store.load_state()
+    except Exception as exc:  # noqa: BLE001 - 状态不可读时保持原样等待恢复
+        logger.warning(
+            "停服核对活动任务时状态不可读 error_type=%s",
+            type(exc).__name__,
+        )
+        return
+    active_id = state.active_task_id
+    if (
+        active_id is None
+        or active_id in exclude_task_ids
+        or active_id not in owned
+    ):
+        return
+    record = state.tasks.get(active_id)
+    if record is None or record.is_terminal:
+        return
+    if record.status is TaskStatus.PUBLISHING:
+        return
+    service = BacktestTaskService(store)
+    try:
+        updated = service.cancel_task(active_id)
+        if updated.status is TaskStatus.CANCEL_REQUESTED:
+            service.mark_cancelled(active_id)
+    except ConflictError:
+        # 核对期间已进入发布或终态：保持原状态等待发布核对 / 终态查询。
+        return
+    except Exception as exc:  # noqa: BLE001 - 保留原状态等待恢复核对
+        logger.warning(
+            "停服收尾本进程活动任务失败 task_id=%s error_type=%s",
+            active_id,
+            type(exc).__name__,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class TaskExecutionHandle:
     """交给受控 / 后台执行器的受理上下文；执行器必须负责后续状态迁移。"""
@@ -132,6 +213,22 @@ class TaskExecutionHandle:
 
 
 type TaskExecutor = Callable[[TaskExecutionHandle], None]
+
+
+def _executor_accepts_submissions(executor: TaskExecutor) -> bool:
+    """执行器若声明受理状态则按其判断；受控测试函数保持默认受理。"""
+    accepting = getattr(executor, "accepting_submissions", None)
+    if accepting is None:
+        return True
+    return bool(accepting() if callable(accepting) else accepting)
+
+
+def _executor_is_stopping(executor: TaskExecutor) -> bool:
+    """执行器若声明停止状态则按其判断；受控测试函数保持未停止。"""
+    stopping = getattr(executor, "is_stopping", None)
+    if stopping is None:
+        return False
+    return bool(stopping() if callable(stopping) else stopping)
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +376,11 @@ class BacktestTaskService:
                 "回测任务后台执行器不可用，无法确认本次受理",
                 code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
             )
+        if not _executor_accepts_submissions(self._executor):
+            raise ServiceUnavailableError(
+                "回测任务后台执行器正在停止，无法受理新任务",
+                code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
+            )
         request_payload = _normalized_request_payload(prepared)
         request_digest = _request_digest(request_payload)
 
@@ -362,6 +464,21 @@ class BacktestTaskService:
         try:
             self._executor(handle)
         except Exception as exc:  # noqa: BLE001 - 启动失败必须转为可查记录
+            if _executor_is_stopping(self._executor):
+                logger.warning(
+                    "回测任务受理后执行器正在停止 task_id=%s request_id=%s error_type=%s",
+                    created_record.task_id,
+                    created_record.request_id,
+                    type(exc).__name__,
+                )
+                cancelled = self._finalize_startup_cancelled(
+                    created_record.task_id,
+                    created_record.request_id,
+                )
+                return TaskSubmissionOutcome(
+                    record=created_record if cancelled is None else cancelled,
+                    created=True,
+                )
             logger.warning(
                 "回测任务执行器启动失败 task_id=%s request_id=%s error_type=%s",
                 created_record.task_id,
@@ -410,6 +527,63 @@ class BacktestTaskService:
         if _request_digest(dict(existing.request)) != request_digest:
             raise _idempotency_conflict_error()
         return existing
+
+    def _finalize_startup_cancelled(
+        self,
+        task_id: str,
+        request_id: str = "-",
+    ) -> BacktestTaskRecord | None:
+        """停服竞争下把尚未开始的 accepted 任务按取消规则收尾并释放名额。"""
+        now = self._now()
+        updated: BacktestTaskRecord | None = None
+        slot = _peek_task_slot(task_id)
+        try:
+            with self._store.state_lock():
+                state = self._store.load_state_locked()
+                current = state.tasks.get(task_id)
+                if current is None:
+                    raise TaskStoreError("任务记录不存在")
+                if current.status is TaskStatus.ACCEPTED:
+                    updated = replace(
+                        current,
+                        status=TaskStatus.CANCELLED,
+                        stage=None,
+                        error=None,
+                        started_at=None,
+                        finished_at=now,
+                        updated_at=now,
+                    )
+                    new_state = state.with_task(
+                        updated,
+                        active_task_id=(
+                            None
+                            if state.active_task_id == task_id
+                            else state.active_task_id
+                        ),
+                    )
+                    self._store.save_state_locked(new_state)
+                    if slot is not None:
+                        try:
+                            slot.release()
+                        except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
+                            logger.warning(
+                                "回测任务停服取消释放执行名额异常 task_id=%s request_id=%s",
+                                task_id,
+                                request_id,
+                            )
+                else:
+                    updated = current
+        except (OSError, ValueError, TaskStoreError) as exc:
+            logger.warning(
+                "回测任务停服取消状态落盘失败 task_id=%s request_id=%s error_type=%s",
+                task_id,
+                request_id,
+                type(exc).__name__,
+            )
+            return None
+        popped = _take_task_slot(task_id)
+        _release_slot_safely(popped, task_id)
+        return updated
 
     def _finalize_startup_failure(
         self,

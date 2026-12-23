@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings
+from app.core.exceptions import ConflictError
 from app.core.logging import reset_request_id, set_request_id
 from app.domain.enums import Interval
 from app.domain.strategy_catalog import builtin_strategy_registry
@@ -88,6 +89,7 @@ from app.services.backtest.task_service import (
     BacktestTaskService,
     TaskExecutionHandle,
     TaskTransitionError,
+    reconcile_owned_unpublished_tasks,
 )
 from app.services.backtest.task_store import (
     BacktestTaskError,
@@ -583,10 +585,23 @@ class BacktestTaskBackgroundExecutor:
         self._condition = threading.Condition()
         self._pending: deque[TaskExecutionHandle] = deque()
         self._held_slots: dict[str, TaskExecutionSlot] = {}
+        self._active_handle: TaskExecutionHandle | None = None
         self._thread: threading.Thread | None = None
         self._started = False
         self._accepting = False
         self._stopping = False
+
+    @property
+    def accepting_submissions(self) -> bool:
+        """当前是否仍可受理新任务；停服开始后立即为假。"""
+        with self._condition:
+            return self._started and self._accepting
+
+    @property
+    def is_stopping(self) -> bool:
+        """是否已进入或完成正常停服流程。"""
+        with self._condition:
+            return self._stopping
 
     def start(self) -> None:
         """启动专用工作线程；重复启动明确失败。"""
@@ -615,14 +630,39 @@ class BacktestTaskBackgroundExecutor:
             self._condition.notify_all()
 
     def stop(self) -> None:
-        """停止受理新任务并在工作线程退出前完成已排队的已发布检查。"""
+        """停服：先停止接单，再收尾未发布任务，并等待已进入发布的任务完成。
+
+        未开始的 ``accepted`` 任务直接按取消规则转为 ``cancelled``（``started_at``
+        为空、无结果、释放名额）；``running`` 任务受理为 ``cancel_requested``，由
+        工作单元在下一检查点安全停止为 ``cancelled``；已进入 ``publishing`` 的任务
+        不取消，等待其按既有发布核对流程完成且不改写已有结果包。完成后释放执行器
+        线程、持有名额与记录，工作线程在退出前关闭各自数据库引擎与行情库资源。
+        """
         with self._condition:
             thread = self._thread
             if thread is None:
                 return
             self._accepting = False
             self._stopping = True
+            pending = list(self._pending)
+            self._pending.clear()
+            active = self._active_handle
             self._condition.notify_all()
+
+        handled: set[str] = set()
+        for handle in pending:
+            handled.add(handle.record.task_id)
+            self._cancel_unpublished_handle(handle)
+        if active is not None:
+            handled.add(active.record.task_id)
+            self._cancel_unpublished_handle(active)
+        try:
+            root = self._resolve_result_root()
+        except Exception:  # noqa: BLE001 - 结果根不可用时无可收尾任务
+            root = None
+        if root is not None:
+            reconcile_owned_unpublished_tasks(root, exclude_task_ids=handled)
+
         if thread is not threading.current_thread():
             thread.join()
         with self._condition:
@@ -632,6 +672,40 @@ class BacktestTaskBackgroundExecutor:
             self._held_slots.clear()
         for slot in held_slots:
             slot.release()
+
+    def _cancel_unpublished_handle(self, handle: TaskExecutionHandle) -> None:
+        """按状态取消一个本执行器持有、尚未进入发布的任务；幂等且不抛出。"""
+        task_id = handle.record.task_id
+        service = BacktestTaskService(handle.store)
+        try:
+            current = service.get_task(task_id)
+        except Exception as exc:  # noqa: BLE001 - 停服清理不得因状态不可读中断
+            logger.warning(
+                "停服取消任务时状态不可读 task_id=%s error_type=%s",
+                task_id,
+                type(exc).__name__,
+            )
+            return
+        if current.is_terminal:
+            handle.slot.release()
+            return
+        if current.status not in (TaskStatus.ACCEPTED, TaskStatus.RUNNING):
+            return
+        try:
+            updated = service.cancel_task(task_id)
+        except ConflictError:
+            # 取消前已进入发布或终态：按实际状态等待发布完成 / 保持终态。
+            return
+        except Exception as exc:  # noqa: BLE001 - 存储异常时保持现状等待恢复
+            logger.warning(
+                "停服取消任务未生效 task_id=%s status=%s error_type=%s",
+                task_id,
+                current.status.value,
+                type(exc).__name__,
+            )
+            return
+        if updated.is_terminal:
+            handle.slot.release()
 
     def _hold_slot(self, task_id: str, slot: TaskExecutionSlot) -> None:
         with self._condition:
@@ -647,6 +721,7 @@ class BacktestTaskBackgroundExecutor:
                         break
                     continue
                 handle = self._pending.popleft()
+                self._active_handle = handle
             token = set_request_id(handle.record.request_id)
             try:
                 self._process(handle)
@@ -658,6 +733,9 @@ class BacktestTaskBackgroundExecutor:
                 )
                 handle.slot.release()
             finally:
+                with self._condition:
+                    if self._active_handle is handle:
+                        self._active_handle = None
                 reset_request_id(token)
 
     def _resolve_result_root(self) -> Path:

@@ -324,6 +324,9 @@ P2 实验在独立实验根目录内按阶段追加不可变记录的方式：�
 **任务取消 (`POST /api/v1/backtest-tasks/{task_id}/cancel`)**：
 取消尚未发布任务的写入口（要求写入开关开启且结果根可写，不删除任务、结果或历史，不改写旧结果包）。`accepted` 首次取消直接转为 `cancelled` 并返回 `200`：`stage = null`、`started_at = null`、`finished_at` 有值、`run_id = null`、`error = null`，在同一状态锁内保存终态并释放执行名额；重复取消返回 `200` 且不改写状态文件。`running` 任务受理取消后转为 `cancel_requested` 返回 `202`，清理完成前保留名额（新提交返回 `409 BACKTEST_TASK_BUSY` 并给出活动任务标识，被拒提交键仍可复用）；重复取消仍返回 `202`。工作单元在读取行情前后、会话边界与打包前后检查取消并安全停止为 `cancelled`（保留最后阶段与进度、写入 `finished_at`、`run_id` / `error` 为空并恢复名额）；同步读取行情期间可延迟到读取结束后退出；取消受理后即使计算报错也按 `cancelled` 收尾，不产生截断报告、伪造交易或可见结果包。停止后重复取消返回 `200` 且不改写状态。未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` / `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后迟到的执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，名额释放后后续任务可正常受理执行。取消与发布由同一状态锁裁决先后：取消先持久化（`cancel_requested`）时工作单元在打包后、写入发布意图前发现状态已不再是 `running`，停止且不调用发布、不留下任何结果包；发布意图先持久化为 `publishing` 时取消返回 `409 BACKTEST_CANCEL_TOO_LATE`，已发布结果包保持逐字节完整并按原意图成功收尾。取消受理后即使引擎抛错也只记录诊断日志、最终仍为 `cancelled`；终态后的迟到回调不能改写记录；不同进程共享结果根时同样按持久化状态与公开查询结果 / 可见包数量判定，不以固定等待推测顺序。
 
+**回测任务正常停服**：
+应用生命周期退出时的任务收尾规则：先撤下执行器入口并停止受理新任务，新提交返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE` 且不写状态、不占名额（原提交键只读重放仍返回原任务）；尚未开始（`accepted`）的任务按取消规则直接转为 `cancelled`（`started_at = null`、`finished_at` 有值、无结果、无错误，迟到启动回调不再改写终态）；计算中（`running`）的任务受理为 `cancel_requested`，由工作单元在下一检查点安全停止为 `cancelled`（保留最后阶段与进度、无可见结果）；已进入 `publishing` 的任务不取消，等待发布与核对流程完成并按实际结果收尾，已有结果包不删除且逐字节保持。退出后后台执行线程、工作数据库引擎 / 会话、`MarketStore` 读取资源与执行名额均释放；重新启动后可读回原终态并继续提交下一次研究。
+
 **回测任务进度 (`progress`)**：
 任务详情中的交易会话进度 `{completed_sessions, total_sessions}`：`total_sessions` 在交易日历校验确定前为 `null`，确定后固定为实际运行会话总数，不得再改变；`completed_sessions` 从 0 起按已完成逐日快照单调推进（相同值合并更新、不回退），包含末个不调用策略的会话，并在阶段切换时随阶段一起刷新。无交易、预热不足与短区间也按实际会话数计数；`packaging` / `publishing` 阶段进度达到总数，但公开 `run_id` 仅在发布核对成功并记为 `succeeded` 后出现。打开或轮询进度只读，不改变观察、交易、净值或 CLI 结果，查询前后任务状态文件与已有结果包字节不变。
 
