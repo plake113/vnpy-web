@@ -1181,12 +1181,19 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `409 BACKTEST_SOURCE_NOT_TERMINAL`（`error.details` 含 `source_task_id` 与
   `status`）；来源校验拒绝不写状态、不占名额、不消耗提交键，同键重放命中已受理
   记录时不重新解析来源（即使原来源记录已失效仍返回原任务）。`source_run_id` 可
-  指向结果根中任一可通过只读结果接口查询的 v3 运行，包括没有任务记录的既有 CLI
-  结果包：未知运行返回 `404 BACKTEST_RESULT_NOT_FOUND`，损坏、重复标识或不支持的
-  schema 版本沿用结果接口的 `409` 错误码，拒绝不写状态、不占名额、不消耗提交键；
-  服务端只保存这一直接来源，不合并来源配置、不补造来源任务记录。调用方可从结果
-  详情显式还原策略、参数、请求区间、资金、利率、窗口与交易规格，附 `source_run_id`
-  以新键提交并生成新任务与新运行，原结果包逐字节不变。新旧结果可用
+  指向结果根中任一可通过只读结果接口查询的运行，包括没有任务记录的既有 CLI v3
+  结果包与只读兼容的旧 v1 / v2 结果包：未知运行返回
+  `404 BACKTEST_RESULT_NOT_FOUND`，损坏、重复标识或不支持的 schema 版本分别沿用
+  `409 BACKTEST_RESULT_CORRUPT` / `409 BACKTEST_RESULT_DUPLICATE` /
+  `409 BACKTEST_RESULT_SCHEMA_UNSUPPORTED`，拒绝不写状态、不占名额、不消耗提交键；
+  服务端只保存这一直接来源，不合并来源配置、不补造来源任务记录。旧 v1 / v2 结果
+  包当时未记录的生效策略参数等字段保持未知（`null`、原因与 `unrecorded_fields`），
+  不推断参数，也不会默认沿用或切换策略版本；调用方必须显式补齐全部必填配置
+  （缺 `strategy_parameters` / `strategy_version` 等必填字段返回字段级 `422`，
+  拒绝不消耗提交键）才能创建独立新任务与新运行，原旧包逐字节不变且缺失项不会被
+  新参数回填。对 v3 结果可从详情显式还原策略、参数、请求区间、资金、利率、窗口
+  与交易规格，附 `source_run_id` 以新键提交并生成新任务与新运行，原结果包逐字节
+  不变。新旧结果可用
   `GET /api/v1/backtests/compare` 按原结果接口核对条件：同一条件判定为 `comparable`；
   仅改变行情快照或交易规格时返回 `conditions_differ` 并列出具体差异字段，指标差值
   为 `not_comparable` 而非纯参数收益差异，且不新增实验冻结或验证记录。
