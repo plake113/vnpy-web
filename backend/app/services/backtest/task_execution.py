@@ -17,7 +17,9 @@
 - 执行中受理取消（``cancel_requested``）后，工作单元在读取行情前后、交易会话边界、
   打包前后与进入发布前检查取消并协作式停止，记为 ``cancelled``（保留最后阶段与进度、
   写入结束时刻、不产出任何结果包或截断报告）；清理完成前保留执行名额，若计算同时
-  报错仍按已受理取消结束，停止后名额恢复。
+  报错仍按已受理取消结束，停止后名额恢复。取消与发布意图在同一状态锁内裁决先后：
+  取消先持久化则写入发布意图失败、不调用发布且不留下结果包；发布意图先持久化则
+  取消返回 ``409`` 且已发布结果保持完整；终态后的迟到回调不能改写记录。
 
 发布前预分配运行标识并保存内部发布意图（运行标识、预期 manifest 字节的
 SHA-256 与实际交易规格）；发布意图先随任务状态原子落盘，之后才调用原子发布。
@@ -916,6 +918,14 @@ class BacktestTaskBackgroundExecutor:
                     allow_publishing=True,
                     slot=handle.slot,
                 )
+                if not slot_can_release:
+                    # 失败迁移与取消受理竞争时，取消先落盘会让 mark_failed 被拒绝；
+                    # 此时按已受理取消收尾并释放名额，避免任务停在 cancel_requested。
+                    slot_can_release = self._mark_cancelled_safely(
+                        service,
+                        task_id,
+                        slot=handle.slot,
+                    )
                 return
 
             try:

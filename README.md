@@ -1062,10 +1062,10 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
-#130 · BT17、#132 · BT19）
+#130 · BT17、#132 · BT19、#133 · BT20）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
 重试、后台计算、按交易会话报告进度、结果发布核对与离线复盘；`POST
-/api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19）取消尚未发布的任务：
+/api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19、#133 · BT20）取消尚未发布的任务：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1127,9 +1127,15 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   退出；取消受理后即使计算报错也按 `cancelled` 收尾，不产生截断报告、伪造交易或
   任何可见结果包。停止后重复取消返回 `200` 且不改写状态。未知标识返回
   `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` /
-  `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后的迟到
-  执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，也不影响后续任务
-  受理执行。
+  `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消与发布意图
+  在同一状态锁内裁决先后：取消先持久化（`cancel_requested`）时，工作单元在最后
+  一次取消检查后写入发布意图时发现状态已不再是 `running`，停止执行、不调用发布且
+  不产生结果包；发布意图先持久化（`publishing`）时取消返回 409，已发布六类结果
+  产物保持逐字节完整并按原意图成功收尾。取消受理后的引擎报错只记录诊断日志，
+  最终仍为 `cancelled`；终态后的迟到回调因终态检查被拒绝，不能改写任务记录；
+  多个进程共享结果根时同样由状态锁与持久化状态裁决，以公开查询结果与可见包数量
+  验收。取消后的迟到执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，
+  也不影响后续任务受理执行。
 - `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、初次提交的 `request_id`、
   状态、阶段、规范化请求、进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或
