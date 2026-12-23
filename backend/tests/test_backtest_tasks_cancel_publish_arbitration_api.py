@@ -8,8 +8,10 @@
 - 先持久化发布意图并完成原子发布后，再以屏障安排取消到达：取消返回
   ``409 BACKTEST_CANCEL_TOO_LATE``，已发布六类产物逐字节不变，随后任务仍按
   唯一匹配包记为 ``succeeded``；
-- 取消已受理后引擎抛错只保留诊断日志，不把任务改成 ``failed``；终态记录拒绝
-  迟到的取消、失败、成功与阶段回调，状态文件字节保持不变；
+- 取消已受理后引擎抛错只保留诊断日志，不把任务改成 ``failed``；反过来计算异常
+  先把 ``failed`` 落盘时，随后到达的取消返回 ``409 BACKTEST_CANCEL_TOO_LATE``，
+  已落盘终态保持不变；终态记录拒绝迟到的取消、失败、成功与阶段回调，状态文件
+  字节保持不变；
 - 从不同进程分别执行发布与取消，两种先后顺序都只以公开 HTTP 查询结果与可见
   包数量验收，不依赖固定等待时间。
 """
@@ -494,6 +496,75 @@ async def test_cancel_accepted_during_error_finalization_still_finishes_cancelle
                 assert _read_state(result_root)["active_task_id"] is None
         finally:
             gate.release.set()
+
+
+@pytest.mark.asyncio
+async def test_error_finalized_before_cancel_keeps_failed_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    after_failed = _Gate()
+
+    def failing_engine(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated engine failure")
+
+    monkeypatch.setattr(run_module, "run_backtest", failing_engine)
+    real_mark_failed = BacktestTaskService.mark_failed
+
+    def gated_after_failed(
+        self: BacktestTaskService,
+        task_id: str,
+        error: BacktestTaskError,
+        **kwargs: Any,
+    ) -> Any:
+        record = real_mark_failed(self, task_id, error, **kwargs)
+        if error.code == BACKTEST_TASK_EXECUTION_FAILED:
+            after_failed.pause()
+        return record
+
+    monkeypatch.setattr(BacktestTaskService, "mark_failed", gated_after_failed)
+
+    async with _workflow_app(tmp_path, monkeypatch) as (
+        application,
+        _market_root,
+        result_root,
+    ):
+        try:
+            async with _client(application) as client:
+                submitted = await client.post(
+                    SUBMIT_URL,
+                    json=_sample_a(),
+                    headers={HEADER: "bt20-error-before-cancel"},
+                )
+                assert submitted.status_code == 202, submitted.text
+                task_id = submitted.json()["task_id"]
+                assert await asyncio.to_thread(after_failed.entered.wait, 10)
+
+                # 计算异常已先持久化为 failed，此时再取消只能得到 409。
+                detail = await client.get(f"{SUBMIT_URL}/{task_id}")
+                assert detail.status_code == 200
+                failed = detail.json()
+                assert failed["status"] == "failed"
+                assert failed["stage"] == "simulating"
+                assert failed["run_id"] is None
+                assert failed["can_cancel"] is False
+                assert failed["error"]["code"] == BACKTEST_TASK_EXECUTION_FAILED
+                state_path = result_root / TASK_STATE_FILENAME
+                state_before = state_path.read_bytes()
+
+                cancel = await client.post(f"{SUBMIT_URL}/{task_id}/cancel")
+                assert cancel.status_code == 409
+                assert cancel.json()["error"]["code"] == BACKTEST_CANCEL_TOO_LATE
+                assert cancel.json()["error"]["details"] == {"status": "failed"}
+                assert state_path.read_bytes() == state_before
+
+                after_failed.release.set()
+                terminal = await _poll_terminal(client, task_id)
+                assert terminal == failed
+                assert _visible_entries(result_root) == []
+                assert _read_state(result_root)["active_task_id"] is None
+        finally:
+            after_failed.release.set()
 
 
 def _offered_intent() -> BacktestTaskPublishIntent:

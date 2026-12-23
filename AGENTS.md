@@ -244,7 +244,7 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 `domain` 除指标容器（`numpy` / `TA-Lib`，见 `domain/indicators.py`）外只依赖标准库，
 禁止反向依赖 app 的其他层或框架。
 
-文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径）、`docs/adr/`（决策记录 0001–0016）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
+文档现状：根目录 README / AGENTS / `GLOSSARY.md`；`docs/agents/`（协作约定）、`docs/design/`（设计，含回测 V2 设计与指标口径、回测工作流 Spec 与验收记录）、`docs/adr/`（决策记录 0001–0016）、`docs/research/`（调研）、`docs/data-quality/`（数据核查）、`docs/demo/terminal-full.html`（UI 基线）。
 新的重大取舍先写一条 `docs/adr/` 决策记录并同步相关设计与术语。
 
 ## 3. 后端约定
