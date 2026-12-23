@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     #: 且不写回结果包。
     backtest_result_root: Path | None = None
 
+    #: 回测任务工作流写入开关；默认关闭，仅开启后允许 POST /backtest-tasks 在
+    #: BACKTEST_RESULT_ROOT 下写任务状态与新结果；原只读结果查询始终可用。
+    backtest_tasks_enabled: bool = False
+
     #: 交易事件持久化失败记录文件（与主库独立的本地 JSON，主库不可用时仍可写）。
     #: 相对路径按进程当前工作目录解析；查看 / 重放步骤见 README。
     persistence_failure_file: Path = Path("data/trading_persistence_failures.json")

@@ -308,3 +308,6 @@ P2 实验在独立实验根目录内按阶段追加不可变记录的方式：�
 
 **配置预检 (`POST /api/v1/backtest-tasks/validate`)**：
 提交回测任务前的离线纯配置校验：解析原始 JSON 请求体（保留根与嵌套对象的重复键错误，非有限常量 `NaN` / `Infinity` 保留到字段校验阶段按字段路径拒绝），校验必填字段、策略标识与版本、策略参数（无参数策略必须显式传空对象）、合约键 `symbol.MIC`（拒绝厂商缩写、未知交易所与空白）、日期格式与先后、初始资金、回看窗口与交易规格边界，返回规范化请求、按策略与参数计算的实际最小滚动观察窗口 `required_lookback_bars`，以及仍需运行时核对的 `runtime_checks_required` 与边界提示 `notice`。非法输入逐项返回统一 `422 VALIDATION_ERROR` 字段级 `details` 与 `loc`：缺项、重复 JSON 键、未知字段（路径 / 数据库地址 / 代码 / 撮合 / 风险覆盖项一律拒绝且不回显提交值）、布尔冒充整数、空值 / 非字符串 / 非有限 / 非法十进制、非法 MIC 键、非法或反向日期、策略参数类型 / 范围 / 关联约束与交易规格边界。规范化请求统一十进制规范字符串、参数名排序并保留 ISO 日期；`price_tick` 省略时输出 `null` 以区别于显式值，可选复跑来源字段仅在提供时输出；显式 `price_tick` 与省略保持可区分，与合约元数据冲突留待实际执行核对。预检不访问数据库、行情库、结果根或写入开关，不读取候选价格、不验证真实批次、不创建任务、不占执行名额、不写任何文件；合约元数据、交易日历、行情完整性与批次归属仍须在实际运行时核对。
+
+**任务提交写入门禁 (`POST /api/v1/backtest-tasks`)**：
+回测任务写入口的第一道门：复用离线配置预检并校验必填请求头 `Idempotency-Key`（1–128 个 ASCII 字母、数字、点、下划线或连字符，拒绝缺失、空值、超长、换行与空白，不回显提交值），两类错误合并为字段级 `422 VALIDATION_ERROR` 且拒绝不消耗提交键。通过校验后检查 `Settings.backtest_tasks_enabled`（环境变量 `BACKTEST_TASKS_ENABLED`，默认关闭）与 `BACKTEST_RESULT_ROOT` 的可用 / 可写性，分别以可区分的 `503` 错误码 `BACKTEST_TASKS_DISABLED`、`BACKTEST_RESULT_ROOT_NOT_CONFIGURED`、`BACKTEST_RESULT_ROOT_UNAVAILABLE`、`BACKTEST_RESULT_ROOT_NOT_WRITABLE` 拒绝；不创建旁路目录、不写任务或结果、不访问数据库 / 行情库，原七类只读查询始终可用。通过门禁后当前仍返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，因为任务记录存储、执行名额与后台执行尚未接入，不假装已受理；错误不泄露本机路径。
