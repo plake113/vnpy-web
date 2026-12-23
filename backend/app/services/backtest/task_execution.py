@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import Settings
+from app.core.logging import reset_request_id, set_request_id
 from app.domain.enums import Interval
 from app.domain.strategy_catalog import builtin_strategy_registry
 from app.domain.strategy_registry import (
@@ -628,14 +629,18 @@ class BacktestTaskBackgroundExecutor:
                         break
                     continue
                 handle = self._pending.popleft()
+            token = set_request_id(handle.record.request_id)
             try:
                 self._process(handle)
             except BaseException:  # noqa: BLE001 - 工作线程不得因单任务异常退出
                 logger.exception(
-                    "回测任务后台处理异常 task_id=%s",
+                    "回测任务后台处理异常 task_id=%s request_id=%s",
                     handle.record.task_id,
+                    handle.record.request_id,
                 )
                 handle.slot.release()
+            finally:
+                reset_request_id(token)
 
     def _resolve_result_root(self) -> Path:
         if self._result_root is None:
@@ -707,7 +712,11 @@ class BacktestTaskBackgroundExecutor:
             try:
                 started = service.start_task(task_id)
             except TaskTransitionError:
-                logger.warning("回测任务无法开始执行 task_id=%s", task_id)
+                logger.warning(
+                    "回测任务无法开始执行 task_id=%s request_id=%s",
+                    task_id,
+                    handle.record.request_id,
+                )
                 try:
                     current = service.get_task(task_id)
                     slot_can_release = current.is_terminal
@@ -770,8 +779,9 @@ class BacktestTaskBackgroundExecutor:
                 service.begin_publishing(task_id, intent)
             except Exception as exc:  # noqa: BLE001 - 执行失败转脱敏任务错误
                 logger.warning(
-                    "回测任务执行失败 task_id=%s error_type=%s",
+                    "回测任务执行失败 task_id=%s request_id=%s error_type=%s",
                     task_id,
+                    handle.record.request_id,
                     type(exc).__name__,
                 )
                 slot_can_release = self._mark_failed_safely(
@@ -787,8 +797,9 @@ class BacktestTaskBackgroundExecutor:
                 publish_prepared_single_backtest(prepared, root)
             except Exception as exc:  # noqa: BLE001 - 发布异常需核对可见事实
                 logger.warning(
-                    "回测结果发布调用失败 task_id=%s error_type=%s",
+                    "回测结果发布调用失败 task_id=%s request_id=%s error_type=%s",
                     task_id,
+                    handle.record.request_id,
                     type(exc).__name__,
                 )
 
@@ -810,8 +821,9 @@ class BacktestTaskBackgroundExecutor:
                     slot_can_release = True
                 except TaskTransitionError:
                     logger.error(
-                        "回测任务成功状态落盘失败 task_id=%s",
+                        "回测任务成功状态落盘失败 task_id=%s request_id=%s",
                         task_id,
+                        handle.record.request_id,
                     )
                     slot_can_release = self._mark_unconfirmed_safely(
                         service,

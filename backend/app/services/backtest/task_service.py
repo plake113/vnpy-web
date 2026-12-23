@@ -34,6 +34,7 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
+from app.core.logging import get_request_id
 from app.services.backtest.task_store import (
     BacktestTaskError,
     BacktestTaskProgress,
@@ -196,10 +197,22 @@ class BacktestTaskService:
     def submit(
         self,
         prepared: PreparedBacktestTaskSubmission,
+        *,
+        request_id: str | None = None,
     ) -> TaskSubmissionOutcome:
-        """受理一次已通过预检的提交；返回任务记录与是否新建。"""
+        """受理一次已通过预检的提交；返回任务记录与是否新建。
+
+        ``request_id`` 为初次提交请求的追踪标识，缺省取当前请求上下文；它只写入
+        任务记录供诊断追踪，不参与幂等键判定，也不会被后续轮询请求覆盖。
+        """
         if not isinstance(prepared, PreparedBacktestTaskSubmission):
             raise ValueError("prepared 必须是 PreparedBacktestTaskSubmission")
+        resolved_request_id = get_request_id() if request_id is None else request_id
+        if (
+            not isinstance(resolved_request_id, str)
+            or not resolved_request_id.strip()
+        ):
+            raise ValueError("request_id 必须是非空字符串")
         if self._executor is None:
             raise ServiceUnavailableError(
                 "回测任务后台执行器不可用，无法确认本次受理",
@@ -247,6 +260,7 @@ class BacktestTaskService:
                 record = BacktestTaskRecord(
                     task_id=uuid.uuid4().hex,
                     submission_key=prepared.idempotency_key,
+                    request_id=resolved_request_id,
                     status=TaskStatus.ACCEPTED,
                     stage=None,
                     request=request_payload,
@@ -286,11 +300,15 @@ class BacktestTaskService:
             self._executor(handle)
         except Exception as exc:  # noqa: BLE001 - 启动失败必须转为可查记录
             logger.warning(
-                "回测任务执行器启动失败 task_id=%s error_type=%s",
+                "回测任务执行器启动失败 task_id=%s request_id=%s error_type=%s",
                 created_record.task_id,
+                created_record.request_id,
                 type(exc).__name__,
             )
-            failed = self._finalize_startup_failure(created_record.task_id)
+            failed = self._finalize_startup_failure(
+                created_record.task_id,
+                created_record.request_id,
+            )
             return TaskSubmissionOutcome(
                 record=created_record if failed is None else failed,
                 created=True,
@@ -333,6 +351,7 @@ class BacktestTaskService:
     def _finalize_startup_failure(
         self,
         task_id: str,
+        request_id: str = "-",
     ) -> BacktestTaskRecord | None:
         now = self._now()
         updated: BacktestTaskRecord | None = None
@@ -370,15 +389,17 @@ class BacktestTaskService:
                             slot.release()
                         except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
                             logger.warning(
-                                "回测任务启动失败释放执行名额异常 task_id=%s",
+                                "回测任务启动失败释放执行名额异常 task_id=%s request_id=%s",
                                 task_id,
+                                request_id,
                             )
                 else:
                     updated = current
         except (OSError, ValueError, TaskStoreError) as exc:
             logger.warning(
-                "回测任务启动失败状态落盘失败 task_id=%s error_type=%s",
+                "回测任务启动失败状态落盘失败 task_id=%s request_id=%s error_type=%s",
                 task_id,
+                request_id,
                 type(exc).__name__,
             )
             return None

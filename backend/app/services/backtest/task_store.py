@@ -5,8 +5,8 @@
 结果目录：
 
 - 文件带明确 ``schema`` 与 ``schema_version``，包含任务标识、规范化请求、提交键
-  去重映射、创建 / 更新 / 开始 / 结束时刻、状态、阶段、进度、运行标识、错误与
-  当前活动任务标识；读取时严格校验版本、字段与状态不变量；
+  去重映射、初次提交的请求标识、创建 / 更新 / 开始 / 结束时刻、状态、阶段、进度、
+  运行标识、错误与当前活动任务标识；读取时严格校验版本、字段与状态不变量；
 - 每次更新先读取最新状态，在同目录写隐藏临时文件、``fsync`` 后 ``os.replace``
   原子替换；写入失败清理临时文件且保留旧文件，不用空集合覆盖历史；
 - 同一物理结果根只有一个执行名额：执行锁非阻塞跨进程尝试，持有到任务终态或
@@ -66,7 +66,7 @@ TASK_STATE_FILENAME = ".backtest-tasks.json"
 
 #: 任务状态文件格式标识与版本；未知版本明确拒绝。
 TASK_STATE_SCHEMA = "backtest.tasks"
-TASK_STATE_SCHEMA_VERSION = 1
+TASK_STATE_SCHEMA_VERSION = 2
 
 #: 写入状态文件时位于结果根下的隐藏临时文件前缀。
 TASK_STATE_TEMP_PREFIX = ".backtest-tasks-"
@@ -130,6 +130,7 @@ _RECORD_FIELDS = frozenset(
     {
         "task_id",
         "submission_key",
+        "request_id",
         "status",
         "stage",
         "request",
@@ -390,6 +391,7 @@ class BacktestTaskRecord:
 
     task_id: str
     submission_key: str
+    request_id: str
     status: TaskStatus
     request: Mapping[str, Any]
     created_at: datetime
@@ -413,6 +415,8 @@ class BacktestTaskRecord:
             or not self.submission_key.strip()
         ):
             raise ValueError("submission_key 必须是非空字符串")
+        if not isinstance(self.request_id, str) or not self.request_id.strip():
+            raise ValueError("request_id 必须是非空字符串")
         if not isinstance(self.status, TaskStatus):
             raise ValueError(f"status 必须是 TaskStatus：{self.status!r}")
         if self.stage is not None and not isinstance(self.stage, TaskStage):
@@ -505,6 +509,7 @@ class BacktestTaskRecord:
         return {
             "task_id": self.task_id,
             "submission_key": self.submission_key,
+            "request_id": self.request_id,
             "status": self.status.value,
             "stage": None if self.stage is None else self.stage.value,
             "request": dict(self.request),
@@ -575,11 +580,14 @@ class BacktestTaskRecord:
             raise ValueError("任务 can_cancel 与状态不一致")
         task_id = raw.get("task_id")
         submission_key = raw.get("submission_key")
+        request_id = raw.get("request_id")
         recovery_required = raw.get("recovery_required")
         if not isinstance(task_id, str) or not task_id.strip():
             raise ValueError("任务记录缺少有效 task_id")
         if not isinstance(submission_key, str) or not submission_key.strip():
             raise ValueError("任务记录缺少有效 submission_key")
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("任务记录缺少有效 request_id")
         if not isinstance(recovery_required, bool):
             raise ValueError("任务 recovery_required 必须是布尔值")
         raw_intent = raw.get("publish_intent")
@@ -591,6 +599,7 @@ class BacktestTaskRecord:
         return cls(
             task_id=task_id,
             submission_key=submission_key,
+            request_id=request_id,
             status=status,
             stage=stage,
             request=request,

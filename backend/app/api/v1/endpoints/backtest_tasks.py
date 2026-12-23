@@ -28,6 +28,7 @@ from fastapi import APIRouter, Header, Request, Response
 
 from app.api.deps import BacktestTaskExecutorDep, SettingsDep
 from app.core.exceptions import ConflictError, ServiceUnavailableError
+from app.core.logging import get_request_id
 from app.schemas.backtest_workflow import (
     BacktestPreflightRead,
     BacktestTaskErrorRead,
@@ -66,6 +67,7 @@ def _task_read(record: BacktestTaskRecord) -> BacktestTaskRead:
         error = BacktestTaskErrorRead.model_validate(payload)
     return BacktestTaskRead(
         task_id=record.task_id,
+        request_id=record.request_id,
         status=record.status.value,
         stage=None if record.stage is None else record.stage.value,
         request=request,
@@ -190,7 +192,10 @@ async def create_backtest_task(
             code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
         )
     service = BacktestTaskService(BacktestTaskStore(root), executor)
-    outcome = service.submit(prepared)
+    submission_request_id = getattr(request.state, "request_id", None)
+    if not isinstance(submission_request_id, str) or not submission_request_id:
+        submission_request_id = get_request_id()
+    outcome = service.submit(prepared, request_id=submission_request_id)
     response.status_code = 202 if outcome.created else 200
     response.headers["Location"] = (
         f"{settings.api_v1_prefix}/backtest-tasks/{outcome.record.task_id}"

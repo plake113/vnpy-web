@@ -8,8 +8,9 @@
   ``null`` 以区别于显式值，可选复跑来源字段仅在提供时输出；
 - 预检响应除规范化请求与实际最小滚动观察窗口外，明确列出仍需在运行时核对的
   数据项与提示，避免调用方误以为元数据、交易日历、行情与批次归属已经通过验证；
-- 任务详情响应返回任务标识、状态、阶段、规范化请求、进度、取消与恢复标记、
-  运行标识、错误与各时间戳（UTC）；未开始 / 未结束的时间字段保持 ``null``。
+- 任务详情响应返回任务标识、初次提交请求标识、状态、阶段、规范化请求、进度、
+  取消与恢复标记、运行标识、错误与各时间戳（UTC）；未开始 / 未结束的时间字段
+  保持 ``null``。
 """
 
 from __future__ import annotations
@@ -182,6 +183,9 @@ class BacktestTaskRead(BaseModel):
     """回测任务受理 / 查询响应。"""
 
     task_id: str = Field(description="服务端生成的任务标识")
+    request_id: str = Field(
+        description="初次提交该任务时的请求标识；后续轮询或重放不会覆盖"
+    )
     status: str = Field(
         description=(
             "任务状态：accepted / running / cancel_requested / publishing / "

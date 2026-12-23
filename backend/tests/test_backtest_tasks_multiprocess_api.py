@@ -495,6 +495,7 @@ def _task_record(
     return BacktestTaskRecord(
         task_id=task_id,
         submission_key=key,
+        request_id="trace-task-record",
         status=status,
         stage=None,
         request=dict(_normalized(prepared)),

@@ -106,9 +106,12 @@ P1 只读结果 API 与 P2 样本外验证验收见
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
   待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额；执行失败按
   preparing（配置 / 元数据 / 交易规格）与 loading（参考日历 / 候选日线 / 批次归属）
-  等实际阶段保留，详情返回 HTTP 200 failed、稳定 `error.details.reason`、可修正字段
+  等实际阶段保留（计算 / 打包异常以通用脱敏错误保留 `simulating` / `packaging`），
+  详情返回 HTTP 200 failed、稳定 `error.details.reason`、可修正字段
   `fields`（如有）及 `instrument_key` / `start_date` / `end_date`，不产生结果；修正后
-  用新提交键可正常提交，原失败记录仍可按任务标识查询；拒绝时无写入，默认只读查询
+  用新提交键可正常提交，原失败记录仍可按任务标识查询；任务详情记录初次提交的
+  `request_id`，轮询与重放不覆盖，后台失败日志按该请求标识可追踪且不记录凭据或
+  完整提交键；拒绝时无写入，默认只读查询
   不受影响）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
@@ -1070,8 +1073,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   数据库或行情库，也不在响应或错误中泄露本机路径；默认关闭写入时原有七类只读结果
   查询（列表、详情、逐日、持仓、执行、平仓与对比）继续按原契约工作。
 - 通过门禁且配置了执行器时，服务层在隔离结果根内取得唯一执行名额，把任务标识、
-  规范化请求、提交键与创建时间等状态原子写入隐藏普通文件 `.backtest-tasks.json`
-  （`schema = "backtest.tasks"`、`schema_version = 1`，同目录隐藏临时文件 `fsync`
+  规范化请求、提交键、初次提交 `request_id` 与创建时间等状态原子写入隐藏普通文件
+  `.backtest-tasks.json`
+  （`schema = "backtest.tasks"`、`schema_version = 2`，同目录隐藏临时文件 `fsync`
   后 `os.replace` 替换；结果发现跳过隐藏条目，状态文件不会被当作结果包）。同一提交键
   同规范化配置幂等重放返回原任务（首次 `202`，重放 `200`，`Location` 指向任务详情）；
   运行中与终态重放均直接返回当前任务且不重新执行、不新增结果包（结果至多一份）；
@@ -1098,10 +1102,11 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `failed`（`started_at = null`、`run_id = null`、`error.code =
   "BACKTEST_TASK_START_FAILED"`，不泄露异常原文或本机路径），并立即释放执行名额供
   后续提交使用。
-- `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、状态、阶段、规范化请求、
-  进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；未知标识返回
-  `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或执行器，不访问
-  数据库或行情库。
+- `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、初次提交的 `request_id`、
+  状态、阶段、规范化请求、进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；
+  未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或
+  执行器，不访问数据库或行情库。任务 `request_id` 在受理时固定，后续轮询或同键重放
+  携带新的请求标识也不会覆盖。
 - 任务与结果分开查询：成功任务返回的 `run_id` 可直接定位原只读结果接口的列表、
   详情、逐日、持仓、执行与平仓交易明细，复盘不依赖数据库、行情库、合约元数据或
   隐藏任务状态文件，六类结果产物在查询前后逐字节不变。由 CLI 发布的历史结果包
@@ -1126,9 +1131,12 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `preparing` 阶段失败（如 `price_tick` / `min_trade_unit` 冲突或缺失）返回可修正
   `error.details.fields`；`loading` 阶段失败（参考日历不符、候选缺行、无有效批次归属等）
   返回稳定 `error.details.reason` 与 `instrument_key` / `start_date` / `end_date`
-  标的区间；`error.message` 为脱敏提示，不产生结果包、不暴露原始异常或本机路径。
-  修正请求字段或行情批次后用新的 `Idempotency-Key` 提交即可，原失败记录仍可按
-  `task_id` 查询且内容不变。发布调用失败后核对结果根：确认无对应可见结果时记
+  标的区间；计算与打包异常分别保留 `simulating`、`packaging` 阶段并返回稳定
+  `error.code = "BACKTEST_TASK_EXECUTION_FAILED"` 与脱敏说明；`error.message` 为脱敏
+  提示，不产生结果包、不暴露原始异常、凭据、堆栈或本机路径；后台失败日志包含初次
+  提交的 `request_id`（可按原请求标识追踪），不记录凭据或完整 `Idempotency-Key`。
+  修正请求字段或行情批次后用新的 `Idempotency-Key` 提交即可，原失败记录、原有
+  结果包仍保持不变，下一次合法提交可正常执行。发布调用失败后核对结果根：确认无对应可见结果时记
   `failed`（`error.code = "BACKTEST_TASK_PUBLISH_FAILED"`、`run_id = null`）并释放名额；
   若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、包损坏或
   摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true` 和脱敏原因
