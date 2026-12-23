@@ -1,11 +1,16 @@
-"""单次日线回测的离线配置预检服务（issue #117，BT04）。
+"""单次日线回测的离线配置预检服务（issue #117、#118，BT04、BT05）。
 
 ``POST /api/v1/backtest-tasks/validate`` 背后的纯配置预检：
 
-- 解析原始 JSON 请求体并保留重复键、非法常量与类型信息，重复键定位到字段路径；
+- 解析原始 JSON 请求体并保留重复键与非有限常量位置，重复键定位到字段路径，
+  ``NaN`` / ``Infinity`` 等常量在字段校验时按字段路径拒绝；
 - 必填字段完整校验：策略身份与版本、策略参数（无参数策略必须显式传空对象）、
   合约键（symbol.MIC）、日期顺序、资金、窗口与交易规格；十进制只接受有限
   十进制字符串（拒绝布尔、非有限值、空白与超范围指数）；
+- 非法输入逐项返回字段级 ``422`` 反馈：缺项、未知字段（含路径 / 数据库 /
+  代码 / 撮合 / 风险覆盖项，不回显提交值）、重复 JSON 键、布尔冒充整数、
+  非法 MIC 键、非法或反向日期、交易规格与策略参数边界；显式 ``price_tick``
+  与省略保持可区分，与元数据的冲突留待实际执行时核对；
 - 复用共享显式配置校验 :func:`validate_backtest_configuration` 计算参数相关
   最小滚动观察窗口，输出规范化请求（规范十进制字符串、参数名排序、ISO 日期，
   保留显式 / 省略 ``price_tick`` 的区别）；
@@ -112,8 +117,13 @@ def _error(loc: tuple[str | int, ...], msg: str, type_: str) -> dict[str, object
     return {"loc": list(loc), "msg": msg, "type": type_}
 
 
-def _reject_json_constant(token: str) -> object:
-    raise ValueError(f"不支持的 JSON 常量：{token}")
+def _parse_json_constant(token: str) -> float:
+    """保留非有限 JSON 常量（``NaN`` / ``Infinity`` / ``-Infinity``）。
+
+    返回对应浮点数而不是在解析阶段直接报错，让后续字段校验按字段路径给出
+    字段级错误，而不是把所有非法常量都归到整个请求体。
+    """
+    return float(token)
 
 
 def _convert_json_node(
@@ -141,10 +151,11 @@ def _convert_json_node(
 
 
 def decode_backtest_request_json(raw: bytes | str) -> object:
-    """严格解析请求 JSON：保留重复键错误、拒绝非有限常量并定位字段路径。
+    """严格解析请求 JSON：保留重复键错误与非有限常量并定位字段路径。
 
     返回普通 ``dict`` / ``list`` / 标量结构；重复键与非法 JSON 均以统一
-    ``422 VALIDATION_ERROR`` 抛出，不回显原始请求内容。
+    ``422 VALIDATION_ERROR`` 抛出，不回显原始请求内容。非有限常量保留为浮点
+    值，由字段校验以字段级错误拒绝。
     """
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -153,7 +164,7 @@ def decode_backtest_request_json(raw: bytes | str) -> object:
         parsed = json.loads(
             text,
             object_pairs_hook=_JsonObject,
-            parse_constant=_reject_json_constant,
+            parse_constant=_parse_json_constant,
         )
     except (ValueError, TypeError, RecursionError) as exc:
         raise ValidationFailedError(
@@ -296,11 +307,16 @@ def _parse_instrument_key_field(
     if "instrument_key" not in payload:
         return None
     value = payload["instrument_key"]
-    if not isinstance(value, str) or not value or value != value.strip():
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or any(ch.isspace() for ch in value)
+    ):
         errors.append(
             _error(
                 ("body", "instrument_key"),
-                "instrument_key 必须是非空字符串且不含首尾空白",
+                "instrument_key 必须是非空字符串且不含空白",
                 "string_type",
             )
         )
