@@ -1,9 +1,11 @@
 """回测命令行：真实日线运行、只读结果查看、离线策略列表、结果对比与实验执行。
 
-涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95、#96、#97。
+涉及 issue #50、#51、#72、#73、#75、#78、#79、#80、#90、#91、#92、#93、#94、#95、
+#96、#97、#114、#115。
 
-``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层完成一次
-真实日线回测并原子发布六类结果产物：
+``run`` 子命令通过显式本地策略登记表解析策略实例、标识与版本，调用服务层共享的
+单次运行与出包路径（``prepare_single_backtest`` / ``publish_prepared_single_backtest``）
+完成一次真实日线回测并原子发布六类结果产物：
 
 - 全部影响结果的输入必须显式给出：标的、Asia/Shanghai 起止交易日、初始资金、
   ``lookback``、无风险年化利率（0 也必须显式传入）、最小交易单位、每单位滑点、
@@ -312,17 +314,14 @@ from app.services.backtest import (
     ReportShortSample,
     ResultView,
     RetryHistory,
-    RunInput,
     ShortSampleInfo,
     ValidatedBacktestConfiguration,
     ValidationIntervalHistory,
     ValidationIntervalHistoryReport,
-    assemble_instrument_spec,
     build_experiment_freeze_record,
     build_experiment_record,
     build_experiment_run_record,
     build_parameter_preview,
-    build_result_package,
     compare_result_packages,
     execute_in_sample_combinations,
     execute_in_sample_retry,
@@ -341,16 +340,16 @@ from app.services.backtest import (
     parse_experiment_run_payload,
     prepare_in_sample_retry,
     prepare_out_of_sample_retry,
+    prepare_single_backtest,
     publish_experiment_freeze_record,
     publish_experiment_out_of_sample_run_record,
     publish_experiment_record,
     publish_experiment_retry_record,
     publish_experiment_run_record,
-    publish_result_package,
+    publish_prepared_single_backtest,
     rank_experiment_run,
     require_retryable_target,
     resolve_retry_target,
-    run_daily_backtest,
     serialize_parameter_value,
     validate_backtest_configuration,
     validate_experiment_freeze_descriptor,
@@ -2363,7 +2362,7 @@ async def run_backtest_command(
     market_store: MarketStore | None = None,
     database_url: str | None = None,
 ) -> int:
-    """执行 ``run`` 子命令：统一校验配置 → 读元数据 → 组装规格 → 运行 → 打包 → 发布。"""
+    """执行 ``run`` 子命令：校验配置 → 读元数据 → 共享单次运行与出包 → 原子发布。"""
     validated = _select_strategy(args)
     config = validated.config
     settings = get_settings()
@@ -2375,51 +2374,23 @@ async def run_backtest_command(
     if not market_root.is_dir():
         raise ValueError(f"行情库目录不存在：{market_root}")
 
-    preset = InstrumentSpecPreset(
-        price_tick=config.price_tick,
-        min_trade_unit=config.min_trade_unit,
-        slippage=config.slippage,
-        fee_per_unit=config.fee_per_unit,
-    )
     metadata = await _load_metadata(
         config.instrument_key,
         database_url=database_url or settings.database_url,
     )
-    resolved = assemble_instrument_spec(
-        config.instrument_key,
-        preset,
-        metadata=metadata,
-    )
-    resolved_strategy = validated.selection.build(
-        instrument_key=config.instrument_key,
-        price_tick=resolved.spec.price_tick,
-        parameters=validated.strategy_parameters,
-    )
-    run_input = RunInput(
-        instrument_key=config.instrument_key,
-        start_date=config.start_date,
-        end_date=config.end_date,
-        initial_capital=config.initial_capital,
-        lookback_bars=config.lookback_bars,
-        risk_free_rate_annual=config.risk_free_rate_annual,
-        spec_preset=preset,
-        policy=resolved_strategy.policy,
-        strategy_id=resolved_strategy.strategy_id,
-        strategy_version=resolved_strategy.version,
-        strategy_parameters=resolved_strategy.parameters,
-        metadata=metadata,
-    )
-
     owns_store = market_store is None
     store = market_store or MarketStore(market_root)
     try:
-        result = run_daily_backtest(store, run_input)
+        prepared = prepare_single_backtest(
+            store,
+            validated,
+            metadata=metadata,
+        )
     finally:
         if owns_store:
             store.close()
 
-    package = build_result_package(result)
-    directory = publish_result_package(package, args.output_root)
+    directory = publish_prepared_single_backtest(prepared, args.output_root)
     _print_summary(directory)
     return 0
 

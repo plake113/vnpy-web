@@ -140,8 +140,8 @@ def test_show_prints_summary_and_entries_without_modifying_directory(
     # show 必须只读文件：这些入口一旦被调用就失败。
     monkeypatch.setattr(cli, "get_settings", forbidden)
     monkeypatch.setattr(cli, "MarketStore", forbidden)
-    monkeypatch.setattr(cli, "build_result_package", forbidden)
-    monkeypatch.setattr(cli, "run_daily_backtest", forbidden)
+    monkeypatch.setattr(cli, "prepare_single_backtest", forbidden)
+    monkeypatch.setattr(cli, "publish_prepared_single_backtest", forbidden)
 
     before = _snapshot(published_directory)
 
@@ -845,8 +845,8 @@ def test_show_reads_old_package_without_strategy_or_market_store(
 
     monkeypatch.setattr(cli, "get_settings", forbidden)
     monkeypatch.setattr(cli, "MarketStore", forbidden)
-    monkeypatch.setattr(cli, "build_result_package", forbidden)
-    monkeypatch.setattr(cli, "run_daily_backtest", forbidden)
+    monkeypatch.setattr(cli, "prepare_single_backtest", forbidden)
+    monkeypatch.setattr(cli, "publish_prepared_single_backtest", forbidden)
     before = _snapshot(broken)
 
     assert cli.main(["show", str(broken)]) == 0

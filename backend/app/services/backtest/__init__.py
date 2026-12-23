@@ -292,6 +292,11 @@ from app.services.backtest.run import (
     RunResult,
     run_daily_backtest,
 )
+from app.services.backtest.single_run import (
+    PreparedSingleBacktest,
+    prepare_single_backtest,
+    publish_prepared_single_backtest,
+)
 from app.services.backtest.spec import (
     InstrumentMetadata,
     InstrumentSpecPreset,
@@ -383,6 +388,7 @@ __all__ = [
     "OutOfSampleRetryPlan",
     "OutOfSampleSegmentReport",
     "ParameterChange",
+    "PreparedSingleBacktest",
     "RankedCombination",
     "RankingAnomaly",
     "RankingExclusion",
@@ -541,11 +547,13 @@ __all__ = [
     "parse_experiment_run_payload",
     "prepare_in_sample_retry",
     "prepare_out_of_sample_retry",
+    "prepare_single_backtest",
     "publish_experiment_freeze_record",
     "publish_experiment_out_of_sample_run_record",
     "publish_experiment_record",
     "publish_experiment_retry_record",
     "publish_experiment_run_record",
+    "publish_prepared_single_backtest",
     "publish_result_package",
     "rank_experiment_run",
     "require_retryable_target",

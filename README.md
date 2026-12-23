@@ -63,7 +63,8 @@ P1 只读结果 API 与 P2 样本外验证验收见
 - **回测 V2**：唯一回测引擎在领域层原地升级（无状态 `Observation` / `Action` / `Policy`，
   环境持有交易日历、合约交易规格与可交易性，OHLCVA bar，2% 单笔预算、6% 月度额度、
   多空现金账与保护性止损）；服务层提供真实日线适配、报告层盯市与双曲线回撤、版本化
-  六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、A–E 指标，以及
+  六文件结果包（schema v3 记录生效策略参数、旧 v1/v2 只读兼容、临时目录原子发布、不覆盖）、
+  显式配置统一校验与单次运行 / 出包共享路径（发布前可取得完整包并指定运行标识）、A–E 指标，以及
   `python -m app.cli.backtest run|show|strategies|compare`、执行前实验预览
   `python -m app.cli.backtest experiment preview`、样本内批量执行
   `python -m app.cli.backtest experiment run`、样本内指标排序
@@ -624,6 +625,11 @@ python -m app.cli.backtest experiment interval-history \
   21 根日线，未知版本、参数冲突与过短窗口均在读行情前被拒。共享入口只接收完整显式配置，
   遗漏策略或版本不会回退到默认冒烟策略；命令行仍负责参数文本解析、默认 `smoke-long`
   选择与输出格式，原有错误提示、输出内容与退出行为保持兼容。
+- `run` 与后续 API 等调用方共用服务层的单次运行与出包路径：`prepare_single_backtest`
+  接收显式配置与可选的 `instruments` 元数据，在发布前返回完整 v3 六文件结果包，调用方
+  可显式指定 `run_id` / `created_at`；`publish_prepared_single_backtest` 复用既有原子发布，
+  写入或改名失败会清理临时目录，缺失行情归属则在运行阶段失败，结果根下不留下半包且已有
+  结果不被覆盖。准备阶段只读、不写文件系统，命令行仍负责读取数据库元数据与摘要输出。
 - `smoke-long` 只用于产生成交验证链路，**不是可盈利策略**；平台不预选代码、区间或参数。
 - 上面命令中的占位符不是示例标的或推荐参数：标的、区间、初始资金、`lookback-bars`、
   无风险年利率（可显式填 `0`）、最小交易单位、滑点、每单位费用与输出根目录都由维护者运行时

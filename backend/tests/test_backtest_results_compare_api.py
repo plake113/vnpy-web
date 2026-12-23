@@ -391,8 +391,8 @@ def _forbid_offline_operations(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "get_settings", forbidden)
     monkeypatch.setattr(cli, "MarketStore", forbidden)
-    monkeypatch.setattr(cli, "build_result_package", forbidden)
-    monkeypatch.setattr(cli, "run_daily_backtest", forbidden)
+    monkeypatch.setattr(cli, "prepare_single_backtest", forbidden)
+    monkeypatch.setattr(cli, "publish_prepared_single_backtest", forbidden)
     monkeypatch.setattr(cli, "load_instrument_metadata", forbidden)
 
 
