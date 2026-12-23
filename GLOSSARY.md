@@ -321,6 +321,9 @@ P2 实验在独立实验根目录内按阶段追加不可变记录的方式：�
 **回测任务阶段与时刻 (`stage` / `can_cancel` / 任务时间戳)**：
 任务详情持久返回 `created_at`、`started_at`、`updated_at` 与 `finished_at`（统一 UTC）。`accepted` 记录 `stage = null`、`started_at = null`、`finished_at = null` 且 `updated_at = created_at`；执行器开始处理时写入 `started_at` 并进入 `preparing`，随后按 `loading` → `simulating` → `packaging` → `publishing` 单调推进并在每次阶段迁移更新 `updated_at`，未结束任务的 `finished_at` 保持 `null`；终态保留最后执行阶段并写入 `finished_at`，此后任何状态迁移或查询都不再改写记录。`can_cancel` 仅在 `accepted` / `running` 为真，`publishing` 与终态均为假。任务详情与原只读结果查询不触发恢复、发布或重新计算；后台计算进行期间健康检查、任务查询与历史结果读取仍可响应，查询前后隐藏状态文件与已有结果包字节保持不变。
 
+**任务取消 (`POST /api/v1/backtest-tasks/{task_id}/cancel`)**：
+取消尚未发布任务的写入口（要求写入开关开启且结果根可写，不删除任务、结果或历史，不改写旧结果包）。`accepted` 首次取消直接转为 `cancelled` 并返回 `200`：`stage = null`、`started_at = null`、`finished_at` 有值、`run_id = null`、`error = null`，在同一状态锁内保存终态并释放执行名额；重复取消返回 `200` 且不改写状态文件。`running` 任务受理取消后转为 `cancel_requested` 返回 `202`，清理完成前保留名额；重复取消返回 `202`。未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` / `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后迟到的执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，名额释放后后续任务可正常受理执行。
+
 **回测任务进度 (`progress`)**：
 任务详情中的交易会话进度 `{completed_sessions, total_sessions}`：`total_sessions` 在交易日历校验确定前为 `null`，确定后固定为实际运行会话总数，不得再改变；`completed_sessions` 从 0 起按已完成逐日快照单调推进（相同值合并更新、不回退），包含末个不调用策略的会话，并在阶段切换时随阶段一起刷新。无交易、预热不足与短区间也按实际会话数计数；`packaging` / `publishing` 阶段进度达到总数，但公开 `run_id` 仅在发布核对成功并记为 `succeeded` 后出现。打开或轮询进度只读，不改变观察、交易、净值或 CLI 结果，查询前后任务状态文件与已有结果包字节不变。
 

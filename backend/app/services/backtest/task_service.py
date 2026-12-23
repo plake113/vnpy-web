@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -54,6 +55,7 @@ from app.services.backtest.task_submission import (
 )
 
 __all__ = [
+    "BACKTEST_CANCEL_TOO_LATE",
     "BACKTEST_IDEMPOTENCY_CONFLICT",
     "BACKTEST_TASK_BUSY",
     "BACKTEST_TASK_EXECUTION_FAILED",
@@ -72,6 +74,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 BACKTEST_TASK_BUSY = "BACKTEST_TASK_BUSY"
+BACKTEST_CANCEL_TOO_LATE = "BACKTEST_CANCEL_TOO_LATE"
 BACKTEST_IDEMPOTENCY_CONFLICT = "BACKTEST_IDEMPOTENCY_CONFLICT"
 BACKTEST_TASK_NOT_FOUND = "BACKTEST_TASK_NOT_FOUND"
 BACKTEST_TASK_START_FAILED = "BACKTEST_TASK_START_FAILED"
@@ -89,6 +92,34 @@ _STAGE_SEQUENCE: tuple[TaskStage, ...] = (
     TaskStage.PACKAGING,
     TaskStage.PUBLISHING,
 )
+
+#: 进程内已受理任务的执行名额登记表：跨 service 实例按任务标识释放名额。
+_SLOT_REGISTRY_LOCK = threading.Lock()
+_TASK_SLOTS: dict[str, TaskExecutionSlot] = {}
+
+
+def _register_task_slot(task_id: str, slot: TaskExecutionSlot) -> None:
+    with _SLOT_REGISTRY_LOCK:
+        _TASK_SLOTS[task_id] = slot
+
+
+def _peek_task_slot(task_id: str) -> TaskExecutionSlot | None:
+    with _SLOT_REGISTRY_LOCK:
+        return _TASK_SLOTS.get(task_id)
+
+
+def _take_task_slot(task_id: str) -> TaskExecutionSlot | None:
+    with _SLOT_REGISTRY_LOCK:
+        return _TASK_SLOTS.pop(task_id, None)
+
+
+def _release_slot_safely(slot: TaskExecutionSlot | None, task_id: str) -> None:
+    if slot is None:
+        return
+    try:
+        slot.release()
+    except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
+        logger.warning("回测任务终态释放执行名额异常 task_id=%s", task_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +246,6 @@ class BacktestTaskService:
         self._store = store
         self._executor = executor
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._slots: dict[str, TaskExecutionSlot] = {}
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -323,7 +353,7 @@ class BacktestTaskService:
         # 受理已确认，以下在状态锁外调用执行器；执行器启动失败必须可查且释放名额。
         if slot is None or created_record is None:  # pragma: no cover - 防御性兜底
             raise _storage_error()
-        self._slots[created_record.task_id] = slot
+        _register_task_slot(created_record.task_id, slot)
         handle = TaskExecutionHandle(
             record=created_record,
             store=self._store,
@@ -388,7 +418,7 @@ class BacktestTaskService:
     ) -> BacktestTaskRecord | None:
         now = self._now()
         updated: BacktestTaskRecord | None = None
-        slot = self._slots.get(task_id)
+        slot = _peek_task_slot(task_id)
         try:
             with self._store.state_lock():
                 state = self._store.load_state_locked()
@@ -436,9 +466,8 @@ class BacktestTaskService:
                 type(exc).__name__,
             )
             return None
-        popped = self._slots.pop(task_id, None)
-        if popped is not None:
-            popped.release()
+        popped = _take_task_slot(task_id)
+        _release_slot_safely(popped, task_id)
         return updated
 
     def _transition(
@@ -473,14 +502,11 @@ class BacktestTaskService:
                 )
                 new_state = state.with_task(updated, active_task_id=active_task_id)
                 self._store.save_state_locked(new_state)
-                if updated.is_terminal and slot is not None:
-                    try:
-                        slot.release()
-                    except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
-                        logger.warning(
-                            "回测任务终态释放执行名额异常 task_id=%s",
-                            task_id,
-                        )
+                if updated.is_terminal:
+                    registered = _take_task_slot(task_id)
+                    _release_slot_safely(slot, task_id)
+                    if registered is not slot:
+                        _release_slot_safely(registered, task_id)
                 return updated
         except TaskTransitionError:
             raise
@@ -657,6 +683,78 @@ class BacktestTaskService:
             )
 
         return self._transition(task_id, transform)
+
+    def cancel_task(self, task_id: str) -> BacktestTaskRecord:
+        """取消尚未进入发布的任务；未知标识返回 404，过晚返回 409。
+
+        ``accepted`` 直接转为 ``cancelled`` 并释放执行名额（开始时间为空、无结果），
+        使迟到的执行器启动回调因终态检查而失效；``running`` 转为 ``cancel_requested``
+        并保留名额，由后续工作单元停止后收尾为 ``cancelled``。重复取消保持幂等：
+        ``cancel_requested`` 返回原记录（调用方返回 202），``cancelled`` 返回原记录
+        （调用方返回 200），均不改写状态。``publishing`` 与其余终态返回
+        ``409 BACKTEST_CANCEL_TOO_LATE``。
+        """
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise NotFoundError(
+                "未找到指定回测任务",
+                code=BACKTEST_TASK_NOT_FOUND,
+            )
+        try:
+            with self._store.state_lock():
+                state = self._store.load_state_locked()
+                current = state.tasks.get(task_id)
+                if current is None:
+                    raise NotFoundError(
+                        "未找到指定回测任务",
+                        code=BACKTEST_TASK_NOT_FOUND,
+                    )
+                if current.status in (
+                    TaskStatus.CANCEL_REQUESTED,
+                    TaskStatus.CANCELLED,
+                ):
+                    return current
+                if current.status is TaskStatus.ACCEPTED:
+                    now = self._now()
+                    updated = replace(
+                        current,
+                        status=TaskStatus.CANCELLED,
+                        finished_at=now,
+                        updated_at=now,
+                    )
+                    new_state = state.with_task(
+                        updated,
+                        active_task_id=(
+                            None
+                            if state.active_task_id == task_id
+                            else state.active_task_id
+                        ),
+                    )
+                    try:
+                        self._store.save_state_locked(new_state)
+                    except (OSError, ValueError, TaskStoreError) as exc:
+                        raise _storage_error() from exc
+                    _release_slot_safely(_take_task_slot(task_id), task_id)
+                    return updated
+                if current.status is TaskStatus.RUNNING:
+                    now = self._now()
+                    updated = replace(
+                        current,
+                        status=TaskStatus.CANCEL_REQUESTED,
+                        updated_at=now,
+                    )
+                    new_state = state.with_task(updated)
+                    try:
+                        self._store.save_state_locked(new_state)
+                    except (OSError, ValueError, TaskStoreError) as exc:
+                        raise _storage_error() from exc
+                    return updated
+                raise ConflictError(
+                    "任务已进入发布或终态，无法取消",
+                    code=BACKTEST_CANCEL_TOO_LATE,
+                    details={"status": current.status.value},
+                )
+        except TaskStoreError as exc:
+            raise _storage_error() from exc
 
     def get_task(self, task_id: str) -> BacktestTaskRecord:
         """按任务标识读取一条记录；未知标识返回 ``404``，不把标识拼入路径。"""

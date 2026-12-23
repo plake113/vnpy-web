@@ -1,4 +1,4 @@
-"""回测任务 API：离线预检、任务受理与任务详情（issue #117、#118、#119、#120）。
+"""回测任务 API：离线预检、任务受理与任务详情（issue #117、#118、#119、#120、#131）。
 
 - ``POST /api/v1/backtest-tasks/validate`` 只做离线配置预检：读取原始 JSON 请求体
   以保留重复键语义，校验配置结构、策略参数、日期顺序与最小观察窗口，返回规范化
@@ -18,7 +18,13 @@
   与行情读取资源，发布前保存内部发布意图，核对唯一完整结果包后才暴露 ``run_id``；
   执行器不可用时通过门禁仍返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``；
 - ``GET /api/v1/backtest-tasks/{task_id}`` 只读查询任务记录（不要求写开关或执行器，
-  不把标识拼入文件路径）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``。
+  不把标识拼入文件路径）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``；
+- ``POST /api/v1/backtest-tasks/{task_id}/cancel`` 取消尚未发布的任务：``accepted``
+  直接转为 ``cancelled``（``200``，``started_at = null``、``finished_at`` 有值、无结果）
+  并释放执行名额，使迟到的启动回调不再迁移；``running`` 转为 ``cancel_requested``
+  （``202``）并保留名额；重复取消保持幂等（取消中 ``202``、已取消 ``200``）；未知标识
+  返回 ``404 BACKTEST_TASK_NOT_FOUND``，``publishing`` 与其余终态返回
+  ``409 BACKTEST_CANCEL_TOO_LATE``。取消不删除任务、结果或历史，不改写旧结果包。
 """
 
 from __future__ import annotations
@@ -40,7 +46,11 @@ from app.schemas.backtest_workflow import (
 )
 from app.services.backtest.preflight import validate_backtest_preflight
 from app.services.backtest.task_service import BacktestTaskService
-from app.services.backtest.task_store import BacktestTaskRecord, BacktestTaskStore
+from app.services.backtest.task_store import (
+    BacktestTaskRecord,
+    BacktestTaskStore,
+    TaskStatus,
+)
 from app.services.backtest.task_submission import (
     BACKTEST_TASK_STORAGE_UNAVAILABLE,
     IDEMPOTENCY_KEY_HEADER,
@@ -202,6 +212,38 @@ async def create_backtest_task(
         f"{settings.api_v1_prefix}/backtest-tasks/{outcome.record.task_id}"
     )
     return _task_read(outcome.record)
+
+
+@router.post(
+    "/{task_id}/cancel",
+    response_model=BacktestTaskRead,
+    response_model_exclude_unset=True,
+    summary="取消尚未发布的回测任务",
+    responses={
+        200: {"description": "任务已取消（accepted 首次取消或已取消后重复取消）"},
+        202: {"description": "运行中的任务已受理取消，等待安全停止"},
+        404: {"description": "未找到指定任务"},
+        409: {"description": "任务已进入发布或终态，无法取消"},
+        503: {
+            "description": (
+                "任务写入未开启、结果根不可用或任务状态存储不可用"
+            )
+        },
+    },
+)
+async def cancel_backtest_task(
+    task_id: str,
+    response: Response,
+    settings: SettingsDep,
+) -> BacktestTaskRead:
+    """取消尚未发布的任务；不删除任务、结果或历史，也不改写旧结果包。"""
+    root = ensure_task_write_ready(settings)
+    service = BacktestTaskService(BacktestTaskStore(root))
+    record = service.cancel_task(task_id)
+    response.status_code = (
+        202 if record.status is TaskStatus.CANCEL_REQUESTED else 200
+    )
+    return _task_read(record)
 
 
 @router.get(

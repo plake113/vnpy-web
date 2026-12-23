@@ -113,7 +113,11 @@ P1 只读结果 API 与 P2 样本外验证验收见
   用新提交键可正常提交，原失败记录仍可按任务标识查询；任务详情记录初次提交的
   `request_id`，轮询与重放不覆盖，后台失败日志按该请求标识可追踪且不记录凭据或
   完整提交键；拒绝时无写入，默认只读查询
-  不受影响）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
+  不受影响）、任务取消入口 `POST /api/v1/backtest-tasks/{task_id}/cancel`
+  （`accepted` 直接取消为 `cancelled` 返回 200 并释放名额、`started_at` 为空且无结果，
+  重复取消幂等；运行中受理返回 202 `cancel_requested`；未知标识 404；已成功 / 失败 /
+  发布中等不可取消状态返回 409 `BACKTEST_CANCEL_TOO_LATE`；迟到回调不再迁移，
+  不删除任务、结果或历史）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
   任务记录，结果包移走或损坏保留原 404 / 409 错误而任务仍记录曾经成功，失败任务
@@ -241,7 +245,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 与任务取消入口返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1058,7 +1062,8 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
 #130 · BT17）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
-重试、后台计算、按交易会话报告进度、结果发布核对与离线复盘：
+重试、后台计算、按交易会话报告进度、结果发布核对与离线复盘；`POST
+/api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18）取消尚未发布的任务：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1107,6 +1112,15 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `failed`（`started_at = null`、`run_id = null`、`error.code =
   "BACKTEST_TASK_START_FAILED"`，不泄露异常原文或本机路径），并立即释放执行名额供
   后续提交使用。
+- `POST /api/v1/backtest-tasks/{task_id}/cancel` 取消尚未发布的任务（要求写入开关开启且
+  结果根可写，不删除任务、结果或历史，不改写旧结果包）：任务停在 `accepted` 时首次
+  取消直接转为 `cancelled` 并返回 `200`，`stage = null`、`started_at = null`、
+  `finished_at` 有值、`run_id = null`、`error = null`，同一状态锁内释放执行名额；重复
+  取消返回 `200` 且不改写状态文件。`running` 任务受理取消后转为
+  `cancel_requested` 并返回 `202`，清理完成前保留名额；重复取消返回 `202`。
+  未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` /
+  `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后的迟到执行器
+  启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，也不影响后续任务受理执行。
 - `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、初次提交的 `request_id`、
   状态、阶段、规范化请求、进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或

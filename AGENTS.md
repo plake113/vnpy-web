@@ -153,7 +153,12 @@
   `run_id`；执行 / 明确发布失败不暴露运行标识并释放名额（明确发布失败保留 `publishing`
   阶段与稳定原因，确认无对应可见结果包时不覆盖旧包），发布结果不明保留 `publishing`、
   发布意图与 `recovery_required`、不暴露 `run_id` 并占用名额；结果发现忽略隐藏状态
-  文件）与只读任务详情查询 `GET /api/v1/backtest-tasks/{task_id}`（未知标识返回 404，
+  文件）与任务取消入口 `POST /api/v1/backtest-tasks/{task_id}/cancel`（写入门禁下
+  `accepted` 直接取消为 `cancelled` 返回 200、`started_at` 为空 / `finished_at` 有值 /
+  无结果并释放名额，重复取消幂等；`running` 受理为 `cancel_requested` 返回 202 并保留
+  名额；未知标识 404，`publishing` 与终态 409 `BACKTEST_CANCEL_TOO_LATE`；迟到回调
+  不再迁移且后续任务可执行，不删除任务 / 结果 / 历史）与只读任务详情查询
+  `GET /api/v1/backtest-tasks/{task_id}`（未知标识返回 404，
   不将标识拼入路径；成功任务按 `run_id` 复用原只读结果接口离线复盘且不改写六类产物，
   CLI 历史包不补造任务记录，结果包移走或损坏保留原 404 / 409 而任务仍记录曾经成功，
   失败任务无结果入口），
