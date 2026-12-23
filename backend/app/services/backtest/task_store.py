@@ -1046,10 +1046,24 @@ class BacktestTaskStore:
             raise TaskStoreError(f"任务状态文件内容损坏：{exc}") from exc
 
     def save_state_locked(self, state: BacktestTaskState) -> None:
-        """原子保存状态；调用方必须持有状态锁。失败保留旧文件并清理临时文件。"""
+        """原子保存状态；调用方必须持有状态锁。失败保留旧文件并清理临时文件。
+
+        写入前再次确认状态路径不存在或为普通文件：目录、符号链接等其他路径形式
+        一律拒绝，避免替换合法路径或写入旁路位置。
+        """
         root = self._require_root()
         if not isinstance(state, BacktestTaskState):
             raise ValueError("state 必须是 BacktestTaskState")
+        state_path = root / TASK_STATE_FILENAME
+        try:
+            state_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise TaskStoreError("任务状态路径无法访问") from exc
+        else:
+            if state_path.is_symlink() or not state_path.is_file():
+                raise TaskStoreError("任务状态路径不是普通文件")
         content = json.dumps(
             state.to_payload(),
             ensure_ascii=False,
