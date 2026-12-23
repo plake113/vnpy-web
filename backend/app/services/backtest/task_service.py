@@ -145,6 +145,18 @@ def _idempotency_conflict_error() -> ConflictError:
     )
 
 
+def _match_existing_submission(
+    existing: BacktestTaskRecord | None,
+    request_digest: str,
+) -> BacktestTaskRecord | None:
+    """命中已受理提交键时核对规范化摘要；一致返回原记录，不一致返回冲突。"""
+    if existing is None:
+        return None
+    if _request_digest(dict(existing.request)) != request_digest:
+        raise _idempotency_conflict_error()
+    return existing
+
+
 def _storage_error() -> ServiceUnavailableError:
     return ServiceUnavailableError(
         "回测任务状态存储不可用，无法确认本次受理",
@@ -201,10 +213,11 @@ class BacktestTaskService:
         try:
             with self._store.state_lock():
                 state = self._store.load_state_locked()
-                existing = state.find_submission(prepared.idempotency_key)
+                existing = _match_existing_submission(
+                    state.find_submission(prepared.idempotency_key),
+                    request_digest,
+                )
                 if existing is not None:
-                    if _request_digest(dict(existing.request)) != request_digest:
-                        raise _idempotency_conflict_error()
                     return TaskSubmissionOutcome(record=existing, created=False)
 
                 if state.active_task_id is not None:
@@ -213,6 +226,22 @@ class BacktestTaskService:
                 slot = self._store.try_acquire_execution_slot()
                 if slot is None:
                     raise _busy_error(state.active_task_id)
+
+                # 取得执行名额后在同一状态锁内复核最新记录：重放优先于忙，
+                # 防止覆盖其他进程已落盘的任务或重复受理同一提交键。
+                latest = self._store.load_state_locked()
+                existing = _match_existing_submission(
+                    latest.find_submission(prepared.idempotency_key),
+                    request_digest,
+                )
+                if existing is not None:
+                    slot.release()
+                    slot = None
+                    return TaskSubmissionOutcome(record=existing, created=False)
+                if latest.active_task_id is not None:
+                    slot.release()
+                    slot = None
+                    raise _busy_error(latest.active_task_id)
 
                 now = self._now()
                 record = BacktestTaskRecord(
@@ -225,7 +254,7 @@ class BacktestTaskService:
                     created_at=now,
                     updated_at=now,
                 )
-                new_state = state.with_task(record, active_task_id=record.task_id)
+                new_state = latest.with_task(record, active_task_id=record.task_id)
                 try:
                     self._store.save_state_locked(new_state)
                 except (OSError, ValueError, TaskStoreError) as exc:
@@ -234,9 +263,15 @@ class BacktestTaskService:
                     raise _storage_error() from exc
                 created_record = record
         except TaskStoreError as exc:
-            if slot is not None:
+            if slot is not None and created_record is None:
                 slot.release()
+                slot = None
             raise _storage_error() from exc
+        except BaseException:
+            if slot is not None and created_record is None:
+                slot.release()
+                slot = None
+            raise
 
         # 受理已确认，以下在状态锁外调用执行器；执行器启动失败必须可查且释放名额。
         if slot is None or created_record is None:  # pragma: no cover - 防御性兜底
