@@ -44,6 +44,7 @@ from app.services.backtest.task_service import (
 from app.services.backtest.task_store import (
     TASK_STATE_FILENAME,
     BacktestTaskProgress,
+    BacktestTaskPublishIntent,
     BacktestTaskRecord,
     BacktestTaskState,
     BacktestTaskStore,
@@ -484,6 +485,7 @@ def _task_record(
     status: TaskStatus,
     *,
     now: datetime,
+    publish_intent: BacktestTaskPublishIntent | None = None,
 ) -> BacktestTaskRecord:
     prepared = _prepared(key)
     terminal = status in {
@@ -503,6 +505,27 @@ def _task_record(
         created_at=now,
         updated_at=now,
         finished_at=now if terminal else None,
+        publish_intent=publish_intent,
+    )
+
+
+def _publish_intent(run_id: str) -> BacktestTaskPublishIntent:
+    return BacktestTaskPublishIntent(
+        run_id=run_id,
+        manifest_digest="0" * 64,
+        instrument_spec={
+            "instrument_key": "600000.XSHG",
+            "price_tick": "0.01",
+            "min_trade_unit": 100,
+            "slippage": "0",
+            "fee_per_unit": "0",
+            "sources": {
+                "price_tick": "metadata",
+                "min_trade_unit": "metadata",
+                "slippage": "metadata",
+                "fee_per_unit": "metadata",
+            },
+        },
     )
 
 
@@ -557,11 +580,17 @@ def test_post_acquire_recheck_honours_busy_without_overwriting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """取得名额后复核最新记录：其他键见到活动任务即忙，释放名额且不改写。"""
+    """取得名额后复核最新记录：仍在发布的其它任务不接管，释放名额且不改写。"""
     root = tmp_path / "results"
     root.mkdir()
     now = datetime.now(UTC)
-    active = _task_record("active-task", "key-active", TaskStatus.ACCEPTED, now=now)
+    active = _task_record(
+        "active-task",
+        "key-active",
+        TaskStatus.PUBLISHING,
+        now=now,
+        publish_intent=_publish_intent("active-run"),
+    )
     stored = BacktestTaskState().with_task(active, active_task_id=active.task_id)
     store = BacktestTaskStore(root)
     store.save_state(stored)
@@ -580,3 +609,44 @@ def test_post_acquire_recheck_honours_busy_without_overwriting(
     reacquired = store.try_acquire_execution_slot()
     assert reacquired is not None
     reacquired.release()
+
+
+def test_abandoned_active_task_recovered_before_accepting_next_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取得名额后发现原执行者已退出：收尾旧任务后再受理新任务并复核幂等。"""
+    root = tmp_path / "results"
+    root.mkdir()
+    now = datetime.now(UTC)
+    abandoned = _task_record("abandoned-task", "key-abandoned", TaskStatus.RUNNING, now=now)
+    stored = BacktestTaskState().with_task(
+        abandoned,
+        active_task_id=abandoned.task_id,
+    )
+    store = BacktestTaskStore(root)
+    store.save_state(stored)
+
+    _inject_second_load(store, monkeypatch, stored)
+    captured: list[TaskExecutionHandle] = []
+    service = BacktestTaskService(
+        store,
+        lambda handle: captured.append(handle),
+        clock=lambda: now,
+    )
+    outcome = service.submit(_prepared("key-next"))
+    assert outcome.created is True
+    assert outcome.record.task_id != abandoned.task_id
+    assert len(captured) == 1
+
+    state = BacktestTaskStore(root).load_state()
+    old = state.tasks[abandoned.task_id]
+    assert old.status is TaskStatus.INTERRUPTED
+    assert old.error is not None
+    assert old.error.code == "BACKTEST_TASK_INTERRUPTED"
+    assert old.finished_at == now
+    assert old.run_id is None
+    assert state.tasks[outcome.record.task_id].status is TaskStatus.ACCEPTED
+    assert state.active_task_id == outcome.record.task_id
+
+    captured[0].slot.release()

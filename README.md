@@ -1065,7 +1065,7 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
-#130 · BT17、#132 · BT19、#133 · BT20、#134 · BT21）
+#130 · BT17、#132 · BT19、#133 · BT20、#134 · BT21、#135 · BT22）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
 重试、后台计算、按交易会话报告进度、结果发布核对、正常停服收尾与离线复盘；`POST
 /api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19、#133 · BT20）取消尚未发布的任务：
@@ -1110,7 +1110,8 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   判定，先复核已落盘提交键（同键同参仅一个 `202`、其余 `200`，同键异参返回
   `409 BACKTEST_IDEMPOTENCY_CONFLICT`），再判断忙闲（异键返回
   `409 BACKTEST_TASK_BUSY` 并给出 `active_task_id`）。取得执行名额后在同一状态锁内
-  重新读取最新记录复核重放与活动任务，避免覆盖其他进程已落盘任务；计算期间另一进程
+  重新读取最新记录复核重放与活动任务，避免覆盖其他进程已落盘任务；取得名额确认原
+  执行者已退出时，先按恢复规则收尾遗留的未发布活动任务再受理本次提交。计算期间另一进程
   可只读查询任务阶段、进度与终态，状态更新按最新版本原子读改写不丢失。
 - 状态文件写入失败返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不确认受理、不留下
   状态或临时文件、不消耗提交键并释放名额；受理后执行器启动失败时，任务保留为可查的
@@ -1211,6 +1212,16 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   的任务不取消，等待发布与核对流程完成并按实际结果收尾，已有结果包不删除且逐字节
   保持。退出后后台执行线程、工作数据库引擎 / 会话、`MarketStore` 读取资源与执行名额
   均释放；重新启动后可按原任务标识读回终态，并可提交下一次研究正常完成。
+- 开启任务写入时，应用启动与再次接单前核对原执行者是否仍在运行（后台工作单元异常
+  退出释放名额后也会立即尝试核对）：以非阻塞取得物理结果根唯一执行名额作为原执行者
+  已退出的判断依据，不依赖进程号或超时；其他进程仍持有执行名额时不接管、不写状态。
+  确认退出后，遗留 `accepted` / `running` 任务记为 `interrupted`（保留原阶段、进度、
+  开始时刻与请求，写入 `finished_at`，`run_id = null`，`error.code =
+  "BACKTEST_TASK_INTERRUPTED"`、脱敏 `error.message` 与 `error.details.reason =
+  "EXECUTION_PROCESS_EXITED"`），`cancel_requested` 收尾为 `cancelled`（`error =
+  null`、无结果）；不自动续跑、不补齐旧任务结果包，`publishing` 留给发布核对流程。
+  相同提交键在重启后仍返回原任务，重复恢复不改变终态；只读查询接口与只读重放不
+  触发恢复或文件修复，正在运行的任务可由另一进程通过取消接口受理取消。
 
 ## API 约定
 

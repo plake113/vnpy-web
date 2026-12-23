@@ -90,6 +90,7 @@ from app.services.backtest.task_service import (
     TaskExecutionHandle,
     TaskTransitionError,
     reconcile_owned_unpublished_tasks,
+    recover_abandoned_task,
 )
 from app.services.backtest.task_store import (
     BacktestTaskError,
@@ -732,11 +733,33 @@ class BacktestTaskBackgroundExecutor:
                     handle.record.request_id,
                 )
                 handle.slot.release()
+                # 工作单元异常退出释放名额后立即按恢复规则收尾遗留活动任务；
+                # 其他进程抢到名额时由对方核对，不覆盖其记录。
+                self._recover_abandoned_after_failure()
             finally:
                 with self._condition:
                     if self._active_handle is handle:
                         self._active_handle = None
                 reset_request_id(token)
+
+    def _recover_abandoned_after_failure(self) -> None:
+        """执行器异常退出后的恢复尝试；失败只记日志，不影响工作线程。"""
+        if self._result_root is None:
+            return
+        try:
+            recovered = recover_abandoned_task(self._result_root)
+        except Exception as exc:  # noqa: BLE001 - 恢复失败保持原状态等待后续核对
+            logger.warning(
+                "回测任务异常退出后恢复失败 error_type=%s",
+                type(exc).__name__,
+            )
+            return
+        if recovered is not None:
+            logger.warning(
+                "回测任务异常退出后已收尾 task_id=%s status=%s",
+                recovered.task_id,
+                recovered.status.value,
+            )
 
     def _resolve_result_root(self) -> Path:
         if self._result_root is None:

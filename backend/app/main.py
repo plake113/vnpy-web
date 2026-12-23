@@ -27,7 +27,10 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
 from app.services.backtest.task_execution import BacktestTaskBackgroundExecutor
-from app.services.backtest.task_service import reconcile_owned_unpublished_tasks
+from app.services.backtest.task_service import (
+    reconcile_owned_unpublished_tasks,
+    recover_abandoned_task,
+)
 from app.services.trading.persistence import PersistenceService
 from app.services.trading.push import EventPushService
 from app.services.trading.runtime import TradingRuntime
@@ -60,9 +63,10 @@ TAGS_METADATA = [
         "description": (
             "回测任务工作流：离线配置预检（返回规范化请求与实际最小观察窗口）、"
             "任务提交的配置预检 / Idempotency-Key 校验 / 写入开关与结果根门禁、"
-            "唯一执行名额下的任务状态记录受理、后台线程执行、结果发布核对、"
-            "启动前 / 运行中取消与迟到回调拦截、只读任务详情查询（请求受理不访问"
-            "数据库或行情库；后台独立管理会话与行情读取资源；拒绝时不写入）"
+            "唯一执行名额下的任务状态记录受理、后台线程执行、原执行者退出后的"
+            "启动 / 再次接单前恢复核对、结果发布核对、启动前 / 运行中取消与迟到回调"
+            "拦截、只读任务详情查询（请求受理不访问数据库或行情库；后台独立管理"
+            "会话与行情读取资源；拒绝时不写入）"
         ),
     },
     {
@@ -97,6 +101,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.runtime = runtime
     app.state.persistence = persistence
     app.state.push = push
+
+    # 应用启动时核对原执行者是否仍在运行：取得唯一执行名额说明原执行者已退出，
+    # 收尾遗留的 accepted / running / cancel_requested 任务；其他进程仍持锁时不接管。
+    if (
+        settings.backtest_tasks_enabled
+        and settings.backtest_result_root is not None
+    ):
+        try:
+            recovered = await asyncio.to_thread(
+                recover_abandoned_task,
+                settings.backtest_result_root,
+            )
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不阻断服务启动
+            logger.warning(
+                "回测任务启动恢复失败：%s",
+                type(exc).__name__,
+            )
+        else:
+            if recovered is not None:
+                logger.info(
+                    "启动恢复收尾未发布回测任务 task_id=%s status=%s",
+                    recovered.task_id,
+                    recovered.status.value,
+                )
 
     background_executor: BacktestTaskBackgroundExecutor | None = None
     if settings.backtest_tasks_enabled and not hasattr(

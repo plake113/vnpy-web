@@ -1,22 +1,27 @@
-"""回测任务受理服务：唯一执行名额、幂等去重与启动失败留痕（issue #120，BT07）。
+"""回测任务受理服务：唯一执行名额、幂等去重、恢复核对与启动失败留痕（issue #120 / #135）。
 
 受理顺序固定为：
 
 1. 请求与 ``Idempotency-Key`` 已由 :mod:`task_submission` 完成字段级预检；
-2. 在状态锁内读取最新任务状态，先按提交键判断幂等重放或冲突，再检查是否已有
-   活动任务；重放返回原记录，冲突或运行中活动名额被占返回 ``409``，活动任务处于
-   发布待核对状态返回 ``503 BACKTEST_TASK_RECOVERY_REQUIRED``，均不消耗新提交键、
-   不覆盖原记录；
-3. 取得该结果根非阻塞的唯一执行名额后，将 ``accepted`` 任务（任务标识、规范化
-   请求、提交键、创建时间与当前活动任务标识）原子写入隐藏状态文件并确认受理；
-   写入失败释放名额并返回 ``503``，不确认受理、不消费提交键；
-4. 在状态锁外调用可注入执行器。执行器启动抛错时，任务在状态锁内迁移为
+2. 在状态锁内读取最新任务状态，先按提交键判断幂等重放或冲突，再非阻塞尝试取得
+   该结果根的唯一执行名额：名额被占说明原执行者或其他进程仍在运行，按当前活动任务
+   返回 ``409`` 忙或 ``503 BACKTEST_TASK_RECOVERY_REQUIRED``，不接管、不写状态、
+   不消耗新提交键；名额空闲说明原执行者已退出（仅凭跨进程执行锁释放判断，不依赖
+   进程号或超时），在同一状态锁内复核最新状态与提交键，把遗留未发布活动任务按恢复
+   规则收尾（``accepted`` / ``running`` 记 ``interrupted`` 并保留脱敏原因，
+   ``cancel_requested`` 收尾为 ``cancelled``，不自动续跑，``publishing`` 留给发布
+   核对流程），再把新 ``accepted`` 任务（任务标识、规范化请求、提交键、创建时间与
+   当前活动任务标识）与收尾结果一并原子写入隐藏状态文件并确认受理；写入失败释放
+   名额并返回 ``503``，不确认受理、不消费提交键；
+3. 在状态锁外调用可注入执行器。执行器启动抛错时，任务在状态锁内迁移为
    ``failed``（开始时间为空、无运行标识、错误码稳定），随后释放执行名额；
    执行器正常返回则保持活动状态，由后续后台执行流程更新并释放名额。
 
-生产环境由应用生命周期启动后台执行器（见 :mod:`task_execution`）；没有可用执行器时
-入口仍明确返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，测试可显式注入或禁用
-执行器以控制执行时机。
+恢复核对另有两个触发点：应用生命周期启动时调用 :func:`recover_abandoned_task`
+（见 :mod:`app.main`），后台工作单元异常退出释放名额后立即尝试同样核对。只读查询
+接口与只读重放不触发恢复或文件修复。生产环境由应用生命周期启动后台执行器（见
+:mod:`task_execution`）；没有可用执行器时入口仍明确返回
+``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，测试可显式注入或禁用执行器以控制执行时机。
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ __all__ = [
     "BACKTEST_IDEMPOTENCY_CONFLICT",
     "BACKTEST_TASK_BUSY",
     "BACKTEST_TASK_EXECUTION_FAILED",
+    "BACKTEST_TASK_INTERRUPTED",
     "BACKTEST_TASK_NOT_FOUND",
     "BACKTEST_TASK_PUBLISH_FAILED",
     "BACKTEST_TASK_PUBLISH_UNCONFIRMED",
@@ -72,6 +78,7 @@ __all__ = [
     "TaskTransitionError",
     "process_owned_task_ids",
     "reconcile_owned_unpublished_tasks",
+    "recover_abandoned_task",
 ]
 
 logger = logging.getLogger(__name__)
@@ -82,11 +89,13 @@ BACKTEST_IDEMPOTENCY_CONFLICT = "BACKTEST_IDEMPOTENCY_CONFLICT"
 BACKTEST_TASK_NOT_FOUND = "BACKTEST_TASK_NOT_FOUND"
 BACKTEST_TASK_START_FAILED = "BACKTEST_TASK_START_FAILED"
 BACKTEST_TASK_EXECUTION_FAILED = "BACKTEST_TASK_EXECUTION_FAILED"
+BACKTEST_TASK_INTERRUPTED = "BACKTEST_TASK_INTERRUPTED"
 BACKTEST_TASK_PUBLISH_FAILED = "BACKTEST_TASK_PUBLISH_FAILED"
 BACKTEST_TASK_PUBLISH_UNCONFIRMED = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"
 BACKTEST_TASK_RECOVERY_REQUIRED = "BACKTEST_TASK_RECOVERY_REQUIRED"
 
 _START_FAILED_MESSAGE = "回测任务执行器启动失败"
+_INTERRUPTED_MESSAGE = "回测任务原执行进程已退出，任务已中断"
 
 _STAGE_SEQUENCE: tuple[TaskStage, ...] = (
     TaskStage.PREPARING,
@@ -324,6 +333,14 @@ def _storage_error() -> ServiceUnavailableError:
     )
 
 
+def _interrupted_error() -> BacktestTaskError:
+    return BacktestTaskError(
+        code=BACKTEST_TASK_INTERRUPTED,
+        message=_INTERRUPTED_MESSAGE,
+        details={"reason": "EXECUTION_PROCESS_EXITED"},
+    )
+
+
 class BacktestTaskService:
     """回测任务受理与只读查询；不直接访问数据库、行情库或执行回测。"""
 
@@ -396,16 +413,18 @@ class BacktestTaskService:
                 if existing is not None:
                     return TaskSubmissionOutcome(record=existing, created=False)
 
-                conflict = _active_task_conflict(state)
-                if conflict is not None:
-                    raise conflict
-
                 slot = self._store.try_acquire_execution_slot()
                 if slot is None:
+                    # 原执行者或其他进程仍持有执行名额：不接管活动任务，
+                    # 只读按当前状态返回忙时冲突或发布待核对，不写状态。
+                    conflict = _active_task_conflict(state)
+                    if conflict is not None:
+                        raise conflict
                     raise _busy_error(state.active_task_id)
 
-                # 取得执行名额后在同一状态锁内复核最新记录：重放优先于忙，
-                # 防止覆盖其他进程已落盘的任务或重复受理同一提交键。
+                # 取得执行名额说明原执行者已退出（跨进程文件锁与进程内互斥锁
+                # 均随执行者停止而释放）；在同一状态锁内复核最新记录：重放优先
+                # 于收尾，防止覆盖其他进程已落盘的任务或重复受理同一提交键。
                 latest = self._store.load_state_locked()
                 existing = _match_existing_submission(
                     latest.find_submission(prepared.idempotency_key),
@@ -415,11 +434,15 @@ class BacktestTaskService:
                     slot.release()
                     slot = None
                     return TaskSubmissionOutcome(record=existing, created=False)
-                conflict = _active_task_conflict(latest)
-                if conflict is not None:
+                latest = self._recovered_state_locked(latest)
+                if latest.active_task_id is not None:
+                    # publishing 等由发布核对流程处理，本阶段不接管。
+                    conflict = _active_task_conflict(latest)
                     slot.release()
                     slot = None
-                    raise conflict
+                    if conflict is not None:
+                        raise conflict
+                    raise _busy_error(latest.active_task_id)
 
                 now = self._now()
                 record = BacktestTaskRecord(
@@ -527,6 +550,71 @@ class BacktestTaskService:
         if _request_digest(dict(existing.request)) != request_digest:
             raise _idempotency_conflict_error()
         return existing
+
+    def _recovered_state_locked(self, state: BacktestTaskState) -> BacktestTaskState:
+        """在已持有状态锁与执行名额时收尾原执行者已退出的未发布活动任务。
+
+        仅把 ``accepted`` / ``running`` 记为 ``interrupted``（保留阶段、进度与
+        开始时刻并记录脱敏原因），把 ``cancel_requested`` 收尾为 ``cancelled``；
+        不自动续跑、不处理 ``publishing`` 的发布结果核对，也不写盘。无可收尾
+        任务时返回原状态对象。
+        """
+        active_task_id = state.active_task_id
+        if active_task_id is None:
+            return state
+        current = state.tasks.get(active_task_id)
+        if current is None:
+            return state
+        now = self._now()
+        if current.status in (TaskStatus.ACCEPTED, TaskStatus.RUNNING):
+            updated = replace(
+                current,
+                status=TaskStatus.INTERRUPTED,
+                error=_interrupted_error(),
+                finished_at=now,
+                updated_at=now,
+            )
+        elif current.status is TaskStatus.CANCEL_REQUESTED:
+            updated = replace(
+                current,
+                status=TaskStatus.CANCELLED,
+                finished_at=now,
+                updated_at=now,
+            )
+        else:
+            return state
+        return state.with_task(updated, active_task_id=None)
+
+    def recover_abandoned_task(self) -> BacktestTaskRecord | None:
+        """应用启动或再次接单前核对原执行者是否仍在运行并收尾未发布任务。
+
+        以非阻塞取得唯一执行名额作为判断原执行者已退出的唯一依据，不依赖进程号
+        或超时：其他进程仍持有执行名额时不接管、不写状态；取得名额后在同一状态
+        锁内读取最新记录，``accepted`` / ``running`` 记为 ``interrupted`` 并保留
+        失败原因，``cancel_requested`` 收尾为 ``cancelled``，不自动续跑；
+        ``publishing`` 留给发布核对流程，终态保持不变且重复核对不写状态。
+        """
+        active_task_id: str | None = None
+        recovered: BacktestTaskState | None = None
+        try:
+            with self._store.state_lock():
+                slot = self._store.try_acquire_execution_slot()
+                if slot is None:
+                    return None
+                try:
+                    state = self._store.load_state_locked()
+                    active_task_id = state.active_task_id
+                    updated = self._recovered_state_locked(state)
+                    if updated is not state:
+                        self._store.save_state_locked(updated)
+                        recovered = updated
+                finally:
+                    slot.release()
+        except (OSError, ValueError, TaskStoreError) as exc:
+            raise _storage_error() from exc
+        if recovered is None or active_task_id is None:
+            return None
+        return recovered.tasks.get(active_task_id)
 
     def _finalize_startup_cancelled(
         self,
@@ -971,3 +1059,17 @@ class BacktestTaskService:
                 code=BACKTEST_TASK_NOT_FOUND,
             )
         return record
+
+
+def recover_abandoned_task(
+    root: Path | str,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> BacktestTaskRecord | None:
+    """应用启动时核对原执行者是否仍在运行并收尾未发布任务。
+
+    返回被收尾的任务记录；其他进程仍持有执行名额、无可收尾任务或原记录为
+    ``publishing`` 时返回 ``None``，不写状态文件。
+    """
+    service = BacktestTaskService(BacktestTaskStore(root), clock=clock)
+    return service.recover_abandoned_task()
