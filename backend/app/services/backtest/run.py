@@ -373,13 +373,16 @@ def run_daily_backtest(
     run_input: RunInput,
     *,
     on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> RunResult:
     """运行一次单标的日线 V2 内存回测并返回运行上下文与结果。
 
     调用链固定为：参考日历 → 区间与逐会话完整性校验 → 日线适配 → 规格组装 →
     显式 ``AlwaysTradable`` → V2 引擎。策略实例在调用前已由 :class:`RunInput`
     校验为可调用，本服务不写结果文件、不访问数据库。可选的 ``on_stage`` 在数据
-    加载前与引擎运行前分别接收 ``loading``、``simulating``，不影响默认调用。
+    加载前与引擎运行前分别接收 ``loading``、``simulating``；可选的 ``on_progress``
+    在日历确定后以 ``(0, 总会话数)`` 开始，并在每个逐日快照完成后以
+    ``(已完成会话数, 总会话数)`` 调用，不影响默认调用与运行结果。
 
     :raises ValueError: 运行输入非法、区间/数据/规格校验失败
     """
@@ -387,6 +390,8 @@ def run_daily_backtest(
         raise ValueError(f"run_input 必须是 RunInput：{run_input!r}")
     if on_stage is not None and not callable(on_stage):
         raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
+    if on_progress is not None and not callable(on_progress):
+        raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
     if on_stage is not None:
         on_stage("loading")
 
@@ -396,6 +401,8 @@ def run_daily_backtest(
         run_input.start_date,
         run_input.end_date,
     )
+    if on_progress is not None:
+        on_progress(0, len(validated.sessions))
     validation = validated.validation
     if validation is None:
         raise ValueError("候选日线缺少归属校验结果，拒绝运行")
@@ -425,6 +432,7 @@ def run_daily_backtest(
         environment=environment,
         lookback_bars=run_input.lookback_bars,
         policy=run_input.policy,
+        on_progress=on_progress,
     )
     context = RunContext(
         instrument_key=run_input.instrument_key,

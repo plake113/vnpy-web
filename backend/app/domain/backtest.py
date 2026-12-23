@@ -79,7 +79,7 @@ Action 再到达已被先平掉批次的平仓时报告 ``ended``（批次已结
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
@@ -1406,6 +1406,7 @@ def run_backtest(
     environment: BacktestEnvironment,
     lookback_bars: int,
     policy: Policy,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> BacktestResult:
     """同步、纯内存地按环境交易日历逐会话推进回测并返回最终 Observation 与运行记录。
 
@@ -1416,12 +1417,17 @@ def run_backtest(
         引擎不使用 bar 并集推导决策时钟，也不把 ``AlwaysTradable`` 当作缺省回退
     :param lookback_bars: 每个标的各自的滚动观察窗口长度，正整数
     :param policy: 无状态 ``Policy``；只在仍有下一个决策时刻时接收 Observation
+    :param on_progress: 可选进度回调；每完成一个逐日快照后以
+        ``(已完成会话数, 总会话数)`` 调用，包含末个不调用策略的会话；
+        回调只读，不改变观察、成交、净值或返回结果
     :raises ValueError: 任何输入契约错误都在推进状态前被拒绝
     """
     capital = _require_decimal(initial_capital, "initial_capital", non_negative=True)
     _require_positive_int(lookback_bars, "lookback_bars")
     if not callable(policy):
         raise ValueError(f"policy 必须可调用：{policy!r}")
+    if on_progress is not None and not callable(on_progress):
+        raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
     checked_environment = _validate_environment(environment)
     checked_tradability = checked_environment.tradability
 
@@ -1432,6 +1438,7 @@ def run_backtest(
         bar_series, checked_environment.calendar
     )
     decision_times = list(checked_environment.calendar.sessions)
+    total_sessions = len(decision_times)
     ordered_keys = sorted(bar_series)
     exchanges_by_key = {
         key: parse_instrument_key(key)[1] for key in specs
@@ -1570,6 +1577,8 @@ def run_backtest(
                 },
             )
         )
+        if on_progress is not None:
+            on_progress(step + 1, total_sessions)
         if step + 1 < len(decision_times):
             action = policy(observation)
             decision_closes = {

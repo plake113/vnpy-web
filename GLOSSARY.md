@@ -321,5 +321,8 @@ P2 实验在独立实验根目录内按阶段追加不可变记录的方式：�
 **回测任务阶段与时刻 (`stage` / `can_cancel` / 任务时间戳)**：
 任务详情持久返回 `created_at`、`started_at`、`updated_at` 与 `finished_at`（统一 UTC）。`accepted` 记录 `stage = null`、`started_at = null`、`finished_at = null` 且 `updated_at = created_at`；执行器开始处理时写入 `started_at` 并进入 `preparing`，随后按 `loading` → `simulating` → `packaging` → `publishing` 单调推进并在每次阶段迁移更新 `updated_at`，未结束任务的 `finished_at` 保持 `null`；终态保留最后执行阶段并写入 `finished_at`，此后任何状态迁移或查询都不再改写记录。`can_cancel` 仅在 `accepted` / `running` 为真，`publishing` 与终态均为假。任务详情与原只读结果查询不触发恢复、发布或重新计算；后台计算进行期间健康检查、任务查询与历史结果读取仍可响应，查询前后隐藏状态文件与已有结果包字节保持不变。
 
+**回测任务进度 (`progress`)**：
+任务详情中的交易会话进度 `{completed_sessions, total_sessions}`：`total_sessions` 在交易日历校验确定前为 `null`，确定后固定为实际运行会话总数，不得再改变；`completed_sessions` 从 0 起按已完成逐日快照单调推进（相同值合并更新、不回退），包含末个不调用策略的会话，并在阶段切换时随阶段一起刷新。无交易、预热不足与短区间也按实际会话数计数；`packaging` / `publishing` 阶段进度达到总数，但公开 `run_id` 仅在发布核对成功并记为 `succeeded` 后出现。打开或轮询进度只读，不改变观察、交易、净值或 CLI 结果，查询前后任务状态文件与已有结果包字节不变。
+
 **回测任务离线复盘与任务结果分离**：
 回测任务身份 `task_id` 回答一次请求的调度与执行状态，已发布结果包身份 `run_id` 回答实际产生的回测结果；只有 `succeeded` 任务暴露 `run_id`，失败、取消或中断任务没有结果入口且不能从结果接口查到。成功任务返回的 `run_id` 可直接定位原只读结果接口的列表、详情、逐日、持仓、执行与平仓交易明细，复盘不依赖数据库、行情库、合约元数据或隐藏任务状态，不重算指标、不改写结果包，六类结果产物在查询前后逐字节不变。CLI 发布的历史结果包保持纯结果语义、不补造任务记录；结果包被移走或损坏时，原结果查询保留既有 `404 BACKTEST_RESULT_NOT_FOUND` / `409 BACKTEST_RESULT_CORRUPT` 错误，任务详情仍记录曾经成功及原 `run_id`。任务标识与运行标识只按精确匹配查找，不会被解释为文件路径，响应不泄露本机路径。

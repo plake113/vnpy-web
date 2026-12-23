@@ -118,6 +118,7 @@ def prepare_single_backtest(
     run_id: str | None = None,
     created_at: datetime | None = None,
     on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> PreparedSingleBacktest:
     """运行一次日线回测并在发布前返回完整 v3 结果包（只读、不写文件）。
 
@@ -128,6 +129,8 @@ def prepare_single_backtest(
     :param run_id: 可选显式运行标识；缺省由结果包生成随机标识
     :param created_at: 可选带时区的生成时刻；缺省取当前 UTC 时间
     :param on_stage: 可选阶段回调；按准备、加载、模拟、打包顺序接收阶段名
+    :param on_progress: 可选进度回调；日历确定后与每个逐日快照完成后接收
+        ``(已完成会话数, 总会话数)``，不改变运行结果
     :returns: 完整结果包与运行结果，尚未写入任何结果目录
     :raises ValueError: 配置、运行身份、交易规格、策略实例或行情归属校验失败
     """
@@ -135,6 +138,8 @@ def prepare_single_backtest(
         raise ValueError(f"store 必须是 MarketStore：{store!r}")
     if on_stage is not None and not callable(on_stage):
         raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
+    if on_progress is not None and not callable(on_progress):
+        raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
     if on_stage is not None:
         on_stage("preparing")
     if isinstance(configuration, ExplicitBacktestConfig):
@@ -189,7 +194,12 @@ def prepare_single_backtest(
         strategy_parameters=resolved_strategy.parameters,
         metadata=metadata,
     )
-    result = run_daily_backtest(store, run_input, on_stage=on_stage)
+    result = run_daily_backtest(
+        store,
+        run_input,
+        on_stage=on_stage,
+        on_progress=on_progress,
+    )
     if on_stage is not None:
         on_stage("packaging")
     package = build_result_package(

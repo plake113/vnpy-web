@@ -10,7 +10,10 @@
   :func:`publish_prepared_single_backtest`，不拼装 CLI 命令；
 - 开始执行时写入 ``started_at`` 并按 ``preparing`` → ``loading`` → ``simulating``
   → ``packaging`` → ``publishing`` 单调推进阶段，每次迁移更新 ``updated_at``；
-  终态保留最后阶段并写入 ``finished_at``，时间统一使用 UTC，终态后不再改写。
+  终态保留最后阶段并写入 ``finished_at``，时间统一使用 UTC，终态后不再改写；
+- 进度 ``completed_sessions`` 按已完成逐日快照单调推进（包含末个不调用策略的会话），
+  ``total_sessions`` 在交易日历确定前保持为空，阶段切换时随阶段一起刷新；进度回调
+  只读，不改变观察、成交、净值或 CLI 结果，计算完成到发布前不暴露运行标识。
 
 发布前预分配运行标识并保存内部发布意图（运行标识、预期 manifest 字节的
 SHA-256 与实际交易规格）；发布意图先随任务状态原子落盘，之后才调用原子发布。
@@ -745,6 +748,7 @@ class BacktestTaskBackgroundExecutor:
                     )
                 )
                 last_stage = started.stage or TaskStage.PREPARING
+                progress = started.progress
 
                 def on_stage(name: str) -> None:
                     nonlocal last_stage
@@ -753,8 +757,27 @@ class BacktestTaskBackgroundExecutor:
                         raise ValueError(f"未知执行阶段：{name!r}")
                     if stage is last_stage:
                         return
-                    service.advance_task(task_id, stage=stage)
+                    service.advance_task(
+                        task_id,
+                        stage=stage,
+                        progress=progress,
+                    )
                     last_stage = stage
+
+                def on_progress(completed: int, total: int) -> None:
+                    nonlocal progress
+                    next_progress = BacktestTaskProgress(
+                        completed_sessions=completed,
+                        total_sessions=total,
+                    )
+                    if next_progress == progress:
+                        return
+                    service.advance_task(
+                        task_id,
+                        stage=last_stage,
+                        progress=next_progress,
+                    )
+                    progress = next_progress
 
                 run_id = uuid.uuid4().hex
                 created_at = datetime.now(UTC)
@@ -767,6 +790,7 @@ class BacktestTaskBackgroundExecutor:
                         run_id=run_id,
                         created_at=created_at,
                         on_stage=on_stage,
+                        on_progress=on_progress,
                     )
                 finally:
                     market_store.close()
