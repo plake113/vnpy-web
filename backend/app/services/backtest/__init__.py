@@ -307,6 +307,7 @@ from app.services.backtest.spec import (
     load_instrument_metadata,
     load_instrument_spec,
 )
+from app.services.backtest.strategy_discovery import list_backtest_strategies
 from app.services.backtest.view import (
     SUPPORTED_RESULT_SCHEMA_VERSIONS,
     ResultView,
@@ -538,6 +539,7 @@ __all__ = [
     "load_validation_interval_history",
     "load_instrument_spec",
     "load_reference_calendar",
+    "list_backtest_strategies",
     "load_result_view",
     "load_validated_daily_input",
     "parse_experiment_freeze_payload",

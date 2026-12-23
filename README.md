@@ -87,7 +87,9 @@ P1 只读结果 API 与 P2 样本外验证验收见
   `GET /api/v1/backtests/{run_id}/positions`（逐日持仓分页明细）、
   `GET /api/v1/backtests/{run_id}/executions`（执行事件账本分页明细）与
   `GET /api/v1/backtests/{run_id}/trades`（平仓交易分页明细）与
-  `GET /api/v1/backtests/compare`（按基准 A / 候选 B 运行标识离线对比）；
+  `GET /api/v1/backtests/compare`（按基准 A / 候选 B 运行标识离线对比），以及离线策略目录
+  `GET /api/v1/backtest-strategies`（分页列出已登记日线策略、用途、周期、静态窗口下限、
+  参数声明与关联约束，不访问数据库、行情库或结果根）；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -962,6 +964,20 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 范围边界：结果不写数据库，无结果写接口，也无前端页面、任务队列或调度；
 纸面 / 回放、OMS、真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
+
+### 离线策略目录 API
+
+`GET /api/v1/backtest-strategies` 离线分页列出本地显式登记的日线策略（实现票 #116 · BT03），
+沿用统一 `Page` 分页（`page` ≥ 1、`page_size` 1–100，默认 20），按策略标识与版本字符串
+升序稳定排列。每项包含 `strategy_id`、`strategy_version`、`purpose`、`interval`
+（日线为 `d`）、静态最小滚动观察窗口下限 `minimum_lookback_bars`、`parameters` 与
+`constraints`：参数声明给出 `name`、`value_type`（`integer` / `decimal`）、`required`、
+`description`、`minimum` / `maximum`（整数参数为整数，十进制参数为规范十进制字符串，
+未限定或未提供为 `null`）；关联约束给出 `code`、涉及参数 `parameters` 与 `description`。
+双均线的静态窗口下限为 3，实际最小窗口由后续配置预检按参数计算；冒烟策略用途明确标注
+“链路验证”。响应只暴露离线声明，不包含实例工厂、校验回调、窗口计算回调或本机路径。
+非法分页参数返回统一 `422` 错误结构与 `details` 字段位置；查询不依赖写入开关、数据库、
+行情库、元数据或结果根，也不产生任何文件写入。
 
 ## API 约定
 

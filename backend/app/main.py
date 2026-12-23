@@ -46,6 +46,13 @@ TAGS_METADATA = [
         "description": "行情：K 线区间查询与行情库概览（Parquet + DuckDB，价格区间左闭右开）",
     },
     {
+        "name": "backtest-strategies",
+        "description": (
+            "离线策略目录：分页列出已登记日线策略、用途、周期、静态窗口下限、"
+            "参数声明与关联约束（不访问数据库、行情库或结果根，无写入）"
+        ),
+    },
+    {
         "name": "backtests",
         "description": (
             "回测结果只读查询：分页列表、按运行标识发现单次详情、逐日净值 / 双曲线回撤、"
