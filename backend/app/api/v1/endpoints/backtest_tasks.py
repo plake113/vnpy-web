@@ -1,4 +1,6 @@
-"""回测任务 API：离线预检、任务受理与任务详情（issue #117、#118、#119、#120、#131、#135）。
+"""回测任务 API：离线预检、任务受理、任务列表与详情。
+
+涉及 issue #117、#118、#119、#120、#131、#135、#139。
 
 - ``POST /api/v1/backtest-tasks/validate`` 只做离线配置预检：读取原始 JSON 请求体
   以保留重复键语义，校验配置结构、策略参数、日期顺序与最小观察窗口，返回规范化
@@ -22,6 +24,9 @@
   后台独立管理数据库会话与行情读取资源，发布前保存内部发布意图，核对唯一完整结果包
   后才暴露 ``run_id``；执行器不可用时通过门禁仍返回
   ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``；
+- ``GET /api/v1/backtest-tasks`` 只读筛选并分页返回历史任务摘要（状态 / 策略标识 /
+  标的复合键组合取交集，按创建时间降序、同刻按任务标识升序，先筛选后分页），
+  不要求写开关或执行器，不访问数据库或行情库，不触发恢复、发布或重算，也不写状态；
 - ``GET /api/v1/backtest-tasks/{task_id}`` 只读查询任务记录（不要求写开关或执行器，
   不把标识拼入文件路径）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``；
 - ``POST /api/v1/backtest-tasks/{task_id}/cancel`` 取消尚未发布的任务：``accepted``
@@ -38,19 +43,26 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 
-from app.api.deps import BacktestTaskExecutorDep, SettingsDep
+from app.api.deps import (
+    BacktestTaskExecutorDep,
+    PaginationDep,
+    SettingsDep,
+)
 from app.core.exceptions import ConflictError, ServiceUnavailableError
 from app.core.logging import get_request_id
 from app.schemas.backtest_workflow import (
     BacktestPreflightRead,
     BacktestTaskErrorRead,
+    BacktestTaskListFilters,
     BacktestTaskProgressRead,
     BacktestTaskRead,
     BacktestTaskRequestRead,
+    BacktestTaskSummaryRead,
     BacktestTaskValidateRequest,
 )
+from app.schemas.common import Page
 from app.services.backtest.preflight import validate_backtest_preflight
 from app.services.backtest.task_service import BacktestTaskService
 from app.services.backtest.task_store import (
@@ -220,6 +232,33 @@ async def create_backtest_task(
         f"{settings.api_v1_prefix}/backtest-tasks/{outcome.record.task_id}"
     )
     return _task_read(outcome.record)
+
+
+@router.get(
+    "",
+    response_model=Page[BacktestTaskSummaryRead],
+    summary="筛选并分页查询历史回测任务列表",
+    responses={
+        422: {"description": "筛选条件或分页参数校验失败"},
+        503: {"description": "结果根未配置 / 不可用或任务状态存储不可用"},
+    },
+)
+async def list_backtest_tasks(
+    settings: SettingsDep,
+    pagination: PaginationDep,
+    filters: Annotated[BacktestTaskListFilters, Query()],
+) -> Page[BacktestTaskSummaryRead]:
+    """按状态 / 策略 / 标的交集筛选后，按创建时间降序、同刻任务标识升序分页。"""
+    root = resolve_task_query_root(settings)
+    service = BacktestTaskService(BacktestTaskStore(root))
+    status = None if filters.status is None else TaskStatus(filters.status)
+    return service.list_tasks(
+        page=pagination.page,
+        page_size=pagination.page_size,
+        status=status,
+        strategy_id=filters.strategy_id,
+        instrument_key=filters.instrument_key,
+    )
 
 
 @router.post(

@@ -1,6 +1,7 @@
-"""P0 回测工作流 API 契约（issue #116、#117、#120，BT03、BT04、BT07）。
+"""P0 回测工作流 API 契约（issue #116、#117、#120、#139，BT03、BT04、BT07、BT26）。
 
-包含离线策略目录的只读响应模型，以及配置预检与任务受理的请求 / 响应模型：
+包含离线策略目录的只读响应模型，以及配置预检、任务受理、任务列表与任务详情的
+请求 / 响应模型：
 
 - 策略目录只暴露离线声明，不包含策略实例工厂、校验回调、窗口计算回调或本机路径；
 - 配置预检请求体与规范化请求均显式列出策略、参数、标的、日期、资金、窗口与交易
@@ -8,6 +9,8 @@
   ``null`` 以区别于显式值，可选复跑来源字段仅在提供时输出；
 - 预检响应除规范化请求与实际最小滚动观察窗口外，明确列出仍需在运行时核对的
   数据项与提示，避免调用方误以为元数据、交易日历、行情与批次归属已经通过验证；
+- 任务列表支持按状态、策略标识与标的复合键组合筛选（取交集），摘要只包含身份、
+  标的、策略版本、状态、阶段、进度、时间与成功运行标识，不返回配置与诊断细节；
 - 任务详情响应返回任务标识、初次提交请求标识、状态、阶段、规范化请求、进度、
   取消与恢复标记、运行标识、错误与各时间戳（UTC）；未开始 / 未结束的时间字段
   保持 ``null``。
@@ -16,9 +19,20 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+TaskStatusValue = Literal[
+    "accepted",
+    "running",
+    "cancel_requested",
+    "publishing",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+]
 
 
 class BacktestStrategyParameterRead(BaseModel):
@@ -176,6 +190,66 @@ class BacktestTaskErrorRead(BaseModel):
     details: dict[str, Any] | None = Field(
         default=None,
         description="可选的脱敏结构化细节",
+    )
+
+
+class BacktestTaskListFilters(BaseModel):
+    """历史任务列表的可选筛选条件（单独或组合指定，组合取交集）。"""
+
+    status: TaskStatusValue | None = Field(
+        default=None,
+        description=(
+            "按任务状态精确筛选：accepted / running / cancel_requested / "
+            "publishing / succeeded / failed / cancelled / interrupted"
+        ),
+    )
+    strategy_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="按策略标识精确筛选",
+    )
+    instrument_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="按标的复合键精确筛选",
+    )
+
+
+class BacktestTaskSummaryRead(BaseModel):
+    """任务列表中的一条任务摘要（配置与诊断细节见任务详情）。"""
+
+    task_id: str = Field(description="服务端生成的任务标识，可用于查询任务详情")
+    request_id: str = Field(description="初次提交该任务时的请求标识")
+    strategy_id: str = Field(description="提交配置中的策略标识")
+    strategy_version: str = Field(description="提交配置中的策略版本")
+    instrument_key: str = Field(description="提交配置中的标的复合键")
+    status: str = Field(
+        description=(
+            "任务状态：accepted / running / cancel_requested / publishing / "
+            "succeeded / failed / cancelled / interrupted"
+        )
+    )
+    stage: str | None = Field(
+        description=(
+            "当前执行阶段：preparing / loading / simulating / packaging / "
+            "publishing；未开始或未记录时为 null"
+        )
+    )
+    progress: BacktestTaskProgressRead = Field(
+        description="按已完成交易会话计的进度"
+    )
+    run_id: str | None = Field(
+        description="成功任务对应的已发布运行标识；其他状态为 null"
+    )
+    created_at: datetime = Field(description="任务记录创建时间（UTC）")
+    started_at: datetime | None = Field(
+        description="执行器开始时间（UTC）；未开始为 null"
+    )
+    updated_at: datetime = Field(description="最近更新时间（UTC）")
+    finished_at: datetime | None = Field(
+        description="终态结束时间（UTC）；未结束为 null"
     )
 
 

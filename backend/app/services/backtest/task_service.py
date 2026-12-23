@@ -45,6 +45,11 @@ from app.core.exceptions import (
     ServiceUnavailableError,
 )
 from app.core.logging import get_request_id
+from app.schemas.backtest_workflow import (
+    BacktestTaskProgressRead,
+    BacktestTaskSummaryRead,
+)
+from app.schemas.common import Page
 from app.services.backtest.task_store import (
     BacktestTaskError,
     BacktestTaskProgress,
@@ -350,6 +355,33 @@ def _publish_unconfirmed_error(reason: str | None) -> BacktestTaskError:
         code=BACKTEST_TASK_PUBLISH_UNCONFIRMED,
         message=_PUBLISH_UNCONFIRMED_MESSAGE,
         details={"reason": reason or _PUBLISH_UNCONFIRMED_REASON},
+    )
+
+
+def _task_request_text(record: BacktestTaskRecord, key: str) -> str:
+    """从规范化请求中读取文本字段；缺失或类型不符时返回空字符串。"""
+    value = record.request.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _task_summary(record: BacktestTaskRecord) -> BacktestTaskSummaryRead:
+    return BacktestTaskSummaryRead(
+        task_id=record.task_id,
+        request_id=record.request_id,
+        strategy_id=_task_request_text(record, "strategy_id"),
+        strategy_version=_task_request_text(record, "strategy_version"),
+        instrument_key=_task_request_text(record, "instrument_key"),
+        status=record.status.value,
+        stage=None if record.stage is None else record.stage.value,
+        progress=BacktestTaskProgressRead(
+            completed_sessions=record.progress.completed_sessions,
+            total_sessions=record.progress.total_sessions,
+        ),
+        run_id=record.run_id,
+        created_at=record.created_at,
+        started_at=record.started_at,
+        updated_at=record.updated_at,
+        finished_at=record.finished_at,
     )
 
 
@@ -1132,6 +1164,67 @@ class BacktestTaskService:
                 )
         except TaskStoreError as exc:
             raise _storage_error() from exc
+
+    def list_tasks(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        status: TaskStatus | None = None,
+        strategy_id: str | None = None,
+        instrument_key: str | None = None,
+    ) -> Page[BacktestTaskSummaryRead]:
+        """筛选并分页返回历史任务摘要；不触发恢复、发布或重算，也不写状态。
+
+        状态、策略与标的筛选条件均可单独或组合指定，组合取交集；先筛选后分页，
+        按 ``created_at`` 降序、同刻按 ``task_id`` 升序稳定排序。``total`` 为筛选
+        后的全部任务数，空结果与越界页码返回空 ``items`` 与正确页数。
+        """
+        if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+            raise ValueError("page 必须是正整数")
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or page_size < 1
+        ):
+            raise ValueError("page_size 必须是正整数")
+        if status is not None and not isinstance(status, TaskStatus):
+            raise ValueError("status 必须是 TaskStatus 或 None")
+        try:
+            state = self._store.load_state()
+        except TaskStoreError as exc:
+            raise _storage_error() from exc
+
+        records = list(state.tasks.values())
+        if status is not None:
+            records = [item for item in records if item.status is status]
+        if strategy_id is not None:
+            records = [
+                item
+                for item in records
+                if _task_request_text(item, "strategy_id") == strategy_id
+            ]
+        if instrument_key is not None:
+            records = [
+                item
+                for item in records
+                if _task_request_text(item, "instrument_key") == instrument_key
+            ]
+        # 两次稳定排序：先按任务标识升序，再按创建时间降序，确保同刻按标识升序。
+        records.sort(key=lambda item: item.task_id)
+        records.sort(key=lambda item: item.created_at, reverse=True)
+
+        total = len(records)
+        offset = (page - 1) * page_size
+        page_records = (
+            records[offset : offset + page_size] if offset < total else []
+        )
+        return Page[BacktestTaskSummaryRead].create(
+            items=[_task_summary(item) for item in page_records],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
 
     def get_task(self, task_id: str) -> BacktestTaskRecord:
         """按任务标识读取一条记录；未知标识返回 ``404``，不把标识拼入路径。"""

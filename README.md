@@ -120,8 +120,13 @@ P1 只读结果 API 与 P2 样本外验证验收见
   重复取消幂等；运行中受理返回 202 `cancel_requested`，工作单元在行情读取前后、会话
   边界与打包前后安全停止为 `cancelled` 且无可见结果、恢复名额，停止前重复取消仍 202、
   停止后重复取消 200；未知标识 404；已成功 / 失败 / 发布中等不可取消状态返回 409
-  `BACKTEST_CANCEL_TOO_LATE`；迟到回调不再迁移，不删除任务、结果或历史）与任务详情
-  只读查询 `GET /api/v1/backtest-tasks/{task_id}`
+  `BACKTEST_CANCEL_TOO_LATE`；迟到回调不再迁移，不删除任务、结果或历史）、历史任务
+  列表 `GET /api/v1/backtest-tasks`（按状态 / 策略标识 / 标的复合键组合筛选取交集
+  后再分页，按创建时间降序、同刻任务标识升序返回任务摘要，含身份、标的、策略版本、
+  状态、阶段、进度、时间与成功 `run_id`；筛选 / 分页非法返回字段级 422；不要求写开关
+  或执行器，不访问数据库 / 行情库，不触发恢复、发布或重算，查询前后状态文件与结果包
+  不变；无结果任务不进入结果列表且 CLI 历史包不补造任务记录）与任务详情只读查询
+  `GET /api/v1/backtest-tasks/{task_id}`
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
   任务记录，结果包移走或损坏保留原 404 / 409 错误而任务仍记录曾经成功，失败任务
@@ -1067,8 +1072,8 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
-#130 · BT17、#132 · BT19、#133 · BT20、#134 · BT21、#135 · BT22、#138 · BT25）
-是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
+#130 · BT17、#132 · BT19、#133 · BT20、#134 · BT21、#135 · BT22、#138 · BT25、
+#139 · BT26）是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
 重试、后台计算、按交易会话报告进度、结果发布核对、正常停服收尾与离线复盘；`POST
 /api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19、#133 · BT20）取消尚未发布的任务：
 
@@ -1157,6 +1162,19 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或
   执行器，不访问数据库或行情库。任务 `request_id` 在受理时固定，后续轮询或同键重放
   携带新的请求标识也不会覆盖。
+- `GET /api/v1/backtest-tasks` 只读筛选并分页返回历史任务摘要，不要求写开关或执行器，
+  不访问数据库或行情库，不触发恢复、发布或重新计算，也不写状态文件。支持 `status`
+  （`accepted` / `running` / `cancel_requested` / `publishing` / `succeeded` /
+  `failed` / `cancelled` / `interrupted`）、`strategy_id` 与 `instrument_key` 组合
+  筛选，条件取交集且先筛选后分页；`page` 从 1 起、`page_size` 取 1–100（默认 20），
+  非法或未知筛选值返回统一 `422 VALIDATION_ERROR` 字段级 `details` 且不回显本机路径。
+  结果按 `created_at` 降序、同一时刻按 `task_id` 升序稳定排列；空结果返回空 `items`
+  与 `pages = 0`，越界页保留总数并返回空 `items`。每条摘要包含 `task_id`、初次提交
+  `request_id`、`strategy_id`、`strategy_version`、`instrument_key`、`status`、
+  `stage`、`progress`、成功任务的 `run_id` 与 `created_at` / `started_at` /
+  `updated_at` / `finished_at`，可定位任务详情；失败 / 取消 / 中断等无结果任务即使
+  出现在任务列表也不进入结果列表，既有 CLI 结果包仍由原只读结果接口查询且不补造
+  任务记录。
 - 任务详情的 `progress` 按交易会话报告进度：`total_sessions` 在交易日历校验完成前
   为 `null`，日历确定后固定为本次运行的实际会话总数；`completed_sessions` 在受理时
   为 0，随后按已完成逐日快照单调推进，包含末个不调用策略的会话，并在阶段切换时与
