@@ -13,9 +13,9 @@
    ``failed``（开始时间为空、无运行标识、错误码稳定），随后释放执行名额；
    执行器正常返回则保持活动状态，由后续后台执行流程更新并释放名额。
 
-生产环境的后台执行器与结果发布由 BT08 接入；当前生产入口在没有执行器时仍
-明确返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，受控执行器仅供测试通过
-应用状态注入，不开放“能接单却不能执行”的生产入口。
+生产环境由应用生命周期启动后台执行器（见 :mod:`task_execution`）；没有可用执行器时
+入口仍明确返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，测试可显式注入或禁用
+执行器以控制执行时机。
 """
 
 from __future__ import annotations
@@ -37,9 +37,11 @@ from app.core.exceptions import (
 from app.services.backtest.task_store import (
     BacktestTaskError,
     BacktestTaskProgress,
+    BacktestTaskPublishIntent,
     BacktestTaskRecord,
     BacktestTaskStore,
     TaskExecutionSlot,
+    TaskStage,
     TaskStatus,
     TaskStoreError,
 )
@@ -51,12 +53,16 @@ from app.services.backtest.task_submission import (
 __all__ = [
     "BACKTEST_IDEMPOTENCY_CONFLICT",
     "BACKTEST_TASK_BUSY",
+    "BACKTEST_TASK_EXECUTION_FAILED",
     "BACKTEST_TASK_NOT_FOUND",
+    "BACKTEST_TASK_PUBLISH_FAILED",
+    "BACKTEST_TASK_PUBLISH_UNCONFIRMED",
     "BACKTEST_TASK_START_FAILED",
     "BacktestTaskService",
     "TaskExecutionHandle",
     "TaskExecutor",
     "TaskSubmissionOutcome",
+    "TaskTransitionError",
 ]
 
 logger = logging.getLogger(__name__)
@@ -65,8 +71,19 @@ BACKTEST_TASK_BUSY = "BACKTEST_TASK_BUSY"
 BACKTEST_IDEMPOTENCY_CONFLICT = "BACKTEST_IDEMPOTENCY_CONFLICT"
 BACKTEST_TASK_NOT_FOUND = "BACKTEST_TASK_NOT_FOUND"
 BACKTEST_TASK_START_FAILED = "BACKTEST_TASK_START_FAILED"
+BACKTEST_TASK_EXECUTION_FAILED = "BACKTEST_TASK_EXECUTION_FAILED"
+BACKTEST_TASK_PUBLISH_FAILED = "BACKTEST_TASK_PUBLISH_FAILED"
+BACKTEST_TASK_PUBLISH_UNCONFIRMED = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"
 
 _START_FAILED_MESSAGE = "回测任务执行器启动失败"
+
+_STAGE_SEQUENCE: tuple[TaskStage, ...] = (
+    TaskStage.PREPARING,
+    TaskStage.LOADING,
+    TaskStage.SIMULATING,
+    TaskStage.PACKAGING,
+    TaskStage.PUBLISHING,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +104,10 @@ class TaskSubmissionOutcome:
 
     record: BacktestTaskRecord
     created: bool
+
+
+class TaskTransitionError(RuntimeError):
+    """任务状态迁移前置条件不满足或状态落盘失败；不覆盖其他终态 / 取消。"""
 
 
 def _normalized_request_payload(
@@ -162,7 +183,7 @@ class BacktestTaskService:
             raise ValueError("prepared 必须是 PreparedBacktestTaskSubmission")
         if self._executor is None:
             raise ServiceUnavailableError(
-                "回测任务后台执行器尚未接入，无法确认本次受理",
+                "回测任务后台执行器不可用，无法确认本次受理",
                 code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
             )
         request_payload = _normalized_request_payload(prepared)
@@ -284,6 +305,199 @@ class BacktestTaskService:
         if slot is not None:
             slot.release()
         return updated
+
+    def _transition(
+        self,
+        task_id: str,
+        transform: Callable[[BacktestTaskRecord, datetime], BacktestTaskRecord],
+    ) -> BacktestTaskRecord:
+        """在短状态锁内验证身份与当前状态并原子保存一次迁移。"""
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise TaskTransitionError("任务标识非法")
+        now = self._now()
+        try:
+            with self._store.state_lock():
+                state = self._store.load_state_locked()
+                current = state.tasks.get(task_id)
+                if current is None:
+                    raise TaskTransitionError("任务记录不存在")
+                updated = transform(current, now)
+                active_task_id = (
+                    None
+                    if updated.is_terminal and state.active_task_id == task_id
+                    else state.active_task_id
+                )
+                new_state = state.with_task(updated, active_task_id=active_task_id)
+                self._store.save_state_locked(new_state)
+                return updated
+        except TaskTransitionError:
+            raise
+        except TaskStoreError as exc:
+            raise TaskTransitionError("任务状态存储不可用") from exc
+        except (OSError, ValueError) as exc:
+            raise TaskTransitionError("任务状态写入失败") from exc
+
+    def start_task(self, task_id: str) -> BacktestTaskRecord:
+        """`accepted` → `running`：记录开始时刻并进入 `preparing` 阶段。"""
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if (
+                current.status is not TaskStatus.ACCEPTED
+                or current.stage is not None
+                or current.started_at is not None
+            ):
+                raise TaskTransitionError("只有尚未开始的 accepted 任务可以开始执行")
+            return replace(
+                current,
+                status=TaskStatus.RUNNING,
+                stage=TaskStage.PREPARING,
+                started_at=now,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
+
+    def advance_task(
+        self,
+        task_id: str,
+        *,
+        stage: TaskStage,
+        progress: BacktestTaskProgress | None = None,
+    ) -> BacktestTaskRecord:
+        """`running` 任务推进阶段并按需合并写入单调进度。"""
+        if not isinstance(stage, TaskStage) or stage is TaskStage.PUBLISHING:
+            raise TaskTransitionError("阶段非法或须经发布意图进入 publishing")
+
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if current.status is not TaskStatus.RUNNING:
+                raise TaskTransitionError("只有 running 任务可以推进阶段")
+            if current.stage is None:
+                raise TaskTransitionError("任务尚未进入执行阶段")
+            try:
+                current_index = _STAGE_SEQUENCE.index(current.stage)
+                next_index = _STAGE_SEQUENCE.index(stage)
+            except ValueError as exc:  # pragma: no cover - 枚举已限定
+                raise TaskTransitionError("阶段非法") from exc
+            if next_index < current_index:
+                raise TaskTransitionError("阶段不能回退")
+            if progress is not None and not isinstance(
+                progress, BacktestTaskProgress
+            ):
+                raise TaskTransitionError("进度必须是 BacktestTaskProgress")
+            if progress is not None:
+                if progress.completed_sessions < current.progress.completed_sessions:
+                    raise TaskTransitionError("已完成会话数不能减少")
+                if (
+                    current.progress.total_sessions is not None
+                    and progress.total_sessions is not None
+                    and progress.total_sessions != current.progress.total_sessions
+                ):
+                    raise TaskTransitionError("会话总数确定后不能改变")
+                next_progress = progress
+            else:
+                next_progress = current.progress
+            return replace(
+                current,
+                stage=stage,
+                progress=next_progress,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
+
+    def begin_publishing(
+        self,
+        task_id: str,
+        intent: BacktestTaskPublishIntent,
+    ) -> BacktestTaskRecord:
+        """`running` → `publishing`：在同一短锁内保存发布意图与状态。"""
+        if not isinstance(intent, BacktestTaskPublishIntent):
+            raise TaskTransitionError("发布意图类型非法")
+
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if current.status is not TaskStatus.RUNNING:
+                raise TaskTransitionError("只有 running 任务可以写入发布意图")
+            if current.stage is not TaskStage.PACKAGING:
+                raise TaskTransitionError("只有打包完成的任务可以写入发布意图")
+            return replace(
+                current,
+                status=TaskStatus.PUBLISHING,
+                stage=TaskStage.PUBLISHING,
+                publish_intent=intent,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
+
+    def mark_succeeded(self, task_id: str, run_id: str) -> BacktestTaskRecord:
+        """`publishing` → `succeeded`：确认唯一匹配包后暴露运行标识。"""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise TaskTransitionError("运行标识非法")
+
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if current.status is not TaskStatus.PUBLISHING:
+                raise TaskTransitionError("只有 publishing 任务可以标记成功")
+            if current.publish_intent is None or current.publish_intent.run_id != run_id:
+                raise TaskTransitionError("成功运行标识与发布意图不一致")
+            return replace(
+                current,
+                status=TaskStatus.SUCCEEDED,
+                run_id=run_id,
+                error=None,
+                recovery_required=False,
+                finished_at=now,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
+
+    def mark_failed(
+        self,
+        task_id: str,
+        error: BacktestTaskError,
+        *,
+        publishing: bool = False,
+    ) -> BacktestTaskRecord:
+        """`running` / `publishing` → `failed`：记录脱敏错误并释放逻辑名额。"""
+        if not isinstance(error, BacktestTaskError):
+            raise TaskTransitionError("任务错误类型非法")
+
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            expected = TaskStatus.PUBLISHING if publishing else TaskStatus.RUNNING
+            if current.status is not expected:
+                raise TaskTransitionError("当前状态不允许标记失败")
+            return replace(
+                current,
+                status=TaskStatus.FAILED,
+                error=error,
+                recovery_required=False,
+                finished_at=now,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
+
+    def mark_publish_unconfirmed(
+        self,
+        task_id: str,
+        error: BacktestTaskError,
+    ) -> BacktestTaskRecord:
+        """保持 `publishing` 并标记需恢复核对；保留发布意图且不暴露运行标识。"""
+        if not isinstance(error, BacktestTaskError):
+            raise TaskTransitionError("任务错误类型非法")
+
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if current.status is not TaskStatus.PUBLISHING:
+                raise TaskTransitionError("只有 publishing 任务可以标记待核对")
+            if current.publish_intent is None:
+                raise TaskTransitionError("待核对任务缺少发布意图")
+            return replace(
+                current,
+                recovery_required=True,
+                error=error,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform)
 
     def get_task(self, task_id: str) -> BacktestTaskRecord:
         """按任务标识读取一条记录；未知标识返回 ``404``，不把标识拼入路径。"""

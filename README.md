@@ -95,12 +95,15 @@ P1 只读结果 API 与 P2 样本外验证验收见
   覆盖项，返回规范化请求及仍需运行时核对的数据项，不访问数据库、行情库或结果根，
   不写任务、不占名额）、任务提交入口 `POST /api/v1/backtest-tasks`（复用预检并校验
   必填 `Idempotency-Key`，按 `BACKTEST_TASKS_ENABLED` 与结果根可写性返回可区分的
-  503；通过门禁并配置执行器后取得唯一执行名额，把任务标识 / 规范化请求 / 提交键 /
-  创建时间原子写入结果根隐藏状态文件并返回 202，同键同配置重放 200、同键异参或
-  活动名额被占返回 409，写入失败返回 503 且不确认受理，执行器启动失败保留可查
-  failed 并释放名额；拒绝时无写入，默认只读查询不受影响）与任务详情只读查询
-  `GET /api/v1/backtest-tasks/{task_id}`（未知标识返回 404，不要求写开关，不访问
-  数据库或行情库）；
+  503；通过门禁时取得唯一执行名额并原子写入隐藏任务状态后返回 202 与 `Location`，
+  同键同配置重放 200、同键异参或活动名额被占返回 409，写入失败返回 503 且不确认
+  受理，执行器启动失败保留可查 failed 并释放名额；开启写入时应用生命周期启动
+  单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
+  计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
+  完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
+  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额；拒绝时无写入，
+  默认只读查询不受影响）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
+  （未知标识返回 404，不要求写开关，不访问数据库或行情库）；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -224,7 +227,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`；生产后台执行器尚未接入时通过门禁仍返回 503 `BACKTEST_TASK_STORAGE_UNAVAILABLE`；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1035,11 +1038,11 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `runtime_checks_required` 明确说明合约元数据、交易日历、行情完整性与批次归属仍需在
   实际运行时核对。
 
-### 回测任务提交入口与受理状态记录
+### 回测任务提交、后台执行与结果发布
 
-`POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07）是任务工作流的唯一
-创建入口，当前交付请求校验、写入前置门禁与任务记录受理边界，后台执行与结果发布由
-后续票接入：
+`POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08）是任务
+工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、后台计算与结果
+发布核对：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1072,9 +1075,29 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；未知标识返回
   `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或执行器，不访问
   数据库或行情库。
-- 生产后台执行器与结果发布尚未接入（由后续票接入）：未配置执行器时，通过门禁的合法
-  请求仍返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不伪造 `202` 已受理回执，也不
-  开放能接单却不能执行的生产入口；受控执行器仅在测试中通过应用状态注入。
+- 开启 `BACKTEST_TASKS_ENABLED` 时，应用生命周期启动单个专用后台工作线程执行已受理
+  任务。请求在受理记录落盘并把任务交给执行器后即返回 `202`（`Location` 指向任务
+  详情），客户端断开不会取消任务；执行线程每次独立创建并释放 SQLAlchemy 异步引擎 /
+  会话读取合约元数据，独立打开并在结束时关闭 `MarketStore`，不共享请求作用域资源。
+  后台按 `accepted` → `running`（`preparing` → `loading` → `simulating` →
+  `packaging`）推进任务，并在打包完成后预分配运行标识。
+- 进入发布前，服务在短状态锁内把任务从 `running` 切到 `publishing`，同时持久化内部
+  发布意图（预分配 `run_id`、预期 `manifest.json` 字节 SHA-256 与解析后的实际交易
+  规格）；发布意图落盘成功后才调用现有同卷原子发布。发布后按运行标识扫描可见结果
+  目录，要求唯一候选且为完整 v3 结果包（六类普通文件、清单摘要、实际规格与只读契约
+  校验均一致），核对通过后才把任务记为 `succeeded` 并暴露 `run_id`；结果包可直接
+  通过原只读结果 API 查询。
+- 执行异常使仍未发布的任务记为 `failed`（`error.code =
+  "BACKTEST_TASK_EXECUTION_FAILED"`、`run_id = null`、阶段保留失败位置并释放名额）。
+  发布调用失败后核对结果根：确认无对应可见结果时记 `failed`（`error.code =
+  "BACKTEST_TASK_PUBLISH_FAILED"`、`run_id = null`）并释放名额；若完整匹配结果包
+  实际已发布则记 `succeeded`。结果根不可读、存在重复标识、包损坏或摘要 / 规格不符
+  时保留 `publishing` 与发布意图，标记 `recovery_required = true` 和脱敏原因
+  （`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
+  删除结果，并继续占用执行名额直到后续恢复核对；错误不泄露异常原文或本机路径。
+- 未配置可用执行器时，通过门禁的合法请求仍返回
+  `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不伪造 `202` 已受理回执；受控执行器可在
+  测试中通过应用状态显式注入或禁用。应用关闭时停止接收新任务并等待后台线程结束。
 
 ## API 约定
 

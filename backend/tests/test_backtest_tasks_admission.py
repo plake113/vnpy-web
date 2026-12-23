@@ -141,8 +141,8 @@ async def _admission_client(
     get_settings.cache_clear()
 
     application = create_app()
-    if executor is not None:
-        application.state.backtest_task_executor = executor
+    # 显式注入（包括 ``None``）以禁用生产后台执行器，固定受理边界测试的执行时机。
+    application.state.backtest_task_executor = executor
 
     async def _forbidden_db() -> AsyncIterator[None]:
         raise AssertionError("任务受理与查询不应访问数据库")

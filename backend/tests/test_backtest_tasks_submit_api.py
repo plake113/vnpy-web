@@ -92,6 +92,8 @@ async def _lifecycle_client(
     get_settings.cache_clear()
 
     application = create_app()
+    # 本模块覆盖写入门禁；显式禁用生产后台执行器，保持未配置执行器时的 503 语义。
+    application.state.backtest_task_executor = None
 
     async def _forbidden_db() -> AsyncIterator[None]:
         raise AssertionError("任务提交门禁不应访问数据库")

@@ -163,7 +163,7 @@ BacktestResultQueryServiceDep = Annotated[
 
 # ---------------------------------------------------------------- 回测任务依赖
 def get_backtest_task_executor(request: Request) -> TaskExecutor | None:
-    """取 lifespan / 测试注入的受控回测任务执行器；生产未接入时返回 ``None``。"""
+    """取应用生命周期启动的后台执行器或测试显式注入的执行器；不可用时返回 ``None``。"""
     executor = getattr(request.app.state, "backtest_task_executor", None)
     if executor is None or not callable(executor):
         return None

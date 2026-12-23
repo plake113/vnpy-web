@@ -24,6 +24,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -50,6 +51,7 @@ __all__ = [
     "TASK_STATE_TEMP_PREFIX",
     "BacktestTaskError",
     "BacktestTaskProgress",
+    "BacktestTaskPublishIntent",
     "BacktestTaskRecord",
     "BacktestTaskState",
     "BacktestTaskStore",
@@ -147,6 +149,24 @@ _STATE_FIELDS = frozenset(
 )
 _ERROR_FIELDS = frozenset({"code", "message", "details"})
 _PROGRESS_FIELDS = frozenset({"completed_sessions", "total_sessions"})
+_PUBLISH_INTENT_FIELDS = frozenset(
+    {"run_id", "manifest_digest", "instrument_spec"}
+)
+_INSTRUMENT_SPEC_FIELDS = frozenset(
+    {
+        "instrument_key",
+        "price_tick",
+        "min_trade_unit",
+        "slippage",
+        "fee_per_unit",
+        "sources",
+    }
+)
+_INSTRUMENT_SPEC_SOURCE_FIELDS = frozenset(
+    {"price_tick", "min_trade_unit", "slippage", "fee_per_unit"}
+)
+_SPEC_SOURCE_VALUES = frozenset({"metadata", "preset"})
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _require_aware_utc(value: object, name: str) -> datetime:
@@ -288,6 +308,83 @@ class BacktestTaskProgress:
 
 
 @dataclass(frozen=True, slots=True)
+class BacktestTaskPublishIntent:
+    """发布前保存的内部意图：预分配运行标识、预期清单摘要与实际交易规格。
+
+    该对象只在任务状态文件中内部留痕，不直接出现在任务查询响应；用于发布完成
+    或恢复核对时按运行标识查找唯一完整结果包，并确认清单字节与交易规格未被
+    截断、替换或误认。
+    """
+
+    run_id: str
+    manifest_digest: str
+    instrument_spec: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str) or not self.run_id.strip():
+            raise ValueError("发布意图 run_id 必须是非空字符串")
+        if not isinstance(self.manifest_digest, str) or (
+            _SHA256_PATTERN.fullmatch(self.manifest_digest) is None
+        ):
+            raise ValueError("发布意图 manifest_digest 必须是 64 位小写十六进制 SHA-256")
+        if not isinstance(self.instrument_spec, Mapping):
+            raise ValueError("发布意图 instrument_spec 必须是对象")
+        spec = dict(self.instrument_spec)
+        if set(spec) != _INSTRUMENT_SPEC_FIELDS:
+            raise ValueError("发布意图 instrument_spec 字段不符合约定")
+        instrument_key = spec.get("instrument_key")
+        if not isinstance(instrument_key, str) or not instrument_key.strip():
+            raise ValueError("发布意图 instrument_spec.instrument_key 必须是非空字符串")
+        for key in ("price_tick", "slippage", "fee_per_unit"):
+            value = spec.get(key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(
+                    f"发布意图 instrument_spec.{key} 必须是十进制字符串"
+                )
+        min_trade_unit = spec.get("min_trade_unit")
+        if (
+            isinstance(min_trade_unit, bool)
+            or not isinstance(min_trade_unit, int)
+            or min_trade_unit <= 0
+        ):
+            raise ValueError("发布意图 instrument_spec.min_trade_unit 必须是正整数")
+        sources = spec.get("sources")
+        if not isinstance(sources, Mapping) or set(sources) != _INSTRUMENT_SPEC_SOURCE_FIELDS:
+            raise ValueError("发布意图 instrument_spec.sources 字段不符合约定")
+        normalized_sources: dict[str, str] = {}
+        for key in _INSTRUMENT_SPEC_SOURCE_FIELDS:
+            value = sources.get(key)
+            if not isinstance(value, str) or value not in _SPEC_SOURCE_VALUES:
+                raise ValueError(
+                    f"发布意图 instrument_spec.sources.{key} 取值非法"
+                )
+            normalized_sources[key] = value
+        spec["sources"] = normalized_sources
+        object.__setattr__(self, "instrument_spec", MappingProxyType(spec))
+
+    def to_payload(self) -> dict[str, Any]:
+        spec = dict(self.instrument_spec)
+        spec["sources"] = dict(self.instrument_spec["sources"])
+        return {
+            "run_id": self.run_id,
+            "manifest_digest": self.manifest_digest,
+            "instrument_spec": spec,
+        }
+
+    @classmethod
+    def from_payload(cls, raw: object) -> BacktestTaskPublishIntent:
+        if not isinstance(raw, dict):
+            raise ValueError("发布意图必须是对象")
+        if set(raw) != _PUBLISH_INTENT_FIELDS:
+            raise ValueError("发布意图字段不符合约定")
+        return cls(
+            run_id=raw["run_id"],
+            manifest_digest=raw["manifest_digest"],
+            instrument_spec=raw["instrument_spec"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BacktestTaskRecord:
     """一条不可变的任务记录（更新通过创建新记录并原子替换状态文件）。"""
 
@@ -306,6 +403,7 @@ class BacktestTaskRecord:
         default_factory=BacktestTaskProgress
     )
     recovery_required: bool = False
+    publish_intent: BacktestTaskPublishIntent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not self.task_id.strip():
@@ -344,6 +442,12 @@ class BacktestTaskRecord:
             raise ValueError("progress 必须是 BacktestTaskProgress")
         if not isinstance(self.recovery_required, bool):
             raise ValueError("recovery_required 必须是布尔值")
+        if self.publish_intent is not None and not isinstance(
+            self.publish_intent, BacktestTaskPublishIntent
+        ):
+            raise ValueError("publish_intent 必须是 BacktestTaskPublishIntent 或 null")
+        if self.recovery_required and self.status is not TaskStatus.PUBLISHING:
+            raise ValueError("只有 publishing 任务可以标记 recovery_required")
 
         if self.status is TaskStatus.SUCCEEDED:
             if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -351,14 +455,30 @@ class BacktestTaskRecord:
         elif self.run_id is not None:
             raise ValueError("只有 succeeded 任务可以记录 run_id")
 
+        if self.publish_intent is not None:
+            if self.status in (
+                TaskStatus.ACCEPTED,
+                TaskStatus.RUNNING,
+                TaskStatus.CANCEL_REQUESTED,
+                TaskStatus.CANCELLED,
+            ):
+                raise ValueError("未进入发布或终态的任务不能记录发布意图")
+            if self.run_id is not None and self.publish_intent.run_id != self.run_id:
+                raise ValueError("任务 run_id 与发布意图不一致")
+        if self.status is TaskStatus.PUBLISHING and self.publish_intent is None:
+            raise ValueError("publishing 任务必须有发布意图")
+
         if self.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
             if not isinstance(self.error, BacktestTaskError):
                 raise ValueError("failed / interrupted 任务必须有 error")
+            if self.recovery_required:
+                raise ValueError("failed / interrupted 任务不能标记待核对")
         elif self.status is TaskStatus.PUBLISHING and self.recovery_required:
-            if self.error is not None and not isinstance(
-                self.error, BacktestTaskError
-            ):
-                raise ValueError("error 必须是 BacktestTaskError 或 null")
+            if not isinstance(self.error, BacktestTaskError):
+                raise ValueError("待核对任务必须有 error")
+        elif self.status is TaskStatus.PUBLISHING:
+            if self.error is not None:
+                raise ValueError("正常 publishing 任务不能有 error")
         elif self.error is not None:
             raise ValueError("只有失败、中断或待核对任务可以记录 error")
 
@@ -393,6 +513,11 @@ class BacktestTaskRecord:
             "recovery_required": self.recovery_required,
             "run_id": self.run_id,
             "error": None if self.error is None else self.error.to_payload(),
+            "publish_intent": (
+                None
+                if self.publish_intent is None
+                else self.publish_intent.to_payload()
+            ),
             "created_at": format_utc_datetime(self.created_at, name="created_at"),
             "started_at": (
                 None
@@ -411,7 +536,8 @@ class BacktestTaskRecord:
     def from_payload(cls, raw: object) -> BacktestTaskRecord:
         if not isinstance(raw, dict):
             raise ValueError("任务记录必须是对象")
-        if set(raw) != _RECORD_FIELDS:
+        keys = set(raw)
+        if not _RECORD_FIELDS <= keys <= (_RECORD_FIELDS | {"publish_intent"}):
             raise ValueError("任务记录字段不符合约定")
         raw_status = raw.get("status")
         if not isinstance(raw_status, str):
@@ -456,6 +582,12 @@ class BacktestTaskRecord:
             raise ValueError("任务记录缺少有效 submission_key")
         if not isinstance(recovery_required, bool):
             raise ValueError("任务 recovery_required 必须是布尔值")
+        raw_intent = raw.get("publish_intent")
+        publish_intent = (
+            None
+            if raw_intent is None
+            else BacktestTaskPublishIntent.from_payload(raw_intent)
+        )
         return cls(
             task_id=task_id,
             submission_key=submission_key,
@@ -478,6 +610,7 @@ class BacktestTaskRecord:
             run_id=run_id,
             error=error,
             recovery_required=recovery_required,
+            publish_intent=publish_intent,
         )
 
 

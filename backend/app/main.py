@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from app.core.events import EventBus
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.middleware.request_context import RequestContextMiddleware
+from app.services.backtest.task_execution import BacktestTaskBackgroundExecutor
 from app.services.trading.persistence import PersistenceService
 from app.services.trading.push import EventPushService
 from app.services.trading.runtime import TradingRuntime
@@ -57,8 +59,9 @@ TAGS_METADATA = [
         "description": (
             "回测任务工作流：离线配置预检（返回规范化请求与实际最小观察窗口）、"
             "任务提交的配置预检 / Idempotency-Key 校验 / 写入开关与结果根门禁、"
-            "唯一执行名额下的任务状态记录受理与只读任务详情查询（不访问数据库"
-            "或行情库；生产后台执行器尚未接入，拒绝时不写入）"
+            "唯一执行名额下的任务状态记录受理、后台线程执行、结果发布核对与"
+            "只读任务详情查询（请求受理不访问数据库或行情库；后台独立管理会话"
+            "与行情读取资源；拒绝时不写入）"
         ),
     },
     {
@@ -94,6 +97,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.persistence = persistence
     app.state.push = push
 
+    background_executor: BacktestTaskBackgroundExecutor | None = None
+    if settings.backtest_tasks_enabled and not hasattr(
+        app.state, "backtest_task_executor"
+    ):
+        background_executor = BacktestTaskBackgroundExecutor(settings)
+        background_executor.start()
+        app.state.backtest_task_executor = background_executor
+
     logger.info(
         "application started name=%s version=%s env=%s database=%s",
         settings.app_name,
@@ -120,6 +131,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
         else:
             logger.info("回测结果根目录：%s", settings.backtest_result_root)
+
+    async def stop_background_executor() -> None:
+        if background_executor is None:
+            return
+        await asyncio.to_thread(background_executor.stop)
+        if (
+            getattr(app.state, "backtest_task_executor", None)
+            is background_executor
+        ):
+            delattr(app.state, "backtest_task_executor")
+
     try:
         yield
     finally:
@@ -127,6 +149,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ("persistence", persistence.stop),
             ("push", push.stop),
             ("runtime", runtime.close),
+            ("backtest_task_executor", stop_background_executor),
             ("engine", dispose_engine),
         )
         first_error: BaseException | None = None

@@ -10,9 +10,10 @@
   旁路目录或结果文件。取得唯一执行名额后把任务标识、规范化请求、提交键与创建
   时间原子写入结果根的隐藏状态文件并返回 ``202``（同键同配置重放返回 ``200``）；
   同键异参或已有活动任务返回 ``409``；状态写入失败返回 ``503`` 且不确认受理；
-  执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。生产后台执行器与结果
-  发布由 BT08 接入，未接入时通过门禁仍返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，
-  不开放“能接单却不能执行”的生产入口；
+  执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。开启写开关时应用生命
+  周期启动后台执行器：请求在受理记录落盘后返回 ``202``，后台独立管理数据库会话
+  与行情读取资源，发布前保存内部发布意图，核对唯一完整结果包后才暴露 ``run_id``；
+  执行器不可用时通过门禁仍返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``；
 - ``GET /api/v1/backtest-tasks/{task_id}`` 只读查询任务记录（不要求写开关或执行器，
   不把标识拼入文件路径）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``。
 """
@@ -126,7 +127,7 @@ async def validate_backtest_task(request: Request) -> BacktestPreflightRead:
         503: {
             "description": (
                 "任务写入未开启、结果根不可用 / 不可写、任务状态存储不可用或"
-                "后台执行器尚未接入"
+                "后台执行器不可用"
             )
         },
     },
@@ -153,7 +154,7 @@ async def create_backtest_task(
     root = ensure_task_write_ready(settings)
     if executor is None:
         raise ServiceUnavailableError(
-            "回测任务后台执行器尚未接入，无法确认本次受理",
+            "回测任务后台执行器不可用，无法确认本次受理",
             code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
         )
     service = BacktestTaskService(BacktestTaskStore(root), executor)
