@@ -96,6 +96,8 @@ BACKTEST_TASK_RECOVERY_REQUIRED = "BACKTEST_TASK_RECOVERY_REQUIRED"
 
 _START_FAILED_MESSAGE = "回测任务执行器启动失败"
 _INTERRUPTED_MESSAGE = "回测任务原执行进程已退出，任务已中断"
+_PUBLISH_UNCONFIRMED_MESSAGE = "回测结果发布未确认，需要核对完整结果包"
+_PUBLISH_UNCONFIRMED_REASON = "PUBLISH_UNCONFIRMED"
 
 _STAGE_SEQUENCE: tuple[TaskStage, ...] = (
     TaskStage.PREPARING,
@@ -341,6 +343,14 @@ def _interrupted_error() -> BacktestTaskError:
     )
 
 
+def _publish_unconfirmed_error(reason: str | None) -> BacktestTaskError:
+    return BacktestTaskError(
+        code=BACKTEST_TASK_PUBLISH_UNCONFIRMED,
+        message=_PUBLISH_UNCONFIRMED_MESSAGE,
+        details={"reason": reason or _PUBLISH_UNCONFIRMED_REASON},
+    )
+
+
 class BacktestTaskService:
     """回测任务受理与只读查询；不直接访问数据库、行情库或执行回测。"""
 
@@ -434,9 +444,18 @@ class BacktestTaskService:
                     slot.release()
                     slot = None
                     return TaskSubmissionOutcome(record=existing, created=False)
+                loaded = latest
                 latest = self._recovered_state_locked(latest)
                 if latest.active_task_id is not None:
-                    # publishing 等由发布核对流程处理，本阶段不接管。
+                    # 发布结果仍无法确认时保留 publishing / 待核对并落盘原因；
+                    # 未收尾的活动任务不接管，按当前状态拒绝新提交。
+                    if latest is not loaded:
+                        try:
+                            self._store.save_state_locked(latest)
+                        except (OSError, ValueError, TaskStoreError) as exc:
+                            slot.release()
+                            slot = None
+                            raise _storage_error() from exc
                     conflict = _active_task_conflict(latest)
                     slot.release()
                     slot = None
@@ -551,13 +570,77 @@ class BacktestTaskService:
             raise _idempotency_conflict_error()
         return existing
 
-    def _recovered_state_locked(self, state: BacktestTaskState) -> BacktestTaskState:
-        """在已持有状态锁与执行名额时收尾原执行者已退出的未发布活动任务。
+    def _recover_publishing_record_locked(
+        self,
+        current: BacktestTaskRecord,
+        now: datetime,
+    ) -> BacktestTaskRecord:
+        """按实际可见结果核对原执行者退出时仍在发布中的任务。
 
-        仅把 ``accepted`` / ``running`` 记为 ``interrupted``（保留阶段、进度与
-        开始时刻并记录脱敏原因），把 ``cancel_requested`` 收尾为 ``cancelled``；
-        不自动续跑、不处理 ``publishing`` 的发布结果核对，也不写盘。无可收尾
-        任务时返回原状态对象。
+        只认唯一匹配的六类产物与清单摘要：匹配则补记 ``succeeded`` 并沿用
+        原发布意图中的 ``run_id``，不再写包；完整扫描确认无包记为
+        ``interrupted``（区别于进程仍在且明确发布失败的 ``failed``）；存储
+        不可读、重复标识、包损坏或摘要不符则保留发布意图并标记待核对。
+        """
+        # 延迟导入避免 task_service 与 task_execution 顶层循环依赖。
+        from app.services.backtest import task_execution as execution_module
+
+        intent = current.publish_intent
+        if intent is None:  # pragma: no cover - 记录校验已保证 publishing 必有意图
+            return current
+        try:
+            verification = execution_module.verify_published_package(
+                self._store.root,
+                intent,
+            )
+        except Exception:  # noqa: BLE001 - 核对异常按待核对保留发布意图
+            verification = execution_module.PublishVerification(
+                execution_module.PublishVerificationStatus.UNCONFIRMED,
+                reason="无法核对结果根",
+            )
+        status = verification.status
+        if status is execution_module.PublishVerificationStatus.MATCHED:
+            return replace(
+                current,
+                status=TaskStatus.SUCCEEDED,
+                run_id=intent.run_id,
+                error=None,
+                recovery_required=False,
+                finished_at=now,
+                updated_at=now,
+            )
+        if status is execution_module.PublishVerificationStatus.NOT_FOUND:
+            return replace(
+                current,
+                status=TaskStatus.INTERRUPTED,
+                run_id=None,
+                error=_interrupted_error(),
+                recovery_required=False,
+                finished_at=now,
+                updated_at=now,
+            )
+        error = _publish_unconfirmed_error(verification.reason)
+        if (
+            current.recovery_required
+            and current.error is not None
+            and current.error.to_payload() == error.to_payload()
+        ):
+            return current
+        return replace(
+            current,
+            recovery_required=True,
+            error=error,
+            updated_at=now,
+        )
+
+    def _recovered_state_locked(self, state: BacktestTaskState) -> BacktestTaskState:
+        """在已持有状态锁与执行名额时收尾原执行者已退出的活动任务。
+
+        ``accepted`` / ``running`` 记为 ``interrupted``（保留阶段、进度与开始
+        时刻并记录脱敏原因），``cancel_requested`` 收尾为 ``cancelled``；
+        ``publishing`` 按实际可见结果补记成功 / 确认无包记中断 / 无法确认则保留
+        发布意图并标记待核对。不自动续跑，也不写盘；无变化时返回原状态对象，
+        由调用方决定是否落盘。
         """
         active_task_id = state.active_task_id
         if active_task_id is None:
@@ -581,9 +664,15 @@ class BacktestTaskService:
                 finished_at=now,
                 updated_at=now,
             )
+        elif current.status is TaskStatus.PUBLISHING:
+            updated = self._recover_publishing_record_locked(current, now)
+            if updated is current:
+                return state
         else:
             return state
-        return state.with_task(updated, active_task_id=None)
+        if updated.is_terminal:
+            return state.with_task(updated, active_task_id=None)
+        return state.with_task(updated)
 
     def recover_abandoned_task(self) -> BacktestTaskRecord | None:
         """应用启动或再次接单前核对原执行者是否仍在运行并收尾未发布任务。
@@ -591,8 +680,9 @@ class BacktestTaskService:
         以非阻塞取得唯一执行名额作为判断原执行者已退出的唯一依据，不依赖进程号
         或超时：其他进程仍持有执行名额时不接管、不写状态；取得名额后在同一状态
         锁内读取最新记录，``accepted`` / ``running`` 记为 ``interrupted`` 并保留
-        失败原因，``cancel_requested`` 收尾为 ``cancelled``，不自动续跑；
-        ``publishing`` 留给发布核对流程，终态保持不变且重复核对不写状态。
+        失败原因，``cancel_requested`` 收尾为 ``cancelled``，``publishing`` 按
+        实际可见结果补记 ``succeeded`` 或记 ``interrupted``，无法确认时保留
+        发布意图并标记待核对；不自动续跑，终态保持不变且重复核对不写状态。
         """
         active_task_id: str | None = None
         recovered: BacktestTaskState | None = None

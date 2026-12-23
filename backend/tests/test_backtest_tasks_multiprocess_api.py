@@ -30,7 +30,6 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.deps import get_db, get_market_store
 from app.core.config import get_settings
-from app.core.exceptions import ConflictError
 from app.main import create_app, lifespan
 from app.services.backtest import task_execution as task_execution_module
 from app.services.backtest.package import ARTIFACT_FILENAMES
@@ -576,11 +575,11 @@ def test_post_acquire_recheck_replays_existing_without_overwriting(
     reacquired.release()
 
 
-def test_post_acquire_recheck_honours_busy_without_overwriting(
+def test_post_acquire_recheck_recovers_publishing_without_overwriting_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """取得名额后复核最新记录：仍在发布的其它任务不接管，释放名额且不改写。"""
+    """取得名额后复核最新记录：无包的中断发布记为 interrupted，不覆盖原记录。"""
     root = tmp_path / "results"
     root.mkdir()
     now = datetime.now(UTC)
@@ -594,21 +593,34 @@ def test_post_acquire_recheck_honours_busy_without_overwriting(
     stored = BacktestTaskState().with_task(active, active_task_id=active.task_id)
     store = BacktestTaskStore(root)
     store.save_state(stored)
-    before = (root / TASK_STATE_FILENAME).read_bytes()
 
     _inject_second_load(store, monkeypatch, stored)
     captured: list[TaskExecutionHandle] = []
     service = BacktestTaskService(store, lambda handle: captured.append(handle))
-    with pytest.raises(ConflictError) as exc_info:
-        service.submit(_prepared("key-other"))
-    assert exc_info.value.code == BACKTEST_TASK_BUSY
-    assert exc_info.value.details == {"active_task_id": active.task_id}
-    assert captured == []
-    assert (root / TASK_STATE_FILENAME).read_bytes() == before
+    outcome = service.submit(_prepared("key-other"))
+    assert outcome.created is True
+    assert outcome.record.task_id != active.task_id
+    assert len(captured) == 1
+
+    state = BacktestTaskStore(root).load_state()
+    recovered = state.tasks[active.task_id]
+    assert recovered.status is TaskStatus.INTERRUPTED
+    assert recovered.submission_key == active.submission_key
+    assert recovered.request_id == active.request_id
+    assert recovered.request == active.request
+    assert recovered.created_at == active.created_at
+    assert recovered.stage is active.stage
+    assert recovered.publish_intent == active.publish_intent
+    assert recovered.run_id is None
+    assert recovered.finished_at is not None
+    assert recovered.error is not None
+    assert recovered.error.code == "BACKTEST_TASK_INTERRUPTED"
+    assert state.tasks[outcome.record.task_id].status is TaskStatus.ACCEPTED
+    assert state.active_task_id == outcome.record.task_id
 
     reacquired = store.try_acquire_execution_slot()
-    assert reacquired is not None
-    reacquired.release()
+    assert reacquired is None
+    captured[0].slot.release()
 
 
 def test_abandoned_active_task_recovered_before_accepting_next_submission(

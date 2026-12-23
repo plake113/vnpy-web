@@ -105,6 +105,8 @@ P1 只读结果 API 与 P2 样本外验证验收见
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
   待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额、新提交返回 503；
+  原执行者在发布中断后退出时按实际可见结果恢复（唯一匹配包补记 succeeded 并沿用原
+  `run_id`、确认无包记 interrupted、无法确认保留待核对）；
   执行失败按
   preparing（配置 / 元数据 / 交易规格）与 loading（参考日历 / 候选日线 / 批次归属）
   等实际阶段保留（计算 / 打包异常以通用脱敏错误保留 `simulating` / `packaging`），
@@ -1219,7 +1221,12 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   开始时刻与请求，写入 `finished_at`，`run_id = null`，`error.code =
   "BACKTEST_TASK_INTERRUPTED"`、脱敏 `error.message` 与 `error.details.reason =
   "EXECUTION_PROCESS_EXITED"`），`cancel_requested` 收尾为 `cancelled`（`error =
-  null`、无结果）；不自动续跑、不补齐旧任务结果包，`publishing` 留给发布核对流程。
+  null`、无结果）；仍在 `publishing` 的任务按实际可见结果核对：存在唯一完整匹配的
+  六类产物且清单摘要 / 实际规格与发布意图一致时补记 `succeeded` 并沿用原 `run_id`
+  （不再写包、结果包逐字节保持），完整扫描确认无对应结果包时记为 `interrupted`
+  （与进程仍在且明确发布失败的 `failed` 区分，保留 `publishing` 阶段与脱敏原因、
+  无结果），存储不可读、重复标识、包损坏或摘要不符时保留发布意图并标记
+  `recovery_required = true` 继续阻断新提交。不自动续跑、不补齐旧任务结果包；
   相同提交键在重启后仍返回原任务，重复恢复不改变终态；只读查询接口与只读重放不
   触发恢复或文件修复，正在运行的任务可由另一进程通过取消接口受理取消。
 
