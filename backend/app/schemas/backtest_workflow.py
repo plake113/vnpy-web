@@ -1,16 +1,21 @@
-"""P0 回测工作流 API 契约（issue #116、#117，BT03、BT04）。
+"""P0 回测工作流 API 契约（issue #116、#117、#120，BT03、BT04、BT07）。
 
-包含离线策略目录的只读响应模型，以及配置预检的请求 / 响应模型：
+包含离线策略目录的只读响应模型，以及配置预检与任务受理的请求 / 响应模型：
 
 - 策略目录只暴露离线声明，不包含策略实例工厂、校验回调、窗口计算回调或本机路径；
 - 配置预检请求体与规范化请求均显式列出策略、参数、标的、日期、资金、窗口与交易
   条件字段；无参数策略必须显式传空对象，``price_tick`` 省略时在规范化请求中保持
   ``null`` 以区别于显式值，可选复跑来源字段仅在提供时输出；
 - 预检响应除规范化请求与实际最小滚动观察窗口外，明确列出仍需在运行时核对的
-  数据项与提示，避免调用方误以为元数据、交易日历、行情与批次归属已经通过验证。
+  数据项与提示，避免调用方误以为元数据、交易日历、行情与批次归属已经通过验证；
+- 任务详情响应返回任务标识、状态、阶段、规范化请求、进度、取消与恢复标记、
+  运行标识、错误与各时间戳（UTC）；未开始 / 未结束的时间字段保持 ``null``。
 """
 
 from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -147,6 +152,67 @@ class BacktestTaskRequestRead(BaseModel):
     )
     source_run_id: str | None = Field(
         default=None, description="仅在请求显式提供时输出"
+    )
+
+
+class BacktestTaskProgressRead(BaseModel):
+    """按已完成交易会话计的任务进度。"""
+
+    completed_sessions: int = Field(
+        ge=0, description="已完成的交易会话数（单调增加）"
+    )
+    total_sessions: int | None = Field(
+        default=None,
+        description="参考交易日历确定的会话总数；日历校验前为 null",
+    )
+
+
+class BacktestTaskErrorRead(BaseModel):
+    """失败或中断任务的可读错误信息（脱敏，不含本机路径）。"""
+
+    code: str = Field(description="稳定错误码")
+    message: str = Field(description="脱敏后的可读错误说明")
+    details: dict[str, Any] | None = Field(
+        default=None,
+        description="可选的脱敏结构化细节",
+    )
+
+
+class BacktestTaskRead(BaseModel):
+    """回测任务受理 / 查询响应。"""
+
+    task_id: str = Field(description="服务端生成的任务标识")
+    status: str = Field(
+        description=(
+            "任务状态：accepted / running / cancel_requested / publishing / "
+            "succeeded / failed / cancelled / interrupted"
+        )
+    )
+    stage: str | None = Field(
+        description=(
+            "当前执行阶段：preparing / loading / simulating / packaging / "
+            "publishing；未开始或未记录时为 null"
+        )
+    )
+    request: BacktestTaskRequestRead = Field(description="不可变的规范化提交配置")
+    progress: BacktestTaskProgressRead = Field(
+        description="按已完成交易会话计的进度"
+    )
+    can_cancel: bool = Field(description="查询当刻是否允许首次取消")
+    recovery_required: bool = Field(description="发布结果是否需要恢复核对")
+    run_id: str | None = Field(
+        description="成功任务对应的已发布运行标识；其他状态为 null"
+    )
+    error: BacktestTaskErrorRead | None = Field(
+        description="失败或中断时的错误；其余为 null"
+    )
+    created_at: datetime = Field(description="任务记录创建时间（UTC）")
+    started_at: datetime | None = Field(
+        description="执行器开始时间（UTC）；未开始为 null"
+    )
+    updated_at: datetime = Field(description="最近更新时间（UTC）")
+    finished_at: datetime | None = Field(
+        description="终态结束时间（UTC）；未结束为 null"
     )
 
 

@@ -42,6 +42,7 @@ __all__ = [
     "PreparedBacktestTaskSubmission",
     "ensure_task_write_ready",
     "parse_idempotency_key",
+    "resolve_task_query_root",
     "validate_task_submission",
 ]
 
@@ -152,14 +153,7 @@ def _root_unavailable(message: str) -> ServiceUnavailableError:
     )
 
 
-def ensure_task_write_ready(settings: Settings) -> Path:
-    """检查写入开关与结果根可写性；只读探测，不创建目录或文件。"""
-    if not settings.backtest_tasks_enabled:
-        raise ServiceUnavailableError(
-            "回测任务写入未开启（请设置 BACKTEST_TASKS_ENABLED=true）",
-            code=BACKTEST_TASKS_DISABLED,
-        )
-
+def _configured_root_path(settings: Settings) -> Path:
     raw = settings.backtest_result_root
     if raw is None:
         raise ServiceUnavailableError(
@@ -172,12 +166,14 @@ def ensure_task_write_ready(settings: Settings) -> Path:
                 "回测结果根目录未配置（请设置 BACKTEST_RESULT_ROOT）",
                 code=BACKTEST_RESULT_ROOT_NOT_CONFIGURED,
             )
-        path = Path(raw)
-    elif isinstance(raw, Path):
-        path = raw
-    else:
-        raise _root_unavailable("回测结果根目录配置非法")
+        return Path(raw)
+    if isinstance(raw, Path):
+        return raw
+    raise _root_unavailable("回测结果根目录配置非法")
 
+
+def _resolve_available_root(settings: Settings) -> Path:
+    path = _configured_root_path(settings)
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -194,6 +190,29 @@ def ensure_task_write_ready(settings: Settings) -> Path:
         )
         if not readable or not os.access(resolved, os.X_OK):
             raise _root_unavailable("回测结果根目录不可用：目录不可读取")
+    except ServiceUnavailableError:
+        raise
+    except OSError as exc:
+        raise _root_unavailable("回测结果根目录不可用：目录无法访问") from exc
+    return resolved
+
+
+def resolve_task_query_root(settings: Settings) -> Path:
+    """只读解析任务记录所在结果根；不要求写开关或写权限。"""
+    return _resolve_available_root(settings)
+
+
+def ensure_task_write_ready(settings: Settings) -> Path:
+    """检查写入开关与结果根可写性；只读探测，不创建目录或文件。"""
+    if not settings.backtest_tasks_enabled:
+        raise ServiceUnavailableError(
+            "回测任务写入未开启（请设置 BACKTEST_TASKS_ENABLED=true）",
+            code=BACKTEST_TASKS_DISABLED,
+        )
+
+    resolved = _resolve_available_root(settings)
+    try:
+        mode = resolved.stat().st_mode
         writable = (
             os.access(resolved, os.W_OK | os.X_OK)
             and bool(mode & _WRITE_MODE_BITS)

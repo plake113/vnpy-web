@@ -18,6 +18,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.exceptions import ServiceUnavailableError
 from app.services.backtest.query import BacktestResultQueryService
+from app.services.backtest.task_service import TaskExecutor
 from app.services.item import ItemService
 from app.services.market_store import MarketStore
 from app.services.trading.market_data import MarketDataService
@@ -157,4 +158,19 @@ def get_backtest_result_query_service(
 BacktestResultQueryServiceDep = Annotated[
     BacktestResultQueryService,
     Depends(get_backtest_result_query_service),
+]
+
+
+# ---------------------------------------------------------------- 回测任务依赖
+def get_backtest_task_executor(request: Request) -> TaskExecutor | None:
+    """取 lifespan / 测试注入的受控回测任务执行器；生产未接入时返回 ``None``。"""
+    executor = getattr(request.app.state, "backtest_task_executor", None)
+    if executor is None or not callable(executor):
+        return None
+    return executor
+
+
+BacktestTaskExecutorDep = Annotated[
+    TaskExecutor | None,
+    Depends(get_backtest_task_executor),
 ]

@@ -93,9 +93,14 @@ P1 只读结果 API 与 P2 样本外验证验收见
   `POST /api/v1/backtest-tasks/validate`（离线校验配置结构、策略参数、最小观察窗口与
   交易规格边界，非法输入返回 422 字段位置并拒绝路径 / 数据库 / 代码 / 撮合 / 风险
   覆盖项，返回规范化请求及仍需运行时核对的数据项，不访问数据库、行情库或结果根，
-  不写任务、不占名额）与任务提交入口 `POST /api/v1/backtest-tasks`（复用预检并校验
+  不写任务、不占名额）、任务提交入口 `POST /api/v1/backtest-tasks`（复用预检并校验
   必填 `Idempotency-Key`，按 `BACKTEST_TASKS_ENABLED` 与结果根可写性返回可区分的
-  503，拒绝时无写入，默认只读查询不受影响）；
+  503；通过门禁并配置执行器后取得唯一执行名额，把任务标识 / 规范化请求 / 提交键 /
+  创建时间原子写入结果根隐藏状态文件并返回 202，同键同配置重放 200、同键异参或
+  活动名额被占返回 409，写入失败返回 503 且不确认受理，执行器启动失败保留可查
+  failed 并释放名额；拒绝时无写入，默认只读查询不受影响）与任务详情只读查询
+  `GET /api/v1/backtest-tasks/{task_id}`（未知标识返回 404，不要求写开关，不访问
+  数据库或行情库）；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
   UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
@@ -219,7 +224,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503，开启后仍要求 `BACKTEST_RESULT_ROOT` 存在且可写；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`；生产后台执行器尚未接入时通过门禁仍返回 503 `BACKTEST_TASK_STORAGE_UNAVAILABLE`；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1030,10 +1035,11 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `runtime_checks_required` 明确说明合约元数据、交易日历、行情完整性与批次归属仍需在
   实际运行时核对。
 
-### 回测任务提交入口与写入门禁
+### 回测任务提交入口与受理状态记录
 
-`POST /api/v1/backtest-tasks`（实现票 #119 · BT06）是任务工作流的唯一创建入口，
-当前先交付请求校验与写入前置门禁，任务状态持久化、执行名额与后台执行由后续票接入：
+`POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07）是任务工作流的唯一
+创建入口，当前交付请求校验、写入前置门禁与任务记录受理边界，后台执行与结果发布由
+后续票接入：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1049,8 +1055,26 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 - 门禁只做只读探测：不创建缺失的结果根或旁路目录、不写任务记录或结果包、不访问
   数据库或行情库，也不在响应或错误中泄露本机路径；默认关闭写入时原有七类只读结果
   查询（列表、详情、逐日、持仓、执行、平仓与对比）继续按原契约工作。
-- 当前通过写入门禁的合法请求返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`（任务状态
-  记录尚未接入），不伪造 `202` 已受理回执，也不占用执行名额。
+- 通过门禁且配置了执行器时，服务层在隔离结果根内取得唯一执行名额，把任务标识、
+  规范化请求、提交键与创建时间等状态原子写入隐藏普通文件 `.backtest-tasks.json`
+  （`schema = "backtest.tasks"`、`schema_version = 1`，同目录隐藏临时文件 `fsync`
+  后 `os.replace` 替换；结果发现跳过隐藏条目，状态文件不会被当作结果包）。同一提交键
+  同规范化配置幂等重放返回原任务（首次 `202`，重放 `200`，`Location` 指向任务详情）；
+  同键异参返回 `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一结果根唯一
+  执行名额被占用返回 `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id`
+  给出活动任务标识。
+- 状态文件写入失败返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不确认受理、不留下
+  状态或临时文件、不消耗提交键并释放名额；受理后执行器启动失败时，任务保留为可查的
+  `failed`（`started_at = null`、`run_id = null`、`error.code =
+  "BACKTEST_TASK_START_FAILED"`，不泄露异常原文或本机路径），并立即释放执行名额供
+  后续提交使用。
+- `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、状态、阶段、规范化请求、
+  进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；未知标识返回
+  `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或执行器，不访问
+  数据库或行情库。
+- 生产后台执行器与结果发布尚未接入（由后续票接入）：未配置执行器时，通过门禁的合法
+  请求仍返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不伪造 `202` 已受理回执，也不
+  开放能接单却不能执行的生产入口；受控执行器仅在测试中通过应用状态注入。
 
 ## API 约定
 

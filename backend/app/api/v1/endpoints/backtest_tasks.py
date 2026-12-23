@@ -1,4 +1,4 @@
-"""回测任务 API：离线配置预检与任务提交写入门禁（issue #117、#118、#119）。
+"""回测任务 API：离线预检、任务受理与任务详情（issue #117、#118、#119、#120）。
 
 - ``POST /api/v1/backtest-tasks/validate`` 只做离线配置预检：读取原始 JSON 请求体
   以保留重复键语义，校验配置结构、策略参数、日期顺序与最小观察窗口，返回规范化
@@ -7,33 +7,77 @@
 - ``POST /api/v1/backtest-tasks`` 复用同一套预检并校验必填 ``Idempotency-Key``，
   再检查 ``BACKTEST_TASKS_ENABLED`` 写入开关与结果根可用 / 可写性：请求或请求头
   错误返回 ``422`` 字段级反馈，写入门禁不满足返回可区分的 ``503``，均不写任务、
-  旁路目录或结果文件。任务持久化与后台执行由后续票接入，当前通过门禁后返回
-  ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，不假装已受理。
+  旁路目录或结果文件。取得唯一执行名额后把任务标识、规范化请求、提交键与创建
+  时间原子写入结果根的隐藏状态文件并返回 ``202``（同键同配置重放返回 ``200``）；
+  同键异参或已有活动任务返回 ``409``；状态写入失败返回 ``503`` 且不确认受理；
+  执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。生产后台执行器与结果
+  发布由 BT08 接入，未接入时通过门禁仍返回 ``503 BACKTEST_TASK_STORAGE_UNAVAILABLE``，
+  不开放“能接单却不能执行”的生产入口；
+- ``GET /api/v1/backtest-tasks/{task_id}`` 只读查询任务记录（不要求写开关或执行器，
+  不把标识拼入文件路径）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``。
 """
 
 from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Request, Response
 
-from app.api.deps import SettingsDep
+from app.api.deps import BacktestTaskExecutorDep, SettingsDep
 from app.core.exceptions import ServiceUnavailableError
 from app.schemas.backtest_workflow import (
     BacktestPreflightRead,
+    BacktestTaskErrorRead,
+    BacktestTaskProgressRead,
+    BacktestTaskRead,
+    BacktestTaskRequestRead,
     BacktestTaskValidateRequest,
 )
 from app.services.backtest.preflight import validate_backtest_preflight
+from app.services.backtest.task_service import BacktestTaskService
+from app.services.backtest.task_store import BacktestTaskRecord, BacktestTaskStore
 from app.services.backtest.task_submission import (
     BACKTEST_TASK_STORAGE_UNAVAILABLE,
     IDEMPOTENCY_KEY_HEADER,
     ensure_task_write_ready,
+    resolve_task_query_root,
     validate_task_submission,
 )
 
 router = APIRouter()
 
 _REQUEST_BODY_SCHEMA = BacktestTaskValidateRequest.model_json_schema()
+
+
+def _task_read(record: BacktestTaskRecord) -> BacktestTaskRead:
+    request = BacktestTaskRequestRead.model_validate(dict(record.request))
+    error: BacktestTaskErrorRead | None = None
+    if record.error is not None:
+        payload: dict[str, object] = {
+            "code": record.error.code,
+            "message": record.error.message,
+        }
+        if record.error.details is not None:
+            payload["details"] = dict(record.error.details)
+        error = BacktestTaskErrorRead.model_validate(payload)
+    return BacktestTaskRead(
+        task_id=record.task_id,
+        status=record.status.value,
+        stage=None if record.stage is None else record.stage.value,
+        request=request,
+        progress=BacktestTaskProgressRead(
+            completed_sessions=record.progress.completed_sessions,
+            total_sessions=record.progress.total_sessions,
+        ),
+        can_cancel=record.can_cancel,
+        recovery_required=record.recovery_required,
+        run_id=record.run_id,
+        error=error,
+        created_at=record.created_at,
+        started_at=record.started_at,
+        updated_at=record.updated_at,
+        finished_at=record.finished_at,
+    )
 
 
 @router.post(
@@ -56,7 +100,10 @@ async def validate_backtest_task(request: Request) -> BacktestPreflightRead:
 
 @router.post(
     "",
-    summary="提交单次日线回测任务（写入门禁与请求校验）",
+    response_model=BacktestTaskRead,
+    response_model_exclude_unset=True,
+    status_code=202,
+    summary="提交单次日线回测任务（写入预检、幂等受理与状态记录）",
     openapi_extra={
         "requestBody": {
             "required": True,
@@ -64,17 +111,31 @@ async def validate_backtest_task(request: Request) -> BacktestPreflightRead:
         }
     },
     responses={
+        200: {"description": "相同 Idempotency-Key 与规范化配置的重放，返回原任务"},
+        202: {
+            "description": (
+                "任务已受理并持久化；Location 指向 GET /backtest-tasks/{task_id}"
+            )
+        },
+        409: {
+            "description": (
+                "同一提交键对应不同配置，或当前结果根已有活动任务"
+            )
+        },
         422: {"description": "请求字段或 Idempotency-Key 校验失败"},
         503: {
             "description": (
-                "任务写入未开启、结果根不可用 / 不可写或任务状态存储尚未就绪"
+                "任务写入未开启、结果根不可用 / 不可写、任务状态存储不可用或"
+                "后台执行器尚未接入"
             )
         },
     },
 )
 async def create_backtest_task(
     request: Request,
+    response: Response,
     settings: SettingsDep,
+    executor: BacktestTaskExecutorDep,
     idempotency_key: Annotated[
         str,
         Header(
@@ -85,12 +146,40 @@ async def create_backtest_task(
             ),
         ),
     ],
-) -> None:
-    """复用预检与提交键校验，再执行写入开关与结果根写入门禁。"""
+) -> BacktestTaskRead:
+    """校验提交、取得唯一名额并持久化任务记录，再由执行器接管。"""
     raw = await request.body()
-    validate_task_submission(raw, idempotency_key)
-    ensure_task_write_ready(settings)
-    raise ServiceUnavailableError(
-        "回测任务状态记录尚未接入，无法确认本次受理",
-        code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
+    prepared = validate_task_submission(raw, idempotency_key)
+    root = ensure_task_write_ready(settings)
+    if executor is None:
+        raise ServiceUnavailableError(
+            "回测任务后台执行器尚未接入，无法确认本次受理",
+            code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
+        )
+    service = BacktestTaskService(BacktestTaskStore(root), executor)
+    outcome = service.submit(prepared)
+    response.status_code = 202 if outcome.created else 200
+    response.headers["Location"] = (
+        f"{settings.api_v1_prefix}/backtest-tasks/{outcome.record.task_id}"
     )
+    return _task_read(outcome.record)
+
+
+@router.get(
+    "/{task_id}",
+    response_model=BacktestTaskRead,
+    response_model_exclude_unset=True,
+    summary="查询单次回测任务详情",
+    responses={
+        404: {"description": "未找到指定任务"},
+        503: {"description": "结果根未配置 / 不可用或任务状态存储不可用"},
+    },
+)
+async def get_backtest_task(
+    task_id: str,
+    settings: SettingsDep,
+) -> BacktestTaskRead:
+    """按任务标识只读返回任务记录；不把标识拼入文件路径。"""
+    root = resolve_task_query_root(settings)
+    service = BacktestTaskService(BacktestTaskStore(root))
+    return _task_read(service.get_task(task_id))
