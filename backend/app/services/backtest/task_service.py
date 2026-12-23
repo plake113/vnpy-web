@@ -52,6 +52,7 @@ from app.schemas.backtest_workflow import (
     BacktestTaskSummaryRead,
 )
 from app.schemas.common import Page
+from app.services.backtest.query import BacktestResultQueryService
 from app.services.backtest.task_store import (
     BacktestTaskError,
     BacktestTaskProgress,
@@ -367,6 +368,28 @@ def _validate_source_task(
         )
 
 
+def _validate_source_run(root: Path, request: Mapping[str, Any]) -> None:
+    """核对显式复跑来源运行：沿用结果只读接口的发现与契约校验。
+
+    来源可以是已有任务发布的运行，也可以是未创建任务记录的 CLI v3 结果包；
+    只做只读关联，不合并来源配置、不补造任务记录。未知运行返回 ``404``，
+    损坏、重复标识或不支持的 schema 版本沿用结果接口的 ``409`` 错误码。
+    """
+    source_run_id = request.get("source_run_id")
+    if source_run_id is None:
+        return
+    if not isinstance(source_run_id, str) or not source_run_id.strip():
+        raise ValueError("source_run_id 必须是非空字符串")
+    try:
+        BacktestResultQueryService(root).get_result_detail(source_run_id)
+    except NotFoundError as exc:
+        raise NotFoundError(
+            "未找到指定复跑来源运行",
+            code=exc.code,
+            details={"source_run_id": source_run_id},
+        ) from exc
+
+
 def _storage_error() -> ServiceUnavailableError:
     return ServiceUnavailableError(
         "回测任务状态存储不可用，无法确认本次受理",
@@ -490,6 +513,7 @@ class BacktestTaskService:
                     return TaskSubmissionOutcome(record=existing, created=False)
 
                 _validate_source_task(request_payload, state)
+                _validate_source_run(self._store.root, request_payload)
 
                 slot = self._store.try_acquire_execution_slot()
                 if slot is None:
