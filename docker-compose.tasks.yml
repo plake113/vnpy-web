@@ -1,0 +1,11 @@
+# 显式写入部署覆盖示例：
+#   docker compose -f docker-compose.yml -f docker-compose.tasks.yml up --build
+# 开启回测任务工作流写入时，仅结果卷改为可写（任务状态与新结果包写入其中）；
+# 行情卷始终保持只读。默认只读部署（仅 docker-compose.yml）不受影响。
+services:
+  backend:
+    environment:
+      BACKTEST_TASKS_ENABLED: "true"
+    volumes:
+      - ${MARKET_HOST_DIR:-D:/data/market}:/data/market:ro
+      - ${BACKTEST_RESULTS_HOST_DIR:-D:/data/backtest-results}:/data/backtest-results:rw

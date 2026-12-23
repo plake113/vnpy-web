@@ -144,7 +144,8 @@ P1 只读结果 API 与 P2 样本外验证验收见
 ```text
 vnpy/                            # 仓库根目录
 ├── .env / .env.example          # docker compose 变量（PostgreSQL 凭据等）
-├── docker-compose.yml           # db + backend + frontend
+├── docker-compose.yml           # db + backend + frontend（默认只读部署：行情 / 结果卷 :ro）
+├── docker-compose.tasks.yml     # 显式写入覆盖示例：仅结果卷 :rw，行情卷仍 :ro
 ├── README.md                    # 使用说明
 ├── AGENTS.md                    # 项目定位与协作约定
 ├── GLOSSARY.md                  # 领域术语
@@ -230,10 +231,25 @@ npm run dev
 
 ### Docker Compose
 
+默认只读部署（与原部署一致）：任务写入关闭，行情卷与结果卷均只读。
+
 ```bash
 cp .env.example .env
 docker compose up --build
 ```
+
+显式写入部署：开启回测任务工作流时，仅结果卷可写（任务隐藏状态文件 `.backtest-tasks.json`
+与新结果包写入其中），行情卷保持只读。
+
+```bash
+cp .env.example .env
+docker compose -f docker-compose.yml -f docker-compose.tasks.yml up --build
+```
+
+| 配置 | 行情卷 | 结果卷 | `BACKTEST_TASKS_ENABLED` |
+| --- | --- | --- | --- |
+| 默认只读（`docker-compose.yml`） | 只读 `:ro` | 只读 `:ro` | 未设置（默认 `false`，提交返回 503） |
+| 显式写入（叠加 `docker-compose.tasks.yml`） | 只读 `:ro` | 可写 `:rw` | `true` |
 
 | 服务 | 地址 |
 | --- | --- |
@@ -256,7 +272,7 @@ docker compose up --build
 | `DATABASE_ECHO` | `false` | 是否打印 SQL |
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
-| `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
+| `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；默认部署以只读卷提供结果包、不写入不迁移；显式开启 `BACKTEST_TASKS_ENABLED` 后仅结果卷需可写，用于保存隐藏任务状态与新结果包，既有结果包仍不被改写，行情卷始终保持只读 |
 | `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 与任务取消入口返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；正常停服先停止受理新任务，未开始 / 计算中任务按取消规则收尾，已进入发布的任务等待完成并保留已有结果包，退出后释放线程、会话、行情资源与执行名额；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
@@ -1306,6 +1322,17 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   第 22 个会话且差异类型为 `b_missing`（B 当天尚无对应事件）。另以相同输入运行
   CLI `run`，其行情快照、执行事件、逐日结果、持仓、平仓交易与指标产物与 HTTP
   结果一致（除运行标识与创建时间外 manifest 相同），不以预制包替代 HTTP 提交。
+- 部署边界与停服资源释放（#145 · BT32）：默认只读部署（任务写入关闭、行情卷与
+  结果卷只读）下，离线策略目录、配置预检与原七类只读结果查询仍可用，任务提交返回
+  `503 BACKTEST_TASKS_DISABLED` 且不写任何文件，任务列表只读返回空页；显式写入
+  部署下仅结果卷可写，行情卷保持只读且内容不变，任务可经 HTTP 完成并发布，结果包
+  可由原只读接口复盘；正常停服后后台执行线程、工作数据库引擎 / 会话、行情库读取
+  资源与执行名额全部释放，重新启动可继续查询结果。`docker-compose.yml` 为默认只读
+  部署示例，`docker-compose.tasks.yml` 为显式写入覆盖示例；OpenAPI 六个任务工作流
+  入口（`GET /api/v1/backtest-strategies`、`POST /api/v1/backtest-tasks/validate`、
+  `POST` / `GET /api/v1/backtest-tasks`、`GET /api/v1/backtest-tasks/{task_id}`、
+  `POST /api/v1/backtest-tasks/{task_id}/cancel`）与原七个只读结果查询入口均与
+  配置说明一致。
 
 ## API 约定
 
