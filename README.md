@@ -98,7 +98,9 @@ P1 只读结果 API 与 P2 样本外验证验收见
   503；通过门禁时取得唯一执行名额并原子写入隐藏任务状态后返回 202 与 `Location`，
   同键同配置重放（运行中与终态均可，忽略对象键顺序与十进制尾零，不要求原策略仍可用）
   200、同键异参 / 显式 `price_tick` 改为省略 / 活动名额被占返回 409，写入失败返回 503
-  且不确认受理，执行器启动失败保留可查 failed 并释放名额；开启写入时应用生命周期启动
+  且不确认受理；忙时返回 `active_task_id`、不排队、原任务结束不自动补跑、被拒键可
+  重新提交且独立结果根互不占位，既有 CLI 与实验命令不参与 API 调度；执行器启动
+  失败保留可查 failed 并释放名额；开启写入时应用生命周期启动
   单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
@@ -231,7 +233,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1045,9 +1047,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 ### 回测任务提交、后台执行与结果发布
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
-#123 · BT10）
-是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、后台计算、
-结果发布核对与离线复盘：
+#123 · BT10、#124 · BT11）
+是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
+重试、后台计算、结果发布核对与离线复盘：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1071,10 +1073,16 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   运行中与终态重放均直接返回当前任务且不重新执行、不新增结果包（结果至多一份）；
   对象键顺序与十进制尾零不影响规范化配置相等性，显式 `price_tick` 与省略仍视为不同
   配置。同键异参（含把显式 `price_tick` 改为省略）返回
-  `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一结果根唯一执行名额被占用返回
-  `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id` 给出活动任务标识。重放先按
-  提交结构归一化并在状态锁内只读查找已受理记录，命中时不再走完整预检，因此不要求原
-  策略 / 版本仍登记或执行器仍可用；结构非法或未命中时才进入完整预检与受理流程。
+  `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一物理结果根唯一执行名额被占用
+  返回 `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id` 给出活动任务标识。忙时
+  拒绝不写状态、不落任务记录、不消耗提交键也不排队；原任务结束后不会自动补跑被拒
+  请求，刚被拒的键再次提交按独立新任务正常受理。执行名额与状态文件按解析后的结果根
+  隔离，独立结果根互不占位；既有 CLI `run` 与实验 `preview` / `run` 命令不读取、占用
+  或释放 API 任务名额，API 任务忙碌时仍可独立发布结果。终态落盘时在同一状态锁内释放
+  执行名额，避免调用方看到活动任务已清空却仍收到缺少 `active_task_id` 的忙时冲突。
+  重放先按提交结构归一化并在状态锁内只读查找已受理记录，命中时不再走完整预检，
+  因此不要求原策略 / 版本仍登记或执行器仍可用；结构非法或未命中时才进入完整预检
+  与受理流程。
 - 状态文件写入失败返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不确认受理、不留下
   状态或临时文件、不消耗提交键并释放名额；受理后执行器启动失败时，任务保留为可查的
   `failed`（`started_at = null`、`run_id = null`、`error.code =

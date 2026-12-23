@@ -301,6 +301,7 @@ class BacktestTaskService:
     ) -> BacktestTaskRecord | None:
         now = self._now()
         updated: BacktestTaskRecord | None = None
+        slot = self._slots.get(task_id)
         try:
             with self._store.state_lock():
                 state = self._store.load_state_locked()
@@ -329,6 +330,14 @@ class BacktestTaskService:
                         ),
                     )
                     self._store.save_state_locked(new_state)
+                    if slot is not None:
+                        try:
+                            slot.release()
+                        except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
+                            logger.warning(
+                                "回测任务启动失败释放执行名额异常 task_id=%s",
+                                task_id,
+                            )
                 else:
                     updated = current
         except (OSError, ValueError, TaskStoreError) as exc:
@@ -338,17 +347,24 @@ class BacktestTaskService:
                 type(exc).__name__,
             )
             return None
-        slot = self._slots.pop(task_id, None)
-        if slot is not None:
-            slot.release()
+        popped = self._slots.pop(task_id, None)
+        if popped is not None:
+            popped.release()
         return updated
 
     def _transition(
         self,
         task_id: str,
         transform: Callable[[BacktestTaskRecord, datetime], BacktestTaskRecord],
+        *,
+        slot: TaskExecutionSlot | None = None,
     ) -> BacktestTaskRecord:
-        """在短状态锁内验证身份与当前状态并原子保存一次迁移。"""
+        """在短状态锁内验证身份与当前状态并原子保存一次迁移。
+
+        终态迁移传入 ``slot`` 时，在同一状态锁内保存终态后立即释放执行名额，
+        避免其他请求看到活动任务已清空却仍因锁尚未释放而收到无活动任务标识的
+        忙时冲突。
+        """
         if not isinstance(task_id, str) or not task_id.strip():
             raise TaskTransitionError("任务标识非法")
         now = self._now()
@@ -366,6 +382,14 @@ class BacktestTaskService:
                 )
                 new_state = state.with_task(updated, active_task_id=active_task_id)
                 self._store.save_state_locked(new_state)
+                if updated.is_terminal and slot is not None:
+                    try:
+                        slot.release()
+                    except Exception:  # noqa: BLE001 - 终态已落盘，不得回退为失败
+                        logger.warning(
+                            "回测任务终态释放执行名额异常 task_id=%s",
+                            task_id,
+                        )
                 return updated
         except TaskTransitionError:
             raise
@@ -465,7 +489,13 @@ class BacktestTaskService:
 
         return self._transition(task_id, transform)
 
-    def mark_succeeded(self, task_id: str, run_id: str) -> BacktestTaskRecord:
+    def mark_succeeded(
+        self,
+        task_id: str,
+        run_id: str,
+        *,
+        slot: TaskExecutionSlot | None = None,
+    ) -> BacktestTaskRecord:
         """`publishing` → `succeeded`：确认唯一匹配包后暴露运行标识。"""
         if not isinstance(run_id, str) or not run_id.strip():
             raise TaskTransitionError("运行标识非法")
@@ -485,7 +515,7 @@ class BacktestTaskService:
                 updated_at=now,
             )
 
-        return self._transition(task_id, transform)
+        return self._transition(task_id, transform, slot=slot)
 
     def mark_failed(
         self,
@@ -493,6 +523,7 @@ class BacktestTaskService:
         error: BacktestTaskError,
         *,
         publishing: bool = False,
+        slot: TaskExecutionSlot | None = None,
     ) -> BacktestTaskRecord:
         """`running` / `publishing` → `failed`：记录脱敏错误并释放逻辑名额。"""
         if not isinstance(error, BacktestTaskError):
@@ -511,7 +542,7 @@ class BacktestTaskService:
                 updated_at=now,
             )
 
-        return self._transition(task_id, transform)
+        return self._transition(task_id, transform, slot=slot)
 
     def mark_publish_unconfirmed(
         self,

@@ -623,6 +623,7 @@ class BacktestTaskBackgroundExecutor:
         error: BacktestTaskError,
         *,
         allow_publishing: bool,
+        slot: TaskExecutionSlot | None = None,
     ) -> bool:
         """尝试把仍为 running / publishing 的任务记为失败；返回是否已处于终态。"""
         try:
@@ -633,10 +634,10 @@ class BacktestTaskBackgroundExecutor:
             return True
         try:
             if current.status is TaskStatus.RUNNING:
-                service.mark_failed(task_id, error, publishing=False)
+                service.mark_failed(task_id, error, publishing=False, slot=slot)
                 return True
             if current.status is TaskStatus.PUBLISHING and allow_publishing:
-                service.mark_failed(task_id, error, publishing=True)
+                service.mark_failed(task_id, error, publishing=True, slot=slot)
                 return True
         except Exception:  # noqa: BLE001 - 状态落盘失败保留名额等待恢复
             logger.warning(
@@ -738,6 +739,7 @@ class BacktestTaskBackgroundExecutor:
                     task_id,
                     _execution_error(),
                     allow_publishing=True,
+                    slot=handle.slot,
                 )
                 return
 
@@ -760,7 +762,11 @@ class BacktestTaskBackgroundExecutor:
 
             if verification.status is PublishVerificationStatus.MATCHED:
                 try:
-                    service.mark_succeeded(task_id, intent.run_id)
+                    service.mark_succeeded(
+                        task_id,
+                        intent.run_id,
+                        slot=handle.slot,
+                    )
                     slot_can_release = True
                 except TaskTransitionError:
                     logger.error(
@@ -780,6 +786,7 @@ class BacktestTaskBackgroundExecutor:
                     task_id,
                     _publish_failed_error(),
                     allow_publishing=True,
+                    slot=handle.slot,
                 )
                 return
 
