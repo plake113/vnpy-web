@@ -22,9 +22,11 @@
 - ``POST /api/v1/backtest-tasks/{task_id}/cancel`` 取消尚未发布的任务：``accepted``
   直接转为 ``cancelled``（``200``，``started_at = null``、``finished_at`` 有值、无结果）
   并释放执行名额，使迟到的启动回调不再迁移；``running`` 转为 ``cancel_requested``
-  （``202``）并保留名额；重复取消保持幂等（取消中 ``202``、已取消 ``200``）；未知标识
-  返回 ``404 BACKTEST_TASK_NOT_FOUND``，``publishing`` 与其余终态返回
-  ``409 BACKTEST_CANCEL_TOO_LATE``。取消不删除任务、结果或历史，不改写旧结果包。
+  （``202``）并保留名额，工作单元在读取行情前后、会话边界与打包前后检查取消并安全
+  停止为 ``cancelled``（保留最后阶段、无可见结果、恢复名额），清理完成前新提交仍提示
+  忙，取消后即使计算报错也按已受理取消结束；重复取消保持幂等（取消中 ``202``、已取消
+  ``200``）；未知标识返回 ``404 BACKTEST_TASK_NOT_FOUND``，``publishing`` 与其余终态
+  返回 ``409 BACKTEST_CANCEL_TOO_LATE``。取消不删除任务、结果或历史，不改写旧结果包。
 """
 
 from __future__ import annotations

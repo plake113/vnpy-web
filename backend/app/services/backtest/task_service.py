@@ -661,6 +661,29 @@ class BacktestTaskService:
 
         return self._transition(task_id, transform, slot=slot)
 
+    def mark_cancelled(
+        self,
+        task_id: str,
+        *,
+        slot: TaskExecutionSlot | None = None,
+    ) -> BacktestTaskRecord:
+        """`cancel_requested` → `cancelled`：工作单元停止后收尾并释放名额。
+
+        由后台工作单元在检查点发现已受理取消后调用：保留最后执行阶段、进度与开始
+        时刻，写入结束与更新时间，不记录错误，并在同一状态锁内释放执行名额。
+        """
+        def transform(current: BacktestTaskRecord, now: datetime) -> BacktestTaskRecord:
+            if current.status is not TaskStatus.CANCEL_REQUESTED:
+                raise TaskTransitionError("只有 cancel_requested 任务可以收尾为取消")
+            return replace(
+                current,
+                status=TaskStatus.CANCELLED,
+                finished_at=now,
+                updated_at=now,
+            )
+
+        return self._transition(task_id, transform, slot=slot)
+
     def mark_publish_unconfirmed(
         self,
         task_id: str,

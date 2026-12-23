@@ -1407,6 +1407,7 @@ def run_backtest(
     lookback_bars: int,
     policy: Policy,
     on_progress: Callable[[int, int], None] | None = None,
+    on_checkpoint: Callable[[str], None] | None = None,
 ) -> BacktestResult:
     """同步、纯内存地按环境交易日历逐会话推进回测并返回最终 Observation 与运行记录。
 
@@ -1420,6 +1421,9 @@ def run_backtest(
     :param on_progress: 可选进度回调；每完成一个逐日快照后以
         ``(已完成会话数, 总会话数)`` 调用，包含末个不调用策略的会话；
         回调只读，不改变观察、成交、净值或返回结果
+    :param on_checkpoint: 可选检查点回调；在每个交易会话开始处理前调用，接收
+        ``"session_boundary"``；用于调用方投递协作式取消等控制，抛出异常即中止运行、
+        不改变默认调用与已产生的内存结果
     :raises ValueError: 任何输入契约错误都在推进状态前被拒绝
     """
     capital = _require_decimal(initial_capital, "initial_capital", non_negative=True)
@@ -1428,6 +1432,8 @@ def run_backtest(
         raise ValueError(f"policy 必须可调用：{policy!r}")
     if on_progress is not None and not callable(on_progress):
         raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
+    if on_checkpoint is not None and not callable(on_checkpoint):
+        raise ValueError(f"on_checkpoint 必须可调用或为空：{on_checkpoint!r}")
     checked_environment = _validate_environment(environment)
     checked_tradability = checked_environment.tradability
 
@@ -1464,6 +1470,8 @@ def run_backtest(
     pending_rejection: ExecutionRecord | None = None
     pending_closes: dict[str, Decimal] = {}
     for step, as_of in enumerate(decision_times):
+        if on_checkpoint is not None:
+            on_checkpoint("session_boundary")
         features: dict[str, FeatureWindow] = {}
         current_bars: dict[str, Bar] = {}
         for key in ordered_keys:

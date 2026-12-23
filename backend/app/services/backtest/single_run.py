@@ -119,6 +119,7 @@ def prepare_single_backtest(
     created_at: datetime | None = None,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    on_checkpoint: Callable[[str], None] | None = None,
 ) -> PreparedSingleBacktest:
     """运行一次日线回测并在发布前返回完整 v3 结果包（只读、不写文件）。
 
@@ -131,6 +132,8 @@ def prepare_single_backtest(
     :param on_stage: 可选阶段回调；按准备、加载、模拟、打包顺序接收阶段名
     :param on_progress: 可选进度回调；日历确定后与每个逐日快照完成后接收
         ``(已完成会话数, 总会话数)``，不改变运行结果
+    :param on_checkpoint: 可选检查点回调；透传行情读取前后、会话边界与打包前后
+        （``before_packaging`` / ``after_packaging``）检查点，供调用方投递协作式取消
     :returns: 完整结果包与运行结果，尚未写入任何结果目录
     :raises ValueError: 配置、运行身份、交易规格、策略实例或行情归属校验失败
     """
@@ -140,6 +143,8 @@ def prepare_single_backtest(
         raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
     if on_progress is not None and not callable(on_progress):
         raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
+    if on_checkpoint is not None and not callable(on_checkpoint):
+        raise ValueError(f"on_checkpoint 必须可调用或为空：{on_checkpoint!r}")
     if on_stage is not None:
         on_stage("preparing")
     if isinstance(configuration, ExplicitBacktestConfig):
@@ -199,14 +204,19 @@ def prepare_single_backtest(
         run_input,
         on_stage=on_stage,
         on_progress=on_progress,
+        on_checkpoint=on_checkpoint,
     )
     if on_stage is not None:
         on_stage("packaging")
+    if on_checkpoint is not None:
+        on_checkpoint("before_packaging")
     package = build_result_package(
         result,
         run_id=run_id,
         created_at=created_at,
     )
+    if on_checkpoint is not None:
+        on_checkpoint("after_packaging")
     return PreparedSingleBacktest(
         configuration=validated,
         resolved_spec=resolved_spec,

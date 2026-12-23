@@ -115,9 +115,11 @@ P1 只读结果 API 与 P2 样本外验证验收见
   完整提交键；拒绝时无写入，默认只读查询
   不受影响）、任务取消入口 `POST /api/v1/backtest-tasks/{task_id}/cancel`
   （`accepted` 直接取消为 `cancelled` 返回 200 并释放名额、`started_at` 为空且无结果，
-  重复取消幂等；运行中受理返回 202 `cancel_requested`；未知标识 404；已成功 / 失败 /
-  发布中等不可取消状态返回 409 `BACKTEST_CANCEL_TOO_LATE`；迟到回调不再迁移，
-  不删除任务、结果或历史）与任务详情只读查询 `GET /api/v1/backtest-tasks/{task_id}`
+  重复取消幂等；运行中受理返回 202 `cancel_requested`，工作单元在行情读取前后、会话
+  边界与打包前后安全停止为 `cancelled` 且无可见结果、恢复名额，停止前重复取消仍 202、
+  停止后重复取消 200；未知标识 404；已成功 / 失败 / 发布中等不可取消状态返回 409
+  `BACKTEST_CANCEL_TOO_LATE`；迟到回调不再迁移，不删除任务、结果或历史）与任务详情
+  只读查询 `GET /api/v1/backtest-tasks/{task_id}`
   （未知标识返回 404，不要求写开关，不访问数据库或行情库；成功任务可按 `run_id`
   直接复用原只读结果接口离线复盘，查询前后六类结果产物字节不变，CLI 历史包不补造
   任务记录，结果包移走或损坏保留原 404 / 409 错误而任务仍记录曾经成功，失败任务
@@ -1060,10 +1062,10 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
 #123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15、
-#130 · BT17）
+#130 · BT17、#132 · BT19）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
 重试、后台计算、按交易会话报告进度、结果发布核对与离线复盘；`POST
-/api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18）取消尚未发布的任务：
+/api/v1/backtest-tasks/{task_id}/cancel`（#131 · BT18、#132 · BT19）取消尚未发布的任务：
 
 - 请求体复用上述离线配置预检，字段错误返回与 `/backtest-tasks/validate` 一致的
   `422 VALIDATION_ERROR` 字段级 `details`；非法配置即使写开关关闭也先返回 `422`。
@@ -1117,10 +1119,17 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   取消直接转为 `cancelled` 并返回 `200`，`stage = null`、`started_at = null`、
   `finished_at` 有值、`run_id = null`、`error = null`，同一状态锁内释放执行名额；重复
   取消返回 `200` 且不改写状态文件。`running` 任务受理取消后转为
-  `cancel_requested` 并返回 `202`，清理完成前保留名额；重复取消返回 `202`。
-  未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` /
-  `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后的迟到执行器
-  启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，也不影响后续任务受理执行。
+  `cancel_requested` 并返回 `202`，清理完成前保留名额（新提交返回
+  `409 BACKTEST_TASK_BUSY` 并给出活动任务标识，被拒的提交键仍可复用）；重复取消
+  仍返回 `202` 且不改写状态。工作单元在读取行情前后、交易会话边界与打包前后检查
+  取消并安全停止为 `cancelled`，保留最后阶段与进度、写入 `finished_at`、
+  `run_id = null`、`error = null` 并恢复名额；同步读取行情期间可延迟到读取结束后
+  退出；取消受理后即使计算报错也按 `cancelled` 收尾，不产生截断报告、伪造交易或
+  任何可见结果包。停止后重复取消返回 `200` 且不改写状态。未知标识返回
+  `404 BACKTEST_TASK_NOT_FOUND`；`publishing` 与 `succeeded` / `failed` /
+  `interrupted` 等不可取消状态返回 `409 BACKTEST_CANCEL_TOO_LATE`。取消后的迟到
+  执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，也不影响后续任务
+  受理执行。
 - `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、初次提交的 `request_id`、
   状态、阶段、规范化请求、进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或

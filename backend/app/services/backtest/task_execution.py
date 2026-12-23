@@ -13,7 +13,11 @@
   终态保留最后阶段并写入 ``finished_at``，时间统一使用 UTC，终态后不再改写；
 - 进度 ``completed_sessions`` 按已完成逐日快照单调推进（包含末个不调用策略的会话），
   ``total_sessions`` 在交易日历确定前保持为空，阶段切换时随阶段一起刷新；进度回调
-  只读，不改变观察、成交、净值或 CLI 结果，计算完成到发布前不暴露运行标识。
+  只读，不改变观察、成交、净值或 CLI 结果，计算完成到发布前不暴露运行标识；
+- 执行中受理取消（``cancel_requested``）后，工作单元在读取行情前后、交易会话边界、
+  打包前后与进入发布前检查取消并协作式停止，记为 ``cancelled``（保留最后阶段与进度、
+  写入结束时刻、不产出任何结果包或截断报告）；清理完成前保留执行名额，若计算同时
+  报错仍按已受理取消结束，停止后名额恢复。
 
 发布前预分配运行标识并保存内部发布意图（运行标识、预期 manifest 字节的
 SHA-256 与实际交易规格）；发布意图先随任务状态原子落盘，之后才调用原子发布。
@@ -561,6 +565,10 @@ def _publish_unconfirmed_error(reason: str | None) -> BacktestTaskError:
     )
 
 
+class _TaskCancelledSignal(Exception):
+    """协作式取消信号：工作单元在检查点发现已受理取消后抛出，不对外暴露。"""
+
+
 class BacktestTaskBackgroundExecutor:
     """应用生命周期管理的单后台线程执行器；请求返回后继续执行已受理任务。"""
 
@@ -689,6 +697,45 @@ class BacktestTaskBackgroundExecutor:
             return False
         return False
 
+    def _is_cancel_requested(
+        self,
+        service: BacktestTaskService,
+        task_id: str,
+    ) -> bool:
+        try:
+            return service.get_task(task_id).status in (
+                TaskStatus.CANCEL_REQUESTED,
+                TaskStatus.CANCELLED,
+            )
+        except Exception:  # noqa: BLE001 - 状态不可读时按未确认取消处理
+            return False
+
+    def _mark_cancelled_safely(
+        self,
+        service: BacktestTaskService,
+        task_id: str,
+        *,
+        slot: TaskExecutionSlot | None = None,
+    ) -> bool:
+        """把已受理取消的任务收尾为 ``cancelled`` 并释放名额；返回是否可释放名额。"""
+        try:
+            current = service.get_task(task_id)
+        except Exception:  # noqa: BLE001 - 状态不可读时保留名额等待恢复
+            return False
+        if current.is_terminal:
+            return True
+        if current.status is not TaskStatus.CANCEL_REQUESTED:
+            return False
+        try:
+            service.mark_cancelled(task_id, slot=slot)
+            return True
+        except Exception:  # noqa: BLE001 - 状态落盘失败保留名额等待恢复
+            logger.warning(
+                "回测任务取消状态落盘失败 task_id=%s",
+                task_id,
+            )
+            return False
+
     def _mark_unconfirmed_safely(
         self,
         service: BacktestTaskService,
@@ -732,52 +779,71 @@ class BacktestTaskBackgroundExecutor:
                     slot_can_release = False
                 return
 
+            def ensure_not_cancelled() -> None:
+                if self._is_cancel_requested(service, task_id):
+                    raise _TaskCancelledSignal
+
             validated: ValidatedBacktestConfiguration
             prepared: PreparedSingleBacktest
             intent: BacktestTaskPublishIntent
             root: Path
             try:
                 root = self._resolve_result_root()
+                ensure_not_cancelled()
                 validated = validated_configuration_from_task_request(
                     handle.record.request
                 )
+                ensure_not_cancelled()
                 metadata = asyncio.run(
                     _load_metadata_with_fresh_engine(
                         self._database_url,
                         validated.config.instrument_key,
                     )
                 )
+                ensure_not_cancelled()
                 last_stage = started.stage or TaskStage.PREPARING
                 progress = started.progress
 
+                def advance_or_cancelled(
+                    stage: TaskStage,
+                    next_progress: BacktestTaskProgress,
+                ) -> None:
+                    try:
+                        service.advance_task(
+                            task_id,
+                            stage=stage,
+                            progress=next_progress,
+                        )
+                    except TaskTransitionError:
+                        if self._is_cancel_requested(service, task_id):
+                            raise _TaskCancelledSignal from None
+                        raise
+
                 def on_stage(name: str) -> None:
                     nonlocal last_stage
+                    ensure_not_cancelled()
                     stage = _STAGE_BY_NAME.get(name)
                     if stage is None:
                         raise ValueError(f"未知执行阶段：{name!r}")
                     if stage is last_stage:
                         return
-                    service.advance_task(
-                        task_id,
-                        stage=stage,
-                        progress=progress,
-                    )
+                    advance_or_cancelled(stage, progress)
                     last_stage = stage
 
                 def on_progress(completed: int, total: int) -> None:
                     nonlocal progress
+                    ensure_not_cancelled()
                     next_progress = BacktestTaskProgress(
                         completed_sessions=completed,
                         total_sessions=total,
                     )
                     if next_progress == progress:
                         return
-                    service.advance_task(
-                        task_id,
-                        stage=last_stage,
-                        progress=next_progress,
-                    )
+                    advance_or_cancelled(last_stage, next_progress)
                     progress = next_progress
+
+                def on_checkpoint(_name: str) -> None:
+                    ensure_not_cancelled()
 
                 run_id = uuid.uuid4().hex
                 created_at = datetime.now(UTC)
@@ -791,22 +857,52 @@ class BacktestTaskBackgroundExecutor:
                         created_at=created_at,
                         on_stage=on_stage,
                         on_progress=on_progress,
+                        on_checkpoint=on_checkpoint,
                     )
                 finally:
                     market_store.close()
+                ensure_not_cancelled()
                 session_count = prepared.result.context.session_count
                 progress = BacktestTaskProgress(
                     completed_sessions=session_count,
                     total_sessions=session_count,
                 )
-                service.advance_task(
-                    task_id,
-                    stage=TaskStage.PACKAGING,
-                    progress=progress,
-                )
+                advance_or_cancelled(TaskStage.PACKAGING, progress)
+                ensure_not_cancelled()
                 intent = build_publish_intent(prepared)
-                service.begin_publishing(task_id, intent)
+                try:
+                    service.begin_publishing(task_id, intent)
+                except TaskTransitionError:
+                    if self._is_cancel_requested(service, task_id):
+                        raise _TaskCancelledSignal from None
+                    raise
+            except _TaskCancelledSignal:
+                logger.info(
+                    "回测任务已受理取消并停止执行 task_id=%s request_id=%s",
+                    task_id,
+                    handle.record.request_id,
+                )
+                slot_can_release = self._mark_cancelled_safely(
+                    service,
+                    task_id,
+                    slot=handle.slot,
+                )
+                return
             except Exception as exc:  # noqa: BLE001 - 执行失败转脱敏任务错误
+                if self._is_cancel_requested(service, task_id):
+                    logger.warning(
+                        "回测任务取消后执行异常，按已受理取消结束 "
+                        "task_id=%s request_id=%s error_type=%s",
+                        task_id,
+                        handle.record.request_id,
+                        type(exc).__name__,
+                    )
+                    slot_can_release = self._mark_cancelled_safely(
+                        service,
+                        task_id,
+                        slot=handle.slot,
+                    )
+                    return
                 logger.warning(
                     "回测任务执行失败 task_id=%s request_id=%s error_type=%s",
                     task_id,

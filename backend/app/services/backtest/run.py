@@ -374,6 +374,7 @@ def run_daily_backtest(
     *,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    on_checkpoint: Callable[[str], None] | None = None,
 ) -> RunResult:
     """运行一次单标的日线 V2 内存回测并返回运行上下文与结果。
 
@@ -382,7 +383,10 @@ def run_daily_backtest(
     校验为可调用，本服务不写结果文件、不访问数据库。可选的 ``on_stage`` 在数据
     加载前与引擎运行前分别接收 ``loading``、``simulating``；可选的 ``on_progress``
     在日历确定后以 ``(0, 总会话数)`` 开始，并在每个逐日快照完成后以
-    ``(已完成会话数, 总会话数)`` 调用，不影响默认调用与运行结果。
+    ``(已完成会话数, 总会话数)`` 调用，不影响默认调用与运行结果。可选的
+    ``on_checkpoint`` 在读取行情前后（``before_load`` / ``after_load``）、进入模拟前
+    （``before_simulating``）以及每个交易会话边界（``session_boundary``）调用，供
+    调用方投递协作式取消；抛出异常即中止运行，不影响默认调用与结果。
 
     :raises ValueError: 运行输入非法、区间/数据/规格校验失败
     """
@@ -392,8 +396,12 @@ def run_daily_backtest(
         raise ValueError(f"on_stage 必须可调用或为空：{on_stage!r}")
     if on_progress is not None and not callable(on_progress):
         raise ValueError(f"on_progress 必须可调用或为空：{on_progress!r}")
+    if on_checkpoint is not None and not callable(on_checkpoint):
+        raise ValueError(f"on_checkpoint 必须可调用或为空：{on_checkpoint!r}")
     if on_stage is not None:
         on_stage("loading")
+    if on_checkpoint is not None:
+        on_checkpoint("before_load")
 
     validated = load_validated_daily_input(
         store,
@@ -401,6 +409,8 @@ def run_daily_backtest(
         run_input.start_date,
         run_input.end_date,
     )
+    if on_checkpoint is not None:
+        on_checkpoint("after_load")
     if on_progress is not None:
         on_progress(0, len(validated.sessions))
     validation = validated.validation
@@ -420,6 +430,8 @@ def run_daily_backtest(
         ) from exc
     if on_stage is not None:
         on_stage("simulating")
+    if on_checkpoint is not None:
+        on_checkpoint("before_simulating")
     overlay = AlwaysTradable()
     environment = BacktestEnvironment(
         calendar=validated.calendar,
@@ -433,6 +445,7 @@ def run_daily_backtest(
         lookback_bars=run_input.lookback_bars,
         policy=run_input.policy,
         on_progress=on_progress,
+        on_checkpoint=on_checkpoint,
     )
     context = RunContext(
         instrument_key=run_input.instrument_key,
