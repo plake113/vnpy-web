@@ -49,6 +49,11 @@ from app.services.backtest.compare import (
     compare_result_packages,
     compare_result_views,
 )
+from app.services.backtest.configuration import (
+    ExplicitBacktestConfig,
+    ValidatedBacktestConfiguration,
+    validate_backtest_configuration,
+)
 from app.services.backtest.daily import (
     REFERENCE_CALENDAR_INSTRUMENT_KEY,
     AttributedDailyBars,
@@ -338,6 +343,8 @@ __all__ = [
     "REPORT_STATUS_FAILED",
     "REPORT_STATUS_NOT_EXECUTED",
     "REPORT_STATUS_NOT_RUN",
+    "ExplicitBacktestConfig",
+    "ValidatedBacktestConfiguration",
     "BacktestComparison",
     "ComparisonIdentity",
     "ConditionFieldSpec",
@@ -555,6 +562,7 @@ __all__ = [
     "AttributionValidation",
     "BarAttribution",
     "load_daily_bars_with_attribution",
+    "validate_backtest_configuration",
     "validate_candidate_attribution",
     "validate_candidate_bars",
     "validate_experiment_freeze_descriptor",

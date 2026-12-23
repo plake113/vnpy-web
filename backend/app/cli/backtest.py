@@ -236,8 +236,6 @@ from app.domain.strategy_registry import (
     StrategyParameterType,
     StrategyRegistry,
     StrategySelection,
-    validate_strategy_lookback_bars,
-    validate_strategy_parameters,
 )
 from app.services.backtest import (
     COMPARISON_STATUS_COMPARABLE,
@@ -299,6 +297,7 @@ from app.services.backtest import (
     ExperimentReport,
     ExperimentRetryRecord,
     ExperimentRunRecord,
+    ExplicitBacktestConfig,
     FieldComparison,
     HistoryParameterChange,
     InstrumentMetadata,
@@ -315,6 +314,7 @@ from app.services.backtest import (
     RetryHistory,
     RunInput,
     ShortSampleInfo,
+    ValidatedBacktestConfiguration,
     ValidationIntervalHistory,
     ValidationIntervalHistoryReport,
     assemble_instrument_spec,
@@ -352,6 +352,7 @@ from app.services.backtest import (
     resolve_retry_target,
     run_daily_backtest,
     serialize_parameter_value,
+    validate_backtest_configuration,
     validate_experiment_freeze_descriptor,
     validate_experiment_interval_dates,
     validate_experiment_intervals,
@@ -1178,7 +1179,7 @@ def _convert_strategy_parameters(
     descriptor: StrategyDescriptor,
     assignments: Mapping[str, str],
 ) -> dict[str, int | Decimal]:
-    """按所选策略描述符解析并校验显式参数，错误定位到字段与关联约束。"""
+    """按所选策略描述符解析命令行文本参数，保留未知项字段定位。"""
     declared = {spec.name: spec for spec in descriptor.parameters}
     unknown = sorted(set(assignments) - set(declared))
     if unknown:
@@ -1206,13 +1207,13 @@ def _convert_strategy_parameters(
             if not value.is_finite():
                 raise ValueError(f"策略参数 {name} 必须是有限数值：{text!r}")
         converted[name] = value
-    return validate_strategy_parameters(descriptor, converted)
+    return converted
 
 
 def _select_strategy(
     args: argparse.Namespace,
-) -> tuple[StrategySelection, dict[str, int | Decimal]]:
-    """在读行情前解析策略标识/版本、观察窗口与专属参数；失败不回退其他版本。"""
+) -> ValidatedBacktestConfiguration:
+    """解析命令行默认策略与文本参数后交给共享显式配置校验；失败不回退。"""
     strategy_id = getattr(args, "strategy_id", None)
     version = getattr(args, "strategy_version", None)
     assignments = _parse_strategy_param_assignments(
@@ -1232,7 +1233,8 @@ def _select_strategy(
             f"策略选择不完整：必须同时提供 --strategy-id 与 "
             f"--strategy-version（缺少 {missing}），不回退到默认策略"
         )
-    selection = builtin_strategy_registry().select(strategy_id, version)
+    registry = builtin_strategy_registry()
+    selection = registry.select(strategy_id, version)
     if selection.descriptor.interval is not Interval.DAILY:
         raise ValueError(
             f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
@@ -1242,12 +1244,22 @@ def _select_strategy(
     parameters = _convert_strategy_parameters(
         selection.descriptor, assignments
     )
-    validate_strategy_lookback_bars(
-        selection.descriptor,
-        getattr(args, "lookback_bars", None),
-        parameters=parameters,
+    config = ExplicitBacktestConfig(
+        strategy_id=strategy_id,
+        strategy_version=version,
+        strategy_parameters=parameters,
+        instrument_key=args.instrument_key,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        initial_capital=args.initial_capital,
+        lookback_bars=args.lookback_bars,
+        risk_free_rate_annual=args.risk_free_rate_annual,
+        min_trade_unit=args.min_trade_unit,
+        price_tick=args.price_tick,
+        slippage=args.slippage,
+        fee_per_unit=args.fee_per_unit,
     )
-    return selection, parameters
+    return validate_backtest_configuration(config, registry=registry)
 
 
 def _parse_strategy_candidate_assignments(
@@ -2351,8 +2363,9 @@ async def run_backtest_command(
     market_store: MarketStore | None = None,
     database_url: str | None = None,
 ) -> int:
-    """执行 ``run`` 子命令：解析策略 → 读元数据 → 组装规格 → 运行 → 打包 → 发布。"""
-    selection, parameters = _select_strategy(args)
+    """执行 ``run`` 子命令：统一校验配置 → 读元数据 → 组装规格 → 运行 → 打包 → 发布。"""
+    validated = _select_strategy(args)
+    config = validated.config
     settings = get_settings()
     market_root = (
         Path(args.market_root)
@@ -2363,32 +2376,32 @@ async def run_backtest_command(
         raise ValueError(f"行情库目录不存在：{market_root}")
 
     preset = InstrumentSpecPreset(
-        price_tick=args.price_tick,
-        min_trade_unit=args.min_trade_unit,
-        slippage=args.slippage,
-        fee_per_unit=args.fee_per_unit,
+        price_tick=config.price_tick,
+        min_trade_unit=config.min_trade_unit,
+        slippage=config.slippage,
+        fee_per_unit=config.fee_per_unit,
     )
     metadata = await _load_metadata(
-        args.instrument_key,
+        config.instrument_key,
         database_url=database_url or settings.database_url,
     )
     resolved = assemble_instrument_spec(
-        args.instrument_key,
+        config.instrument_key,
         preset,
         metadata=metadata,
     )
-    resolved_strategy = selection.build(
-        instrument_key=args.instrument_key,
+    resolved_strategy = validated.selection.build(
+        instrument_key=config.instrument_key,
         price_tick=resolved.spec.price_tick,
-        parameters=parameters,
+        parameters=validated.strategy_parameters,
     )
     run_input = RunInput(
-        instrument_key=args.instrument_key,
-        start_date=args.start_date,
-        end_date=args.end_date,
-        initial_capital=args.initial_capital,
-        lookback_bars=args.lookback_bars,
-        risk_free_rate_annual=args.risk_free_rate_annual,
+        instrument_key=config.instrument_key,
+        start_date=config.start_date,
+        end_date=config.end_date,
+        initial_capital=config.initial_capital,
+        lookback_bars=config.lookback_bars,
+        risk_free_rate_annual=config.risk_free_rate_annual,
         spec_preset=preset,
         policy=resolved_strategy.policy,
         strategy_id=resolved_strategy.strategy_id,
