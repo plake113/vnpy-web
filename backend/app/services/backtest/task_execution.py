@@ -343,10 +343,16 @@ def _visible_directories(root: Path) -> list[Path]:
             if entry.is_symlink() or not entry.is_dir():
                 continue
             resolved = entry.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            # 可见条目存在但暂时无法访问：扫描证据不足，不能据此认定无包。
+            raise OSError("结果目录条目无法访问") from exc
+        except ValueError:
+            continue
+        try:
             resolved.relative_to(root)
-            if resolved.parent != root:
-                continue
-        except (OSError, RuntimeError, ValueError):
+        except ValueError:
+            continue
+        if resolved.parent != root:
             continue
         visible.append(resolved)
     return visible
@@ -364,11 +370,17 @@ def _read_manifest_identity(
         if path.is_symlink() or not path.is_file():
             return None
         raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError) as exc:
+        # 存储暂时不可读与“清单缺失 / 损坏”区分开，避免误判为无包。
+        raise OSError("结果清单无法读取") from exc
+    try:
         payload = json.loads(
             raw.decode("utf-8"),
             parse_constant=_reject_json_constant,
         )
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -475,16 +487,22 @@ def verify_published_package(
         )
 
     candidates: list[Path] = []
-    for directory in directories:
-        payload = _read_manifest_identity(directory)
-        if payload is not None:
-            manifest_run_id = payload.get("run_id")
-            if isinstance(manifest_run_id, str) and manifest_run_id.strip():
-                if manifest_run_id == intent.run_id:
-                    candidates.append(directory)
-                continue
-        if _directory_name_matches_run_id(directory.name, intent.run_id):
-            candidates.append(directory)
+    try:
+        for directory in directories:
+            payload = _read_manifest_identity(directory)
+            if payload is not None:
+                manifest_run_id = payload.get("run_id")
+                if isinstance(manifest_run_id, str) and manifest_run_id.strip():
+                    if manifest_run_id == intent.run_id:
+                        candidates.append(directory)
+                    continue
+            if _directory_name_matches_run_id(directory.name, intent.run_id):
+                candidates.append(directory)
+    except OSError:
+        return PublishVerification(
+            PublishVerificationStatus.UNCONFIRMED,
+            reason="结果根无法读取",
+        )
 
     if not candidates:
         return PublishVerification(PublishVerificationStatus.NOT_FOUND)

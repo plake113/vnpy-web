@@ -1199,7 +1199,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   不覆盖旧结果包；若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、
   包损坏或摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true`
   和脱敏原因（`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
-  删除结果，并继续占用执行名额直到后续恢复核对；待核对期间新提交返回
+  删除结果，并继续占用执行名额直到后续恢复核对；待结果恢复为唯一可信完整包后，重启或
+  下一次合法提交会重新核对并认回原包、补记 `succeeded` 解除阻塞（单纯 GET 与只读重放不
+  触发修复）；待核对期间新提交返回
   `503 BACKTEST_TASK_RECOVERY_REQUIRED`（同键重放仍返回原任务），错误不泄露异常原文或
   本机路径。
 - 未配置可用执行器时，通过门禁的合法请求仍返回
@@ -1226,7 +1228,8 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   （不再写包、结果包逐字节保持），完整扫描确认无对应结果包时记为 `interrupted`
   （与进程仍在且明确发布失败的 `failed` 区分，保留 `publishing` 阶段与脱敏原因、
   无结果），存储不可读、重复标识、包损坏或摘要不符时保留发布意图并标记
-  `recovery_required = true` 继续阻断新提交。不自动续跑、不补齐旧任务结果包；
+  `recovery_required = true` 继续阻断新提交；待结果恢复为唯一可信完整包后，重启或
+  下一次合法提交重新核对并认回原包、沿用原 `run_id` 解除阻塞。不自动续跑、不补齐旧任务结果包；
   相同提交键在重启后仍返回原任务，重复恢复不改变终态；只读查询接口与只读重放不
   触发恢复或文件修复，正在运行的任务可由另一进程通过取消接口受理取消。
 
