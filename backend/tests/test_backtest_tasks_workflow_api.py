@@ -42,11 +42,11 @@ from app.services.backtest.task_execution import (
     verify_published_package,
 )
 from app.services.backtest.task_service import (
-    BACKTEST_TASK_BUSY,
     BACKTEST_TASK_EXECUTION_FAILED,
     BACKTEST_TASK_NOT_FOUND,
     BACKTEST_TASK_PUBLISH_FAILED,
     BACKTEST_TASK_PUBLISH_UNCONFIRMED,
+    BACKTEST_TASK_RECOVERY_REQUIRED,
 )
 from app.services.backtest.task_store import (
     TASK_STATE_FILENAME,
@@ -559,8 +559,12 @@ async def test_unconfirmed_publish_keeps_publishing_recovery_without_run_id(
                 json=_sample_a(),
                 headers={HEADER: "bt08-while-unconfirmed"},
             )
-            assert blocked.status_code == 409
-            assert blocked.json()["error"]["code"] == BACKTEST_TASK_BUSY
+            assert blocked.status_code == 503
+            assert blocked.json()["error"]["code"] == BACKTEST_TASK_RECOVERY_REQUIRED
+            assert (
+                blocked.json()["error"]["details"]["active_task_id"]
+                == task_id
+            )
 
     # 应用关闭后工作线程停止并释放为待核对任务保留的本地名额。
     slot = BacktestTaskStore(result_root_holder[0]).try_acquire_execution_slot()

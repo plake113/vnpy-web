@@ -104,7 +104,8 @@ P1 只读结果 API 与 P2 样本外验证验收见
   单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
-  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额；执行失败按
+  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额、新提交返回 503；
+  执行失败按
   preparing（配置 / 元数据 / 交易规格）与 loading（参考日历 / 候选日线 / 批次归属）
   等实际阶段保留（计算 / 打包异常以通用脱敏错误保留 `simulating` / `packaging`），
   详情返回 HTTP 200 failed、稳定 `error.details.reason`、可修正字段
@@ -240,7 +241,7 @@ docker compose up --build
 | `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | `5` / `10` | 非 SQLite 连接池参数 |
 | `MARKET_ROOT` | `D:/data/market` | 行情库（Parquet + DuckDB）根目录；容器里需把同一路径挂卷进去 |
 | `BACKTEST_RESULT_ROOT` | 未配置 | 已发布回测结果包根目录；只读结果 API 从这里按 `run_id` 发现结果包，未配置或不可用时接口返回 503；结果包只读、不写入、不迁移 |
-| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识；原只读结果查询不受影响 |
+| `BACKTEST_TASKS_ENABLED` | `false` | 回测任务工作流写入开关；默认关闭时 `POST /api/v1/backtest-tasks` 返回 503；开启后要求 `BACKTEST_RESULT_ROOT` 存在且可写，任务状态记录保存于其隐藏文件 `.backtest-tasks.json`，应用生命周期启动单线程后台执行器执行计算与原子发布并核对唯一完整结果包；忙时返回 409 与活动任务标识且不排队、不自动补跑，独立结果根互不占位，CLI / 实验命令不参与 API 调度；无法确认发布时任务保留 `publishing` / `recovery_required` 且不暴露运行标识，新提交返回 503 待恢复核对；原只读结果查询不受影响 |
 | `PERSISTENCE_FAILURE_FILE` | `data/trading_persistence_failures.json` | 交易持久化失败事件保留文件（本地 JSON，与主库独立） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_JSON` | `false` | 输出 JSON 结构化日志 |
@@ -1054,7 +1055,7 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
 ### 回测任务提交、后台执行与结果发布
 
 `POST /api/v1/backtest-tasks`（实现票 #119 · BT06、#120 · BT07、#121 · BT08、#122 · BT09、
-#123 · BT10、#124 · BT11、#125 · BT12）
+#123 · BT10、#124 · BT11、#125 · BT12、#126 · BT13、#127 · BT14、#128 · BT15）
 是任务工作流的唯一创建入口，交付请求校验、写入前置门禁、任务记录受理、忙时定位与
 重试、后台计算、结果发布核对与离线复盘：
 
@@ -1082,7 +1083,10 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   对象键顺序与十进制尾零不影响规范化配置相等性，显式 `price_tick` 与省略仍视为不同
   配置。同键异参（含把显式 `price_tick` 改为省略）返回
   `409 BACKTEST_IDEMPOTENCY_CONFLICT`；已有活动任务或同一物理结果根唯一执行名额被占用
-  返回 `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id` 给出活动任务标识。忙时
+  返回 `409 BACKTEST_TASK_BUSY`，`error.details.active_task_id` 给出活动任务标识；活动
+  任务处于发布待核对状态（`recovery_required`）时，新提交返回
+  `503 BACKTEST_TASK_RECOVERY_REQUIRED`，`error.details` 给出 `active_task_id` 与脱敏
+  `reason`，等待恢复核对期间不写入或新建任务。忙时
   拒绝不写状态、不落任务记录、不消耗提交键也不排队；原任务结束后不会自动补跑被拒
   请求，刚被拒的键再次提交按独立新任务正常受理。执行名额与状态文件按解析后的结果根
   隔离，独立结果根互不占位；既有 CLI `run` 与实验 `preview` / `run` 命令不读取、占用
@@ -1137,11 +1141,14 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   提交的 `request_id`（可按原请求标识追踪），不记录凭据或完整 `Idempotency-Key`。
   修正请求字段或行情批次后用新的 `Idempotency-Key` 提交即可，原失败记录、原有
   结果包仍保持不变，下一次合法提交可正常执行。发布调用失败后核对结果根：确认无对应可见结果时记
-  `failed`（`error.code = "BACKTEST_TASK_PUBLISH_FAILED"`、`run_id = null`）并释放名额；
-  若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、包损坏或
-  摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true` 和脱敏原因
-  （`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
-  删除结果，并继续占用执行名额直到后续恢复核对；错误不泄露异常原文或本机路径。
+  `failed`（`error.code = "BACKTEST_TASK_PUBLISH_FAILED"`、`error.details.reason =
+  "PUBLISH_FAILED_NO_VISIBLE_PACKAGE"`、保留 `publishing` 阶段与 `run_id = null`）并释放名额，
+  不覆盖旧结果包；若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、
+  包损坏或摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true`
+  和脱敏原因（`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
+  删除结果，并继续占用执行名额直到后续恢复核对；待核对期间新提交返回
+  `503 BACKTEST_TASK_RECOVERY_REQUIRED`（同键重放仍返回原任务），错误不泄露异常原文或
+  本机路径。
 - 未配置可用执行器时，通过门禁的合法请求仍返回
   `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`，不伪造 `202` 已受理回执；受控执行器可在
   测试中通过应用状态显式注入或禁用。应用关闭时停止接收新任务并等待后台线程结束。

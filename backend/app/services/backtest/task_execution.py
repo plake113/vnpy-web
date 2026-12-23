@@ -13,7 +13,7 @@
 SHA-256 与实际交易规格）；发布意图先随任务状态原子落盘，之后才调用原子发布。
 发布后按运行标识扫描结果根并核对唯一完整结果包（v3、清单摘要、实际规格、六类
 普通文件与只读契约校验）才把任务记为 ``succeeded`` 并暴露 ``run_id``。明确发布
-失败且确认无包记 ``failed``；结果不可读、重复标识、包损坏或摘要不符保留
+失败且确认无包记 ``failed`` 并保留稳定原因；结果不可读、重复标识、包损坏或摘要不符保留
 ``publishing`` 与发布意图并标记 ``recovery_required``，不暴露运行标识、不覆盖或
 删除结果。
 """
@@ -121,6 +121,7 @@ _ALLOWED_REQUEST_FIELDS = frozenset(
 _SLUG_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
 _EXECUTION_FAILED_MESSAGE = "回测任务执行失败"
 _PUBLISH_FAILED_MESSAGE = "回测结果发布失败"
+_PUBLISH_FAILED_REASON = "PUBLISH_FAILED_NO_VISIBLE_PACKAGE"
 _PUBLISH_UNCONFIRMED_MESSAGE = "回测结果发布未确认，需要核对完整结果包"
 _STAGE_BY_NAME: dict[str, TaskStage] = {
     "preparing": TaskStage.PREPARING,
@@ -541,6 +542,7 @@ def _publish_failed_error() -> BacktestTaskError:
     return BacktestTaskError(
         code=BACKTEST_TASK_PUBLISH_FAILED,
         message=_PUBLISH_FAILED_MESSAGE,
+        details={"reason": _PUBLISH_FAILED_REASON},
     )
 
 

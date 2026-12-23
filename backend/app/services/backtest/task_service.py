@@ -4,7 +4,8 @@
 
 1. 请求与 ``Idempotency-Key`` 已由 :mod:`task_submission` 完成字段级预检；
 2. 在状态锁内读取最新任务状态，先按提交键判断幂等重放或冲突，再检查是否已有
-   活动任务；重放返回原记录，冲突或活动名额被占返回 ``409``，不消耗新提交键、
+   活动任务；重放返回原记录，冲突或运行中活动名额被占返回 ``409``，活动任务处于
+   发布待核对状态返回 ``503 BACKTEST_TASK_RECOVERY_REQUIRED``，均不消耗新提交键、
    不覆盖原记录；
 3. 取得该结果根非阻塞的唯一执行名额后，将 ``accepted`` 任务（任务标识、规范化
    请求、提交键、创建时间与当前活动任务标识）原子写入隐藏状态文件并确认受理；
@@ -40,6 +41,7 @@ from app.services.backtest.task_store import (
     BacktestTaskProgress,
     BacktestTaskPublishIntent,
     BacktestTaskRecord,
+    BacktestTaskState,
     BacktestTaskStore,
     TaskExecutionSlot,
     TaskStage,
@@ -58,6 +60,7 @@ __all__ = [
     "BACKTEST_TASK_NOT_FOUND",
     "BACKTEST_TASK_PUBLISH_FAILED",
     "BACKTEST_TASK_PUBLISH_UNCONFIRMED",
+    "BACKTEST_TASK_RECOVERY_REQUIRED",
     "BACKTEST_TASK_START_FAILED",
     "BacktestTaskService",
     "TaskExecutionHandle",
@@ -75,6 +78,7 @@ BACKTEST_TASK_START_FAILED = "BACKTEST_TASK_START_FAILED"
 BACKTEST_TASK_EXECUTION_FAILED = "BACKTEST_TASK_EXECUTION_FAILED"
 BACKTEST_TASK_PUBLISH_FAILED = "BACKTEST_TASK_PUBLISH_FAILED"
 BACKTEST_TASK_PUBLISH_UNCONFIRMED = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"
+BACKTEST_TASK_RECOVERY_REQUIRED = "BACKTEST_TASK_RECOVERY_REQUIRED"
 
 _START_FAILED_MESSAGE = "回测任务执行器启动失败"
 
@@ -137,6 +141,33 @@ def _busy_error(active_task_id: str | None) -> ConflictError:
         code=BACKTEST_TASK_BUSY,
         details={"active_task_id": active_task_id},
     )
+
+
+def _recovery_required_error(
+    record: BacktestTaskRecord,
+) -> ServiceUnavailableError:
+    details: dict[str, Any] = {"active_task_id": record.task_id}
+    if record.error is not None and record.error.details is not None:
+        reason = record.error.details.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            details["reason"] = reason
+    return ServiceUnavailableError(
+        "回测结果发布待核对，需完成恢复核对后才能提交新任务",
+        code=BACKTEST_TASK_RECOVERY_REQUIRED,
+        details=details,
+    )
+
+
+def _active_task_conflict(
+    state: BacktestTaskState,
+) -> ConflictError | ServiceUnavailableError | None:
+    """活动任务占用名额时的拒绝：发布待核对返回 503，其余运行中返回 409。"""
+    if state.active_task_id is None:
+        return None
+    record = state.tasks.get(state.active_task_id)
+    if record is not None and record.recovery_required:
+        return _recovery_required_error(record)
+    return _busy_error(state.active_task_id)
 
 
 def _idempotency_conflict_error() -> ConflictError:
@@ -233,8 +264,9 @@ class BacktestTaskService:
                 if existing is not None:
                     return TaskSubmissionOutcome(record=existing, created=False)
 
-                if state.active_task_id is not None:
-                    raise _busy_error(state.active_task_id)
+                conflict = _active_task_conflict(state)
+                if conflict is not None:
+                    raise conflict
 
                 slot = self._store.try_acquire_execution_slot()
                 if slot is None:
@@ -251,10 +283,11 @@ class BacktestTaskService:
                     slot.release()
                     slot = None
                     return TaskSubmissionOutcome(record=existing, created=False)
-                if latest.active_task_id is not None:
+                conflict = _active_task_conflict(latest)
+                if conflict is not None:
                     slot.release()
                     slot = None
-                    raise _busy_error(latest.active_task_id)
+                    raise conflict
 
                 now = self._now()
                 record = BacktestTaskRecord(
