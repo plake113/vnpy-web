@@ -3,8 +3,10 @@
 受理顺序固定为：
 
 1. 请求与 ``Idempotency-Key`` 已由 :mod:`task_submission` 完成字段级预检；
-2. 在状态锁内读取最新任务状态，先按提交键判断幂等重放或冲突，再非阻塞尝试取得
-   该结果根的唯一执行名额：名额被占说明原执行者或其他进程仍在运行，按当前活动任务
+2. 在状态锁内读取最新任务状态，先按提交键判断幂等重放或冲突，再核对显式复跑来源
+   任务（不存在返回 ``404``，尚未进入终态返回 ``409 BACKTEST_SOURCE_NOT_TERMINAL``；
+   来源只做关联，不合并旧配置，重放不重新解析来源），随后非阻塞尝试取得该结果根的
+   唯一执行名额：名额被占说明原执行者或其他进程仍在运行，按当前活动任务
    返回 ``409`` 忙或 ``503 BACKTEST_TASK_RECOVERY_REQUIRED``，不接管、不写状态、
    不消耗新提交键；名额空闲说明原执行者已退出（仅凭跨进程执行锁释放判断，不依赖
    进程号或超时），在同一状态锁内复核最新状态与提交键，把遗留活动任务按恢复规则
@@ -76,6 +78,7 @@ __all__ = [
     "BACKTEST_TASK_NOT_FOUND",
     "BACKTEST_TASK_PUBLISH_FAILED",
     "BACKTEST_TASK_PUBLISH_UNCONFIRMED",
+    "BACKTEST_SOURCE_NOT_TERMINAL",
     "BACKTEST_TASK_RECOVERY_REQUIRED",
     "BACKTEST_TASK_START_FAILED",
     "BacktestTaskService",
@@ -100,6 +103,7 @@ BACKTEST_TASK_INTERRUPTED = "BACKTEST_TASK_INTERRUPTED"
 BACKTEST_TASK_PUBLISH_FAILED = "BACKTEST_TASK_PUBLISH_FAILED"
 BACKTEST_TASK_PUBLISH_UNCONFIRMED = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"
 BACKTEST_TASK_RECOVERY_REQUIRED = "BACKTEST_TASK_RECOVERY_REQUIRED"
+BACKTEST_SOURCE_NOT_TERMINAL = "BACKTEST_SOURCE_NOT_TERMINAL"
 
 _START_FAILED_MESSAGE = "回测任务执行器启动失败"
 _INTERRUPTED_MESSAGE = "回测任务原执行进程已退出，任务已中断"
@@ -335,6 +339,34 @@ def _match_existing_submission(
     return existing
 
 
+def _validate_source_task(
+    request: Mapping[str, Any],
+    state: BacktestTaskState,
+) -> None:
+    """核对显式复跑来源任务：只检查存在与终态，不合并来源配置或重用其结果。"""
+    source_task_id = request.get("source_task_id")
+    if source_task_id is None:
+        return
+    if not isinstance(source_task_id, str) or not source_task_id.strip():
+        raise ValueError("source_task_id 必须是非空字符串")
+    source = state.tasks.get(source_task_id)
+    if source is None:
+        raise NotFoundError(
+            "未找到指定复跑来源任务",
+            code=BACKTEST_TASK_NOT_FOUND,
+            details={"source_task_id": source_task_id},
+        )
+    if not source.is_terminal:
+        raise ConflictError(
+            "复跑来源任务尚未结束，不能作为复跑来源",
+            code=BACKTEST_SOURCE_NOT_TERMINAL,
+            details={
+                "source_task_id": source_task_id,
+                "status": source.status.value,
+            },
+        )
+
+
 def _storage_error() -> ServiceUnavailableError:
     return ServiceUnavailableError(
         "回测任务状态存储不可用，无法确认本次受理",
@@ -456,6 +488,8 @@ class BacktestTaskService:
                 )
                 if existing is not None:
                     return TaskSubmissionOutcome(record=existing, created=False)
+
+                _validate_source_task(request_payload, state)
 
                 slot = self._store.try_acquire_execution_slot()
                 if slot is None:

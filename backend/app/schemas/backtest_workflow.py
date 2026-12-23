@@ -13,7 +13,9 @@
   标的、策略版本、状态、阶段、进度、时间与成功运行标识，不返回配置与诊断细节；
 - 任务详情响应返回任务标识、初次提交请求标识、状态、阶段、规范化请求、进度、
   取消与恢复标记、运行标识、错误与各时间戳（UTC）；未开始 / 未结束的时间字段
-  保持 ``null``。
+  保持 ``null``；提交时省略 ``price_tick`` 的任务详情请求也省略该字段，使复制出的
+  配置可直接以新键和 ``source_task_id`` 再次提交，而预检规范化请求仍显式给出
+  ``null`` 以区分显式值。
 """
 
 from __future__ import annotations
@@ -158,7 +160,11 @@ class BacktestTaskRequestRead(BaseModel):
     risk_free_rate_annual: str = Field(description="规范十进制字符串年化无风险利率")
     min_trade_unit: int = Field(description="最小交易单位")
     price_tick: str | None = Field(
-        description="显式时为正十进制规范字符串；省略时为 null（仍待元数据补齐）"
+        default=None,
+        description=(
+            "显式时为正十进制规范字符串；预检规范化请求在省略时为 null，"
+            "任务详情请求在省略时省略该字段以便直接复制复用（仍待元数据补齐）"
+        ),
     )
     slippage: str = Field(description="规范十进制字符串每单位滑点")
     fee_per_unit: str = Field(description="规范十进制字符串每单位费用")

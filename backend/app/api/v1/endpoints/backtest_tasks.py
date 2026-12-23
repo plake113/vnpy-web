@@ -1,6 +1,6 @@
 """回测任务 API：离线预检、任务受理、任务列表与详情。
 
-涉及 issue #117、#118、#119、#120、#131、#135、#139。
+涉及 issue #117、#118、#119、#120、#131、#135、#139、#140。
 
 - ``POST /api/v1/backtest-tasks/validate`` 只做离线配置预检：读取原始 JSON 请求体
   以保留重复键语义，校验配置结构、策略参数、日期顺序与最小观察窗口，返回规范化
@@ -13,7 +13,11 @@
   时间原子写入结果根的隐藏状态文件并返回 ``202``（同键同配置重放返回 ``200``）；
   重放先按提交结构归一化并在状态锁内只读查找已受理记录，运行中与终态均返回原任务，
   忽略对象键顺序与十进制尾零，且不要求原策略仍登记或执行器仍可用；同键异参（含显式
-  ``price_tick`` 改为省略）或已有运行中的活动任务返回 ``409``；活动任务发布待核对时
+  ``price_tick`` 改为省略或复跑来源改变）或已有运行中的活动任务返回 ``409``；显式
+  ``source_task_id`` 只做直接关联（未知来源返回 ``404 BACKTEST_TASK_NOT_FOUND``，
+  非终态来源返回 ``409 BACKTEST_SOURCE_NOT_TERMINAL``），不合并来源配置，也不继承
+  其账户、持仓、进度、错误或更早来源；复跑任务按当下元数据与行情重新校验并生成
+  新任务标识与新运行标识，不改写原任务记录或结果包；活动任务发布待核对时
   新提交返回 ``503 BACKTEST_TASK_RECOVERY_REQUIRED``；状态写入失败返回 ``503`` 且
   不确认受理；执行器启动失败时任务保留为可查的 ``failed`` 并释放名额。开启写开关时应用生命
   周期在启动后台执行器前核对原执行者是否仍在运行：取得执行名额确认原执行者已退出后，
@@ -85,7 +89,12 @@ _REQUEST_BODY_SCHEMA = BacktestTaskValidateRequest.model_json_schema()
 
 
 def _task_read(record: BacktestTaskRecord) -> BacktestTaskRead:
-    request = BacktestTaskRequestRead.model_validate(dict(record.request))
+    request_payload = dict(record.request)
+    if request_payload.get("price_tick") is None:
+        # 提交时省略 price_tick 的任务，其详情请求也省略该字段，复制出的配置
+        # 可直接作为新提交（显式 JSON null 仍会被预检拒绝）。
+        request_payload.pop("price_tick", None)
+    request = BacktestTaskRequestRead.model_validate(request_payload)
     error: BacktestTaskErrorRead | None = None
     if record.error is not None:
         payload: dict[str, object] = {

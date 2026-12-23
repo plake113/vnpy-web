@@ -401,6 +401,15 @@ def _api_timestamp(value: str | None) -> str | None:
     return None if value is None else value.replace("+00:00", "Z")
 
 
+def _public_request(request: dict[str, Any]) -> dict[str, Any]:
+    # 任务详情 request 可直接复制复用：省略提交的 price_tick 在详情中也省略。
+    return {
+        key: value
+        for key, value in request.items()
+        if not (key == "price_tick" and value is None)
+    }
+
+
 def _assert_unconfirmed_view(
     body: dict[str, Any],
     *,
@@ -416,7 +425,7 @@ def _assert_unconfirmed_view(
     assert body["run_id"] is None
     assert body["can_cancel"] is False
     assert body["recovery_required"] is True
-    assert body["request"] == before["request"]
+    assert body["request"] == _public_request(before["request"])
     error = body["error"]
     assert isinstance(error, dict)
     assert error["code"] == BACKTEST_TASK_PUBLISH_UNCONFIRMED
@@ -445,7 +454,7 @@ def _assert_succeeded_view(
     assert body["can_cancel"] is False
     assert body["recovery_required"] is False
     assert body["error"] is None
-    assert body["request"] == before["request"]
+    assert body["request"] == _public_request(before["request"])
 
 
 @pytest.mark.parametrize(

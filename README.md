@@ -1162,6 +1162,21 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或
   执行器，不访问数据库或行情库。任务 `request_id` 在受理时固定，后续轮询或同键重放
   携带新的请求标识也不会覆盖。
+- 复制成功任务并复跑：从任务详情 `request` 取得完整配置后，可原样或改动字段（例如
+  只改快周期参数）并用新的 `Idempotency-Key` 提交，产生独立的新任务与新运行标识；
+  提交时省略 `price_tick` 的任务其详情 `request` 也省略该字段（显式值原样保留），
+  因此复制出的配置可直接提交而不会被预检当作显式 `null` 拒绝。需要记录直接来源时
+  在复制请求中设置 `source_task_id`（同时移除更早来源，只保留本次直接来源）并使用
+  新键提交；服务端不隐式合并来源配置，仍按本次请求完整预检（缺必填字段返回
+  `422`），只保存本次直接来源，不继承来源任务或更早来源的账户、持仓、进度、反馈、
+  旧错误或运行结果。复跑按当下合约元数据与行情重新校验，独立创建账户、策略实例与
+  运行标识并发布新结果包，原任务记录与原结果包保持不变。原键同参仍返回原任务；
+  同键改参、改源或移除来源（含显式 `price_tick` 改为省略）返回
+  `409 BACKTEST_IDEMPOTENCY_CONFLICT`。`source_task_id` 必须指向已存在且已进入终态
+  （成功 / 失败 / 取消 / 中断）的任务：未知来源返回 `404 BACKTEST_TASK_NOT_FOUND`，
+  尚未结束的来源返回 `409 BACKTEST_SOURCE_NOT_TERMINAL`（`error.details` 含
+  `source_task_id` 与 `status`）；来源校验拒绝不写状态、不占名额、不消耗提交键，
+  同键重放命中已受理记录时不重新解析来源。
 - `GET /api/v1/backtest-tasks` 只读筛选并分页返回历史任务摘要，不要求写开关或执行器，
   不访问数据库或行情库，不触发恢复、发布或重新计算，也不写状态文件。支持 `status`
   （`accepted` / `running` / `cancel_requested` / `publishing` / `succeeded` /
