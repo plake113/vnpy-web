@@ -41,9 +41,10 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
-不写数据库；页面与调度尚未交付）；
+不写数据库；报告查看页面与任务调度尚未交付）；
 行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
-批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；前端只有空白模板；
+批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；
+前端 [newone 工作台](#前端) 已提供五个研究页面的导航；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
 [归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
@@ -137,8 +138,8 @@ P1 只读结果 API 与 P2 样本外验证验收见
   `cancelled`、已进入发布的任务等待完成且已有结果包保持完整，退出后释放后台线程、
   数据库引擎 / 会话、行情读取资源与执行名额，重新启动可读回原终态并提交下一次任务；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
-- **前端**：Vite + React + TS 空白模板 + 最小数据层占位（axios 实例、健康检查、契约类型、
-  UI 状态与错误工具）+ 设计令牌，UI 待重新设计；
+- **前端**：Vite + React + TypeScript + React Router 实现工作台、分组导航与独立页面地址。
+  已保留 axios 实例、健康检查接口、契约类型、UI 状态与错误工具，业务页面尚未接入数据；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
 
 ## 目录结构
@@ -189,13 +190,16 @@ vnpy/                            # 仓库根目录
     ├── Dockerfile
     ├── package.json
     └── src/
-        ├── main.tsx / App.tsx   # 空白挂载点（外壳待重建）
+        ├── main.tsx / App.tsx   # 浏览器路由与工作区外壳
+        ├── routes/              # 路由注册与导航清单
+        ├── components/          # 侧栏、设置入口与模块图标
+        ├── pages/               # 工作台与研究页面
         ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、index.ts
         ├── hooks/               # useApiHealth.ts（占位）、index.ts
         ├── stores/              # appStore（toast / 连接状态）、preferencesStore、index.ts
         ├── types/               # api.ts（Page / ApiErrorPayload）、index.ts
         ├── utils/               # errors.ts（ApiError）、index.ts
-        ├── styles/              # tokens.css（设计令牌）+ base.css（reset 与全局基础）
+        ├── styles/              # tokens.css、base.css、workspace.css
         └── vite-env.d.ts
 ```
 
@@ -230,6 +234,23 @@ npm run dev
 ```
 
 访问 <http://localhost:5173>，开发服务器会把 `/api` 代理到 `http://127.0.0.1:8000`。
+
+**newone 工作台（[WEB01 · #161](https://github.com/plake113/vnpy-web/issues/161)）**
+
+打开根地址直接进入工作台，无需登录、创建项目或启动后端。工作台和左侧导航都能打开下列页面。
+
+| 分组 | 页面 | 地址 |
+| --- | --- | --- |
+| 置顶 | 工作台 | `/` |
+| 市场 | 行情 | `/market` |
+| 市场 | 数据 | `/data` |
+| 研究 | 策略 | `/strategies` |
+| 研究 | 回测 | `/backtests` |
+
+地址可以收藏或在新标签页打开。刷新、前进和后退时，当前地址决定侧栏选中项。
+用 Tab 移动焦点、Enter 打开入口。侧栏底部的“系统设置”显示语言和时区，按 Esc 关闭。
+目前仅交付页面导航。页面不请求业务接口，不展示模拟数据，也不提交任务。
+在 `frontend/` 运行 `npm test` 可检查入口顺序、地址匹配、选中状态和未知地址回退。
 
 ### Docker Compose
 
@@ -1030,9 +1051,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   并归入 `insufficient_information`，查询前后原包字节与修改时间不变。
 - 旧 v1 / v2 结果包未记录的内容保持 `null` 并在对应原因字段或 `unrecorded_fields` 中说明，
   不猜测、不回填、不改写。当前只覆盖列表（含筛选）、单次详情、逐日净值 / 双曲线回撤、
-  逐日持仓明细、执行事件账本明细、平仓交易明细与离线对比 API；前端页面与任务调度尚未交付。
+  逐日持仓明细、执行事件账本明细、平仓交易明细与离线对比 API；前端报告与任务调度尚未交付。
 
-范围边界：结果不写数据库，无结果写接口，也无前端页面、任务队列或调度；
+范围边界：结果不写数据库，无结果写接口，也无前端报告、任务队列或调度；
 纸面 / 回放、OMS、真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
 
 ### 离线策略目录 API
@@ -1389,13 +1410,13 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
    ```
 
 7. 前端：`types/order.ts` → `api/orders.ts` → `hooks/useOrders.ts` → `pages/OrdersPage.tsx` →
-   在 `routes/index.tsx` 注册路由（前端数据层、页面与路由待重建，外壳重建后按此链路添加）。
+   在 `routes/index.tsx` 注册路由，需要主导航入口时同步 `routes/navigation.ts`。
 
 `items` 模块就是按上述链路实现的完整示例，接入真实业务后可直接删除：
 
 - 后端：`models/item.py`、`schemas/item.py`、`crud/item.py`、`services/item.py`、
   `api/v1/endpoints/items.py`、`get_item_service`（`api/deps.py`）、`backend/schema.sql` 里的 `items` 表；
-- 前端：数据层、页面、导航与路由项尚未重建；外壳重建后如需示例页，按上面的链路自行接入。
+- 前端未提供 items 示例页或对应导航。
 
 ## 测试与质量
 
@@ -1420,7 +1441,7 @@ npm run build          # 生产构建
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
 - 历史同步的 HTTP 任务端点（当前是 CLI，配合系统计划任务运行）；
-- 前端重建（分组侧栏、行情终端与移动下单待重新设计）；
+- 工作台的最近记录、行情图表、数据核查、策略管理和回测报告等业务功能；
 - 任务队列（Celery / ARQ）与定时任务；
 - CI / CD 流水线与生产部署配置。
 

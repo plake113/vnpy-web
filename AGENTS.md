@@ -32,7 +32,8 @@
 - 基架已就绪：分层、统一响应契约、请求追踪、数据库结构（`schema.sql`）、异步事件总线、
   领域对象、网关 / 数据源端口、OMS 与交易运行时、Parquet 行情库（DuckDB）、
   交易 / 行情 API、历史数据导入 CLI、测试与 Docker；
-- 前端只有空白模板与最小数据层，等待重新设计；
+- 前端 newone V1 已完成 WEB01（#161）的工作台、市场与研究分组导航、五个独立地址和底部设置入口。
+  业务数据和设置偏好暂未接入，后续范围见 `docs/design/newone-v1-tickets.md`；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
   版本化六文件结果包（原子发布、不覆盖，schema v3，记录生效策略参数；旧 v1 / v2 只读兼容）
@@ -229,14 +230,17 @@ backend/app/
 ├── middleware/  请求上下文（request_id、访问日志）
 └── utils/       无业务含义的通用工具
 
-frontend/src/      # 空白模板 + 最小数据层占位，待重建
-├── main.tsx / App.tsx   空白挂载点
+frontend/src/      # newone 研究工作区
+├── main.tsx / App.tsx   BrowserRouter 与应用外壳
+├── routes/      index.tsx（路由注册）、navigation.ts（侧栏与工作台共用入口清单）
+├── components/  Sidebar（含设置入口）、SectionArt
+├── pages/       WorkbenchPage、ResearchPage（未接入的业务范围说明）
 ├── api/         client.ts（axios 实例 + 错误归一）、health.ts
 ├── hooks/       useApiHealth.ts（占位）
 ├── stores/      appStore（toast / 连接状态）、preferencesStore
 ├── types/       api.ts（Page / ApiErrorPayload）
 ├── utils/       errors.ts（ApiError）
-├── styles/      tokens.css（设计令牌）+ base.css（reset 与全局基础）
+├── styles/      tokens.css（设计令牌）、base.css（全局基础）、workspace.css（工作区）
 └── vite-env.d.ts
 ```
 
@@ -286,9 +290,8 @@ frontend/src/      # 空白模板 + 最小数据层占位，待重建
 - 用户可见反馈通过 `useAppStore().pushToast(message, tone)`，不要每个页面各写一套提示
   （store 已占位，视图待重建时补齐）。
 - 默认保持轻量依赖（React / Router / axios / zustand）；引入 UI 库、数据请求库或 Redux 时先说明理由。
-- 使用路径别名 `@/`；页面级逻辑放 hooks；前端业务目录（`api/`、`hooks/`、`stores/`、`types/`、
-  `utils/`、`pages/`、`components/`、`routes/`、`styles/`）在重建外壳时恢复。
-- 新增页面（外壳重建后）：`pages/XxxPage.tsx` → `routes/index.tsx` 注册 → 需要时在导航配置中增加入口。
+- 使用路径别名 `@/`；页面级逻辑放 hooks；前端业务目录见第 2 节。
+- 新增页面：`pages/XxxPage.tsx` → `routes/index.tsx` 注册 → 需要时在 `routes/navigation.ts` 中增加入口。
 - 行情图表统一使用 TradingView Lightweight Charts（图表库选型）；
   不引入 pyqtgraph/Qt 或其他图表库；图表组件只负责渲染，数据通过 `api/` + `hooks/` 获取。
 
@@ -327,6 +330,7 @@ cd backend
 # 前端
 cd frontend
 npm run dev                                  # http://127.0.0.1:5173，/api 代理到 8000
+npm test                                     # 主导航、页面直达与未知地址回退
 npm run typecheck
 npm run build
 

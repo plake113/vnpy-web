@@ -69,10 +69,10 @@
   --r-lg: 20px;
   --r-xl: 24px;
   --r-pill: 999px;
-  --rail-w: 240px;
+  --rail-w: 200px;
   --rail-w-collapsed: 64px;
   --drawer-w: 280px;
-  --topbar-h: 52px;
+  --topbar-h: 48px;
 
   /* ---------------------------------------------------------- 字形与动效 */
   --font-sans:
@@ -97,12 +97,20 @@
   --border-subtle: rgb(0 0 0 / 6%);
   --border-strong: rgb(0 0 0 / 10%);
   --border-hairline: rgb(0 0 0 / 5%);
-  --text-primary: var(--n-1000);
-  --text-secondary: var(--n-700);
+  --surface-rail: #f1f4fc;
+  --border-workspace: #dfe4f0;
+  --text-primary: #131d36;
+  --text-secondary: #5c6982;
   --text-muted: var(--n-600);
   --text-faint: var(--n-400);
-  --accent: var(--blue-500);
-  --accent-soft: var(--blue-50);
+  --accent: #2946d8;
+  --accent-soft: #e2e9ff;
+  --illustration-line: #526fe0;
+  --illustration-fill: #c4d2ff;
+  --illustration-shade: #849df4;
+  --illustration-wash: #f6f8ff;
+  --r-panel: 8px;
+  --r-control: 6px;
   --text-on-accent: var(--n-00);
   --control-track: var(--n-300);
   --control-thumb: var(--n-00);
