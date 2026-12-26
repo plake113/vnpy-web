@@ -479,6 +479,17 @@ def test_report_rejects_tampered_duplicate_and_unknown_sources_without_writes(
     assert _tree_snapshot(experiment_root) == before_experiment
     assert _tree_snapshot(output_root) == before_output
 
+    # 已发布记录损坏不能静默降级成“未运行”。
+    for invalid in (b"{", b"null", b"{}", b"\xff"):
+        record_path.write_bytes(invalid)
+        damaged = _tree_snapshot(experiment_root)
+        assert cli.main(_report_args(experiment_root, output_root, freeze_id=freeze_id)) == 1
+        output = capsys.readouterr()
+        assert "样本外" in output.err and "未运行" not in output.out
+        assert _tree_snapshot(experiment_root) == damaged
+        assert _tree_snapshot(output_root) == before_output
+    record_path.write_bytes(original_record)
+
     # 样本外记录参数被篡改：记录仍可解析，但与冻结参数不一致，拒绝。
     tampered = copy.deepcopy(oos_payload)
     tampered["parameters"]["mode"] = 1

@@ -673,8 +673,11 @@ async def test_cancelled_stop_cleans_worker_without_deadlock(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(stop_task, timeout=1)
 
-    assert service._worker is None
+    # 取消调用者不能取消尚未提交的写入。
+    assert service._worker is not None
+    release_save.set()
     await asyncio.wait_for(service.stop(), timeout=1)
+    assert service._worker is None
 
 
 async def test_queue_backpressure_unblocks_and_repeated_stop_is_safe(

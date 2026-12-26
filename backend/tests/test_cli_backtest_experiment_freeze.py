@@ -645,6 +645,7 @@ def test_show_freeze_rejects_unknown_corrupt_and_duplicate_records(
 
     # 未知 schema 版本拒绝解析。
     record_path = freeze_directory / "experiment-freeze.json"
+    original_bytes = record_path.read_bytes()
     tampered = copy.deepcopy(freeze_payload)
     tampered["schema_version"] = 2
     record_path.write_text(
@@ -657,11 +658,7 @@ def test_show_freeze_rejects_unknown_corrupt_and_duplicate_records(
     )
     assert code == 1
     assert "不支持的冻结记录 schema_version" in capsys.readouterr().err
-    record_path.write_text(
-        json.dumps(freeze_payload, ensure_ascii=False, sort_keys=True, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
+    record_path.write_bytes(original_bytes)
 
     # 重复冻结标识目录造成冲突时拒绝任意选取。
     duplicate = experiment_root / f"{freeze_directory.name}-copy"

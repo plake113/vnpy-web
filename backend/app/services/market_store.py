@@ -61,7 +61,6 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -89,14 +88,17 @@ from app.services.market_ledger import (
     MarketLedger,
     PendingTarget,
     PendingTransaction,
+    PendingTransactionError,
     backup_existing_file,
     clear_pending_transaction,
     make_batch_id,
     make_batch_record,
+    read_pending_transaction,
     recover_pending_transaction,
     validate_attribution,
     write_pending_transaction,
 )
+from app.utils.file_lock import interprocess_lock
 from app.utils.timezone import to_utc
 
 __all__ = [
@@ -253,6 +255,12 @@ class MarketStore:
     :param timeout_s: 单次查询的超时秒数；超时通过 ``conn.interrupt()`` 中断
     """
 
+    def _check_pending(self, recover: bool) -> None:
+        if recover:
+            recover_pending_transaction(self._root)
+        elif read_pending_transaction(self._root) is not None:
+            raise PendingTransactionError("存在未决事务，请先恢复再执行只读预检")
+
     def __init__(
         self,
         market_root: Path,
@@ -261,13 +269,14 @@ class MarketStore:
         memory_limit: str = "2GB",
         merge_memory_limit: str = "8GB",
         timeout_s: float = 5.0,
+        recover: bool = True,
     ) -> None:
         self._root = Path(market_root)
         self._require_schema_version()
         self._ledger = MarketLedger(self._root)
         # 重启时先恢复上次中断的跨日提交；恢复在写锁内完成，不接触真实库以外路径。
         with market_write_guard(self._root):
-            recover_pending_transaction(self._root)
+            self._check_pending(recover)
         self._timeout_s = timeout_s
         self._lock = threading.RLock()  # 可重入：merge 内部会调用同样取锁的 _query
         self._memory_limit = memory_limit
@@ -514,7 +523,19 @@ class MarketStore:
             if actual_months != sorted(months):
                 return None
             path = base / f"year={year_number:04d}" / f"bucket={bucket}" / "data.parquet"
-            if not path.is_file():
+            if not path.is_file() or len(bucket) != _BUCKET_CHARS:
+                return None
+            try:
+                # 发布后文件也可能被误换，不能把错误分桶当作没有行情。
+                invalid = self._query(
+                    "SELECT count(*) != count(symbol) OR "
+                    "substr(min(symbol), 1, ?) IS DISTINCT FROM ? OR "
+                    "substr(max(symbol), 1, ?) IS DISTINCT FROM ? FROM read_parquet(?)",
+                    [_BUCKET_CHARS, bucket, _BUCKET_CHARS, bucket, str(path)],
+                )
+            except (duckdb.Error, OSError):
+                return None
+            if invalid[0][0]:
                 return None
             files.append(str(path))
             token.append((year, main_version))
@@ -762,7 +783,9 @@ class MarketStore:
             unique_keys.add((bar.exchange.value, bar.symbol, _naive_utc(moment)))
             moments.append(moment)
 
-        input_rows = len(rows)
+        input_rows = attribution.input_rows if attribution.input_rows is not None else len(rows)
+        if input_rows < len(rows):
+            raise ValueError("原始输入行数小于去重后行数")
         written_rows = len(unique_keys)
         actual_start = min(moments)
         actual_end = max(moments)
@@ -775,6 +798,9 @@ class MarketStore:
             actual_end=actual_end,
             input_rows=input_rows,
             written_rows=written_rows,
+            daily_keys=tuple(sorted({t.isoformat() for t in moments}))
+            if interval == Interval.DAILY
+            else (),
             batch_id=batch_id,
         )
         # 归因校验与记录构造会规范化归属；这里保留显式调用以证明空批次之前也已校验。
@@ -1087,7 +1113,13 @@ class MarketStore:
         """
         interval, target = self._merge_target(month)
         with self._write_guard():
-            recover_pending_transaction(self._root)
+            self._check_pending(not dry_run)
+            if (
+                interval == Interval.MINUTE
+                and not target.is_file()
+                and month in self._known_minute_months()
+            ):
+                raise FileNotFoundError(f"主布局 ts_major 缺少已知应存在的月份文件：{month}")
             delta_files = tuple(self._delta_files_for(interval, month))
             delta_rows = self._count(delta_files) if delta_files else 0
 
@@ -1522,7 +1554,7 @@ def _invalidate_minute_layout_year(market_root: Path, month: str) -> None:
 def market_write_guard(market_root: Path) -> Iterator[None]:
     """行情库写入、合并与分桶布局重建共用的写锁（同进程 + 跨进程）。"""
     lock = _root_write_lock(market_root)
-    with lock, _interprocess_lock(market_root):
+    with lock, interprocess_lock(market_root):
         yield
 
 
@@ -1535,38 +1567,6 @@ def _root_write_lock(root: Path) -> threading.RLock:
             lock = threading.RLock()
             _ROOT_WRITE_LOCKS[key] = lock
         return lock
-
-
-@contextmanager
-def _interprocess_lock(root: Path) -> Iterator[None]:
-    """跨进程写锁：锁文件放在系统临时目录，不污染行情库目录。"""
-    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()
-    lock_dir = Path(tempfile.gettempdir()) / "vnpy-market-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / f"{digest}.lock"
-    with open(lock_path, "a+b") as handle:
-        if os.name == "nt":  # pragma: no cover - Windows 分支
-            import msvcrt
-
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _row_to_attributed_bar(

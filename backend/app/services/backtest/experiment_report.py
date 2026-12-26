@@ -18,10 +18,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -38,7 +37,6 @@ from app.services.backtest.experiment_freeze import (
 )
 from app.services.backtest.experiment_out_of_sample import (
     ExperimentOutOfSampleRunRecord,
-    parse_experiment_out_of_sample_run_payload,
 )
 from app.services.backtest.experiment_rank import (
     _MISSING,
@@ -55,6 +53,14 @@ from app.services.backtest.experiment_rank import (
     _visible_result_directories,
     rank_experiment_run,
 )
+from app.services.backtest.experiment_retry import ExperimentRetryRecord
+from app.services.backtest.experiment_retry_flow import (
+    _in_sample_results,
+    _load_retry_graph,
+    _out_of_sample_chains,
+    _RetryGraph,
+    _verify_out_of_sample_matches_freeze,
+)
 from app.services.backtest.experiment_run import (
     RUN_STATUS_COMPLETED,
     RUN_STATUS_FAILED,
@@ -64,9 +70,9 @@ from app.services.backtest.experiment_run import (
     parse_experiment_run_payload,
 )
 from app.services.backtest.experiment_store import (
-    EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME,
     find_experiment_freeze,
     find_experiment_run,
+    load_out_of_sample_records,
 )
 from app.services.backtest.metrics import METRIC_UNITS, SHORT_SAMPLE_KEY
 from app.services.backtest.package import RESULT_SCHEMA_VERSION
@@ -187,6 +193,8 @@ class OutOfSampleAttemptReport:
     interval: ExperimentInterval
     result: ReportResult | None = None
     failure_reason: str | None = None
+    retry_id: str | None = None
+    previous_attempt_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,47 +605,9 @@ def _verify_freeze_selection(
     return combination, ranked.run_id
 
 
-def _verify_oos_record_against_freeze(
-    record: ExperimentOutOfSampleRunRecord,
-    freeze: ExperimentFreezeRecord,
-) -> None:
-    if record.freeze_id != freeze.freeze_id:
-        raise ValueError(
-            "样本外运行记录引用的冻结标识不一致："
-            f"{record.freeze_id!r} != {freeze.freeze_id!r}"
-        )
-    if record.experiment_run_id != freeze.experiment_run_id:
-        raise ValueError(
-            "样本外运行记录引用的样本内运行记录标识与冻结记录不一致"
-        )
-    if record.preview_experiment_id != freeze.preview_experiment_id:
-        raise ValueError(
-            "样本外运行记录引用的预览实验标识与冻结记录不一致"
-        )
-    if (
-        record.strategy_id != freeze.strategy_id
-        or record.strategy_version != freeze.strategy_version
-    ):
-        raise ValueError("样本外运行记录策略身份与冻结记录不一致")
-    if _serialized_parameters(
-        record.parameters
-    ) != _serialized_parameters(freeze.parameters):
-        raise ValueError("样本外运行记录参数与冻结记录不一致")
-    if record.conditions.to_payload() != freeze.conditions.to_payload():
-        raise ValueError("样本外运行记录固定运行条件与冻结记录不一致")
-    if record.interval.to_payload() != freeze.out_of_sample.to_payload():
-        raise ValueError("样本外运行记录区间与冻结记录样本外区间不一致")
-    if (
-        record.target_metric != freeze.target_metric
-        or record.sort_direction != freeze.sort_direction
-    ):
-        raise ValueError(
-            "样本外运行记录目标指标或排序方向与冻结记录不一致"
-        )
-
-
 def _verify_oos_manifest_against_record(
-    record: ExperimentOutOfSampleRunRecord,
+    record: ExperimentOutOfSampleRunRecord | ExperimentRetryRecord,
+    attempt_id: str,
     freeze: ExperimentFreezeRecord,
     view: ResultView,
 ) -> None:
@@ -758,55 +728,53 @@ def _verify_oos_manifest_against_record(
         )
     if findings:
         raise ValueError(
-            f"样本外尝试 {record.out_of_sample_run_id} 的结果包与记录"
+            f"样本外尝试 {attempt_id} 的结果包与记录"
             f"不一致：{'；'.join(findings)}"
         )
 
 
-def _discover_out_of_sample_records(
-    experiment_root: Path, freeze_id: str
-) -> tuple[ExperimentOutOfSampleRunRecord, ...]:
-    if not experiment_root.exists():
-        raise ValueError(f"实验根目录不存在：{experiment_root}")
-    if not experiment_root.is_dir():
-        raise NotADirectoryError(
-            f"实验根路径不是目录：{experiment_root}"
-        )
-    matched: list[tuple[Path, ExperimentOutOfSampleRunRecord]] = []
-    seen: dict[str, Path] = {}
-    for entry in sorted(experiment_root.iterdir(), key=lambda item: item.name):
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        record_path = entry / EXPERIMENT_OUT_OF_SAMPLE_RUN_FILENAME
-        if not record_path.is_file():
-            continue
-        try:
-            payload = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(payload, dict):
-            continue
-        if payload.get("freeze_id") != freeze_id:
-            continue
-        record = parse_experiment_out_of_sample_run_payload(payload)
-        if record.freeze_id != freeze_id:
-            continue
-        existing = seen.get(record.out_of_sample_run_id)
-        if existing is not None:
+def _build_out_of_sample_attempt(
+    original_id: str,
+    record: ExperimentOutOfSampleRunRecord | ExperimentRetryRecord,
+    freeze: ExperimentFreezeRecord,
+    output_root: Path | str,
+) -> OutOfSampleAttemptReport:
+    """原尝试和重试逐笔校验各自的结果包，失败记录只展示原因。"""
+    retry = record if isinstance(record, ExperimentRetryRecord) else None
+    attempt_id = retry.retry_id if retry else original_id
+    result = None
+    if record.status == RUN_STATUS_COMPLETED:
+        if record.run_id is None or record.data_snapshot_id is None:
+            raise ValueError(f"样本外尝试 {attempt_id} 缺少结果引用")
+        view = _resolve_result_view(output_root, record.run_id)
+        _verify_oos_manifest_against_record(record, attempt_id, freeze, view)
+        if record.metrics is None or not _json_equal(record.metrics, view.metrics):
+            diff = _metrics_diff_summary(record.metrics or {}, view.metrics)
             raise ValueError(
-                "样本外运行记录标识冲突："
-                f"{record.out_of_sample_run_id} 同时出现在目录 "
-                f"{existing.name} 与 {entry.name}，已停止"
+                f"样本外尝试 {attempt_id} 的结果包 "
+                f"metrics.json 与运行记录指标不一致（差异：{diff}）"
             )
-        seen[record.out_of_sample_run_id] = entry
-        matched.append((entry, record))
-    matched.sort(
-        key=lambda item: (
-            item[1].created_at,
-            item[1].out_of_sample_run_id,
+        result = _build_result_report(
+            view,
+            run_id=record.run_id,
+            data_snapshot_id=record.data_snapshot_id,
+            target_metric=freeze.target_metric,
+            label=f"样本外尝试 {attempt_id}",
+            require_target_defined=False,
         )
+    elif record.status != RUN_STATUS_FAILED:
+        raise ValueError(f"样本外尝试 {attempt_id} 状态异常：{record.status!r}")
+    return OutOfSampleAttemptReport(
+        out_of_sample_run_id=original_id,
+        retry_id=retry.retry_id if retry else None,
+        previous_attempt_id=retry.previous_attempt_id if retry else None,
+        created_at=record.created_at,
+        status=result.status if result else REPORT_STATUS_FAILED,
+        parameters=record.parameters,
+        interval=record.interval,
+        result=result,
+        failure_reason=record.failure_reason,
     )
-    return tuple(record for _entry, record in matched)
 
 
 def _build_in_sample_combinations(
@@ -872,6 +840,7 @@ def build_experiment_report(
     run_record: ExperimentRunRecord,
     out_of_sample_records: Sequence[ExperimentOutOfSampleRunRecord],
     output_root: Path | str,
+    retry_graph: _RetryGraph | None = None,
 ) -> ExperimentReport:
     """校验来源一致性并组装一份只读分段报告，不写文件系统。"""
     if not isinstance(freeze, ExperimentFreezeRecord):
@@ -893,6 +862,8 @@ def build_experiment_report(
         )
     if freeze.in_sample_result.target_metric_unit != target_unit:
         raise ValueError("冻结记录目标指标单位与当前指标口径不一致")
+    if retry_graph is not None:
+        run_record = _in_sample_results(run_record, retry_graph, as_of=freeze.created_at)
     _verify_freeze_matches_run(freeze, run_record)
     ranking = rank_experiment_run(run_record, output_root)
     _combination, selected_run_id = _verify_freeze_selection(
@@ -912,81 +883,30 @@ def build_experiment_report(
         selected_ordinal=freeze.in_sample_result.ordinal,
     )
 
-    ordered_records = sorted(
-        out_of_sample_records,
-        key=lambda item: (
-            item.created_at,
-            item.out_of_sample_run_id,
-        )
-        if isinstance(item, ExperimentOutOfSampleRunRecord)
-        else (datetime.max.replace(tzinfo=UTC), ""),
-    )
-    seen_ids: set[str] = set()
-    attempts: list[OutOfSampleAttemptReport] = []
-    for record in ordered_records:
+    originals: dict[str, ExperimentOutOfSampleRunRecord] = {}
+    for record in out_of_sample_records:
         if not isinstance(record, ExperimentOutOfSampleRunRecord):
             raise ValueError(
                 "out_of_sample_records 必须全部是 "
                 f"ExperimentOutOfSampleRunRecord：{record!r}"
             )
-        if record.out_of_sample_run_id in seen_ids:
-            raise ValueError(
-                "样本外运行记录标识重复："
-                f"{record.out_of_sample_run_id}"
-            )
-        seen_ids.add(record.out_of_sample_run_id)
-        _verify_oos_record_against_freeze(record, freeze)
-        if record.status == RUN_STATUS_COMPLETED:
-            if record.run_id is None or record.data_snapshot_id is None:
-                raise ValueError(
-                    f"样本外尝试 {record.out_of_sample_run_id} 缺少结果引用"
-                )
-            view = _resolve_result_view(output_root, record.run_id)
-            _verify_oos_manifest_against_record(record, freeze, view)
-            if record.metrics is None or not _json_equal(
-                record.metrics, view.metrics
-            ):
-                diff = _metrics_diff_summary(
-                    record.metrics or {}, view.metrics
-                )
-                raise ValueError(
-                    f"样本外尝试 {record.out_of_sample_run_id} 的结果包 "
-                    f"metrics.json 与运行记录指标不一致（差异：{diff}）"
-                )
-            result = _build_result_report(
-                view,
-                run_id=record.run_id,
-                data_snapshot_id=record.data_snapshot_id,
-                target_metric=freeze.target_metric,
-                label=f"样本外尝试 {record.out_of_sample_run_id}",
-                require_target_defined=False,
-            )
-            attempts.append(
-                OutOfSampleAttemptReport(
-                    out_of_sample_run_id=record.out_of_sample_run_id,
-                    created_at=record.created_at,
-                    status=result.status,
-                    parameters=record.parameters,
-                    interval=record.interval,
-                    result=result,
-                )
-            )
-        elif record.status == RUN_STATUS_FAILED:
-            attempts.append(
-                OutOfSampleAttemptReport(
-                    out_of_sample_run_id=record.out_of_sample_run_id,
-                    created_at=record.created_at,
-                    status=REPORT_STATUS_FAILED,
-                    parameters=record.parameters,
-                    interval=record.interval,
-                    failure_reason=record.failure_reason,
-                )
-            )
-        else:
-            raise ValueError(
-                f"样本外尝试 {record.out_of_sample_run_id} 状态异常："
-                f"{record.status!r}"
-            )
+        if record.out_of_sample_run_id in originals:
+            raise ValueError(f"样本外运行记录标识重复：{record.out_of_sample_run_id}")
+        _verify_out_of_sample_matches_freeze(record, freeze)
+        originals[record.out_of_sample_run_id] = record
+    chains = (
+        _out_of_sample_chains(
+            retry_graph, originals, {freeze.freeze_id: freeze}, only_freeze=freeze.freeze_id
+        )
+        if retry_graph is not None else {}
+    )
+    attempts: list[OutOfSampleAttemptReport] = []
+    for original_id, original in originals.items():
+        attempts.append(_build_out_of_sample_attempt(original_id, original, freeze, output_root))
+        for retry in chains.get(original_id, ()):
+            attempts.append(_build_out_of_sample_attempt(original_id, retry, freeze, output_root))
+    # 同时刻同一原尝试按链顺序稳定展示，跨原尝试按标识稳定展示。
+    attempts.sort(key=lambda item: (item.created_at, item.out_of_sample_run_id))
 
     in_sample_segment = InSampleSegmentReport(
         experiment_run_id=run_record.experiment_run_id,
@@ -1054,10 +974,14 @@ def load_experiment_report(
             f"{run_record.experiment_run_id!r} != "
             f"{freeze.experiment_run_id!r}"
         )
-    records = _discover_out_of_sample_records(root, freeze.freeze_id)
+    records = tuple(
+        record for record in load_out_of_sample_records(root)
+        if record.freeze_id == freeze.freeze_id
+    )
     return build_experiment_report(
         freeze=freeze,
         run_record=run_record,
         out_of_sample_records=records,
         output_root=output_root,
+        retry_graph=_load_retry_graph(root),
     )

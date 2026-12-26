@@ -49,6 +49,7 @@ class BarHistoryResult:
 
     bars: tuple[BarData, ...]
     evidence: BarHistoryEvidence
+    input_rows: int | None = None  # 请求范围内清洗后、按键去重前的行数
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "bars", tuple(self.bars))

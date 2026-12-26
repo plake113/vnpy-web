@@ -938,7 +938,7 @@ def _capture_bar_files(monkeypatch: pytest.MonkeyPatch, store: MarketStore) -> l
 
 
 def _layouts(paths: list[str]) -> set[str]:
-    return {"symbol_year" if "/symbol_year/" in path else "ts_major" for path in paths}
+    return {"symbol_year" if "symbol_year" in Path(path).parts else "ts_major" for path in paths}
 
 
 def _bar_tuples(bars: list) -> list[tuple]:
@@ -1384,7 +1384,7 @@ def test_read_rechecks_version_after_concurrent_merge(
             nonlocal merged
             if params and isinstance(params[0], list):
                 queries.append(list(params[0]))
-                if not merged and any("/symbol_year/" in path for path in params[0]):
+                if not merged and any("symbol_year" in Path(path).parts for path in params[0]):
                     other.append_delta(
                         [_bar(31, 77.0)], interval=Interval.MINUTE, attribution=make_attribution()
                     )
@@ -1401,7 +1401,7 @@ def test_read_rechecks_version_after_concurrent_merge(
     assert merged
     assert len(bars) == 4
     assert bars[0].close_price == 77.0
-    assert any("/symbol_year/" in path for query in queries for path in query)
+    assert any("symbol_year" in Path(path).parts for query in queries for path in query)
     assert _layouts(queries[-1]) == {"ts_major"}
 
 

@@ -182,6 +182,7 @@ def write_daily_attributed(
             actual_end=actual_end,
             input_rows=len(items),
             written_rows=len(unique_keys),
+            daily_keys=tuple(sorted({t.isoformat() for t in moments})),
             batch_id=batch_id,
         )
         ledger.append_committed(record)

@@ -227,6 +227,13 @@ def _verify_bucket_outputs(
     output_list = _sql_file_list(output_files)
     conn = duckdb.connect()
     try:
+        for bucket, path in tmp_by_bucket.items():
+            if len(bucket) != BUCKET_CHARS or conn.execute(
+                "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
+                "WHERE substr(symbol, 1, ?) IS DISTINCT FROM ? LIMIT 1",
+                [str(path), BUCKET_CHARS, bucket],
+            ).fetchone():
+                raise RuntimeError(f"年份 {year} 分桶 {bucket} 的代码前缀不匹配")
         source_desc = conn.execute(
             f"DESCRIBE SELECT * FROM read_parquet({source_list}, hive_partitioning=false)"
         ).fetchall()

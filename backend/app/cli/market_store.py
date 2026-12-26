@@ -58,8 +58,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"行情库目录不存在：{root}", file=sys.stderr)
         return 1
 
-    store = MarketStore(root)
-    report = store.merge(args.month, dry_run=args.dry_run)
+    store = MarketStore(root, recover=not args.dry_run)
+    try:
+        report = store.merge(args.month, dry_run=args.dry_run)
+    finally:
+        store.close()
     prefix = "[dry-run] " if report.dry_run else ""
     print(
         f"{prefix}合并 {report.month}：delta {report.delta_rows:,} 行"

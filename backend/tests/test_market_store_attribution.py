@@ -352,7 +352,7 @@ def test_batch_id_survives_delta_merge_and_symbol_year_rebuild(root: Path, tmp_p
         )
     finally:
         fresh.close()
-    assert stream and all("/symbol_year/" in path for path in stream[-1])
+    assert stream and all("symbol_year" in Path(path).parts for path in stream[-1])
     assert [(item.bar.datetime, item.bar.close_price, item.ingest_batch_id) for item in items] == [
         (naive(2, 29).replace(tzinfo=UTC), 29.0, "ib-old-29"),
         (naive(2, 30).replace(tzinfo=UTC), 99.0, new_batch.batch_id),
