@@ -446,6 +446,24 @@ def _alias(root: Path, *, symlink: bool) -> Path:
     return alias
 
 
+@pytest.mark.parametrize("initial", [b"", b"\0"], ids=["empty", "legacy"])
+def test_locks_do_not_write_before_acquisition(tmp_path: Path, initial: bytes) -> None:
+    """新锁和旧版锁均直接锁定首字节范围，避免两个进程同时初始化空文件。"""
+    store = BacktestTaskStore(tmp_path)
+    state_path = tmp_path / ".backtest-tasks.state.lock"
+    slot_path = tmp_path / ".backtest-tasks.execution.0.lock"
+    for path in (state_path, slot_path):
+        path.write_bytes(initial)
+
+    with store.state_lock():
+        slot = store.try_acquire_execution_slot(store.load_state_locked())
+        assert slot is not None
+        slot.release()
+    assert store.load_state().active_task_id is None
+    assert state_path.read_bytes() == initial
+    assert slot_path.read_bytes() == initial
+
+
 @pytest.mark.parametrize("symlink", [False, True], ids=["dotdot", "symlink"])
 def test_two_processes_equivalent_result_root_paths_share_state_and_slot(
     tmp_path: Path, symlink: bool,

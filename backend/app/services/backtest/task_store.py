@@ -822,20 +822,12 @@ def _get_in_process_lock(table: dict[str, threading.Lock], key: str) -> threadin
         return lock
 
 
-def _ensure_lock_byte(handle: Any) -> None:
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"\0")
-        handle.flush()
-    handle.seek(0)
-
-
 def _lock_file_blocking(handle: Any, *, read_only: bool) -> None:
     if sys.platform == "win32":  # pragma: no cover - Windows 分支
         import msvcrt
 
-        if not read_only:
-            _ensure_lock_byte(handle)
+        # Windows 可锁定文件末尾以外的范围。先写占位字节会与另一进程刚取得的锁冲突。
+        handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_RLCK if read_only else msvcrt.LK_LOCK, 1)
     else:
         import fcntl
@@ -848,7 +840,7 @@ def _try_lock_file(handle: Any) -> bool:
         if sys.platform == "win32":  # pragma: no cover - Windows 分支
             import msvcrt
 
-            _ensure_lock_byte(handle)
+            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
