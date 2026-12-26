@@ -11,7 +11,7 @@
   原子替换；写入失败清理临时文件且保留旧文件，不用空集合覆盖历史；
 - 同一物理结果根只有一个执行名额：执行锁非阻塞跨进程尝试，持有到任务终态或
   启动失败落盘；状态锁只保护短暂的去重与读改写，不跨行情读取、引擎计算或发布；
-- 锁文件独立稳定（位于系统临时目录、按解析后的结果根哈希命名），避免替换状态
+- 锁文件独立稳定（位于共享结果根，按用途分开），避免替换状态
   文件时丢锁；同一进程内也用线程锁互斥，多进程共享同一套本机文件锁；
 - 损坏、未知版本、重复键或非法状态路径以 :class:`TaskStoreError` 拒绝，错误
   文本不包含本机路径。
@@ -21,12 +21,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import hashlib
 import json
 import os
 import re
 import sys
-import tempfile
 import threading
 import uuid
 from collections.abc import Iterator, Mapping
@@ -38,7 +36,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from app.core.exceptions import ValidationFailedError
 from app.services.backtest.encoding import format_utc_datetime
+from app.services.backtest.preflight import canonicalize_backtest_request_shape
 
 __all__ = [
     "ACTIVE_TASK_STATUSES",
@@ -71,11 +71,10 @@ TASK_STATE_SCHEMA_VERSION = 2
 #: 写入状态文件时位于结果根下的隐藏临时文件前缀。
 TASK_STATE_TEMP_PREFIX = ".backtest-tasks-"
 
-#: 锁文件类别；与结果根哈希一起构成独立稳定的本机锁文件。
+#: 锁文件类别；与状态文件分开，不参与原子替换。
 TASK_STATE_LOCK_KIND = "state"
 TASK_EXECUTION_LOCK_KIND = "execution"
 
-_LOCK_DIR_NAME = "vnpy-backtest-task-locks"
 
 #: 活动状态：占用唯一执行名额，可继续迁移；终态不可再迁移。
 ACTIVE_TASK_STATUSES: frozenset[TaskStatus]
@@ -565,6 +564,17 @@ class BacktestTaskRecord:
         request = raw.get("request")
         if not isinstance(request, dict):
             raise ValueError("任务 request 必须是对象")
+        # v2 落盘将省略的 price_tick 表示为 null。只核对结构和规范值，
+        # 不能用当前策略目录否定历史任务，也不能让损坏记录参与后续写入。
+        shape = dict(request)
+        if shape.get("price_tick") is None:
+            shape.pop("price_tick", None)
+        try:
+            normalized = canonicalize_backtest_request_shape(shape)
+        except ValidationFailedError as exc:
+            raise ValueError("任务 request 结构非法") from exc
+        if normalized != request:
+            raise ValueError("任务 request 与规范化配置不一致")
         progress = BacktestTaskProgress.from_payload(raw.get("progress"))
         raw_error = raw.get("error")
         error = (
@@ -787,22 +797,15 @@ class BacktestTaskState:
         )
 
 
-def _lock_dir() -> Path:
-    path = Path(tempfile.gettempdir()) / _LOCK_DIR_NAME
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise TaskStoreError("任务锁目录不可用") from exc
-    return path
-
-
 def _lock_file_path(root: Path, kind: str) -> Path:
+    # 与结果根同卷共享，不能依赖每个进程各自的 TEMP 或容器内的挂载路径。
     try:
-        resolved = root.resolve()
-        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()
+        path = root.resolve(strict=True) / f".backtest-tasks.{kind}.lock"
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise TaskStoreError("任务锁路径不是普通文件")
+        return path
     except (OSError, RuntimeError, ValueError) as exc:
         raise TaskStoreError("回测结果根目录路径无法解析") from exc
-    return _lock_dir() / f"{digest}.{kind}.lock"
 
 
 _LOCK_TABLE_GUARD = threading.Lock()
@@ -827,16 +830,17 @@ def _ensure_lock_byte(handle: Any) -> None:
     handle.seek(0)
 
 
-def _lock_file_blocking(handle: Any) -> None:
+def _lock_file_blocking(handle: Any, *, read_only: bool) -> None:
     if sys.platform == "win32":  # pragma: no cover - Windows 分支
         import msvcrt
 
-        _ensure_lock_byte(handle)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        if not read_only:
+            _ensure_lock_byte(handle)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_RLCK if read_only else msvcrt.LK_LOCK, 1)
     else:
         import fcntl
 
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
 
 
 def _try_lock_file(handle: Any) -> bool:
@@ -873,19 +877,25 @@ def _unlock_file(handle: Any) -> None:
 
 
 @contextmanager
-def state_lock(root: Path) -> Iterator[None]:
+def state_lock(root: Path, *, read_only: bool = False) -> Iterator[None]:
     """阻塞获取状态锁：跨进程文件锁 + 进程内线程锁，保护短暂读改写。"""
     lock_path = _lock_file_path(root, TASK_STATE_LOCK_KIND)
     in_process = _get_in_process_lock(_STATE_LOCKS, str(lock_path))
     with in_process:
         try:
-            handle = lock_path.open("a+b")
+            handle = lock_path.open("rb" if read_only else "a+b")
+        except FileNotFoundError as exc:
+            if read_only:
+                # 未写过任务或旧版只读卷上没有锁文件，读取原子替换的快照。
+                yield
+                return
+            raise TaskStoreError("无法打开任务状态锁") from exc
         except OSError as exc:
             raise TaskStoreError("无法打开任务状态锁") from exc
         locked = False
         try:
             try:
-                _lock_file_blocking(handle)
+                _lock_file_blocking(handle, read_only=read_only)
                 locked = True
             except OSError as exc:
                 raise TaskStoreError("无法获取任务状态锁") from exc
@@ -943,9 +953,9 @@ class TaskExecutionSlot:
             self._in_process.release()
 
 
-def try_acquire_execution_slot(root: Path) -> TaskExecutionSlot | None:
+def try_acquire_execution_slot(root: Path, generation: int) -> TaskExecutionSlot | None:
     """非阻塞尝试取得结果根的唯一执行名额；已被占用返回 ``None``。"""
-    lock_path = _lock_file_path(root, TASK_EXECUTION_LOCK_KIND)
+    lock_path = _lock_file_path(root, f"{TASK_EXECUTION_LOCK_KIND}.{generation}")
     in_process = _get_in_process_lock(_EXECUTION_LOCKS, str(lock_path))
     if not in_process.acquire(blocking=False):
         return None
@@ -1084,7 +1094,7 @@ class BacktestTaskStore:
 
     def load_state(self) -> BacktestTaskState:
         """在状态锁内读取最新状态（读取不触发恢复或写入）。"""
-        with self.state_lock():
+        with state_lock(self._require_root(), read_only=True):
             return self.load_state_locked()
 
     def save_state(self, state: BacktestTaskState) -> None:
@@ -1092,7 +1102,18 @@ class BacktestTaskStore:
         with self.state_lock():
             self.save_state_locked(state)
 
-    def try_acquire_execution_slot(self) -> TaskExecutionSlot | None:
-        """非阻塞尝试取得唯一执行名额；必须在持有状态锁时调用以避免竞态。"""
-        self._require_root()
-        return try_acquire_execution_slot(self._root)
+    def try_acquire_execution_slot(
+        self, state: BacktestTaskState | None = None,
+    ) -> TaskExecutionSlot | None:
+        """在同一状态锁内按最新持久记录选择执行锁。"""
+        if state is None:
+            with self.state_lock():
+                return self.try_acquire_execution_slot(self.load_state_locked())
+        # 只有启动前取消允许跳过仍由其他进程持有的旧名额。该终态不可变，
+        # 历史只追加，故计数可作为跨进程一致的代次，无需额外写入或更改 schema。
+        # 旧回调只能释放旧锁，start_task 也会在状态锁内拒绝已取消的任务。
+        generation = sum(
+            task.status is TaskStatus.CANCELLED and task.started_at is None
+            for task in state.tasks.values()
+        )
+        return try_acquire_execution_slot(self._require_root(), generation)

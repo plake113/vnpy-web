@@ -19,6 +19,7 @@ import asyncio
 import json
 import multiprocessing
 import os
+import tempfile
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -197,6 +198,13 @@ def _worker_entry(
     outputs: Any,
 ) -> None:
     try:
+        # R01：同一结果根的各进程使用不同临时目录，不能借此获得第二把锁。
+        tmp = Path(spec["workdir"]) / f"tmp-{spec['worker_id']}"
+        tmp.mkdir(exist_ok=True)
+        for key in ("TMPDIR", "TMP", "TEMP"):
+            os.environ[key] = str(tmp)
+        tempfile.tempdir = None
+        assert Path(tempfile.gettempdir()).samefile(tmp)
         _configure_worker_environment(spec)
         real_prepare = task_execution_module.prepare_single_backtest
 
@@ -424,12 +432,26 @@ def test_two_processes_concurrent_submit_accept_once_and_arbitrate_conflict_busy
     )
 
 
+def _alias(root: Path, *, symlink: bool) -> Path:
+    alias = root.parent / "results-alias"
+    if not symlink:
+        alias.mkdir()
+        return alias / ".." / root.name
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("当前 Windows 用户缺少创建目录符号链接的权限")
+        raise
+    return alias
+
+
+@pytest.mark.parametrize("symlink", [False, True], ids=["dotdot", "symlink"])
 def test_two_processes_equivalent_result_root_paths_share_state_and_slot(
-    tmp_path: Path,
+    tmp_path: Path, symlink: bool,
 ) -> None:
     market_root, database_url, result_root = _prepare_workspace(tmp_path)
-    alias_root = tmp_path / "results-alias"
-    alias_root.symlink_to(result_root, target_is_directory=True)
+    alias_root = _alias(result_root, symlink=symlink)
     specs = _base_specs(
         tmp_path,
         market_root,
@@ -452,13 +474,13 @@ def test_two_processes_equivalent_result_root_paths_share_state_and_slot(
     )
 
 
+@pytest.mark.parametrize("symlink", [False, True], ids=["dotdot", "symlink"])
 def test_equivalent_root_paths_share_execution_slot_and_state_directly(
-    tmp_path: Path,
+    tmp_path: Path, symlink: bool,
 ) -> None:
     real_root = tmp_path / "results"
     real_root.mkdir()
-    alias_root = tmp_path / "results-alias"
-    alias_root.symlink_to(real_root, target_is_directory=True)
+    alias_root = _alias(real_root, symlink=symlink)
     real_store = BacktestTaskStore(real_root)
     alias_store = BacktestTaskStore(alias_root)
 

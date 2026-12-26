@@ -201,7 +201,8 @@ def _decimal_from_text(text: str) -> Decimal | None:
     if (
         not text
         or text != text.strip()
-        or len(text) > _MAX_DECIMAL_TEXT_LENGTH
+        # 固定点输出可能增加小数点前的零和至多 100 个前导零，另留符号位。
+        or len(text) > _MAX_DECIMAL_TEXT_LENGTH + _MAX_DECIMAL_ADJUSTED_EXPONENT + 3
         or _DECIMAL_PATTERN.fullmatch(text) is None
     ):
         return None
@@ -212,6 +213,12 @@ def _decimal_from_text(text: str) -> Decimal | None:
     if not value.is_finite():
         return None
     if value != 0 and abs(value.adjusted()) > _MAX_DECIMAL_ADJUSTED_EXPONENT:
+        return None
+    # 只放行无损展开的规范小数，不能借此放宽指数输入或有效数字上限。
+    if len(text) > _MAX_DECIMAL_TEXT_LENGTH and (
+        len(value.as_tuple().digits) > _MAX_DECIMAL_TEXT_LENGTH
+        or text != canonical_decimal(value)
+    ):
         return None
     return value
 

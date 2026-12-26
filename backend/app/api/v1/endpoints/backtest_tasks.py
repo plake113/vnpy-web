@@ -48,6 +48,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Header, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import (
     BacktestTaskExecutorDep,
@@ -200,6 +201,21 @@ async def create_backtest_task(
     未发布活动任务再确认本次受理。
     """
     raw = await request.body()
+    return await run_in_threadpool(
+        _submit, raw, response, settings, executor, idempotency_key,
+        getattr(request.state, "request_id", None),
+    )
+
+
+def _submit(
+    raw: bytes,
+    response: Response,
+    settings: SettingsDep,
+    executor: BacktestTaskExecutorDep,
+    idempotency_key: str,
+    submission_request_id: str | None,
+) -> BacktestTaskRead:
+    """线程池内完成阻塞的状态锁、文件扫描与原子落盘。"""
     probe = probe_task_submission_replay(raw, idempotency_key)
     if probe is not None:
         try:
@@ -232,7 +248,6 @@ async def create_backtest_task(
             code=BACKTEST_TASK_STORAGE_UNAVAILABLE,
         )
     service = BacktestTaskService(BacktestTaskStore(root), executor)
-    submission_request_id = getattr(request.state, "request_id", None)
     if not isinstance(submission_request_id, str) or not submission_request_id:
         submission_request_id = get_request_id()
     outcome = service.submit(prepared, request_id=submission_request_id)
@@ -252,7 +267,7 @@ async def create_backtest_task(
         503: {"description": "结果根未配置 / 不可用或任务状态存储不可用"},
     },
 )
-async def list_backtest_tasks(
+def list_backtest_tasks(
     settings: SettingsDep,
     pagination: PaginationDep,
     filters: Annotated[BacktestTaskListFilters, Query()],
@@ -287,7 +302,7 @@ async def list_backtest_tasks(
         },
     },
 )
-async def cancel_backtest_task(
+def cancel_backtest_task(
     task_id: str,
     response: Response,
     settings: SettingsDep,
@@ -312,7 +327,7 @@ async def cancel_backtest_task(
         503: {"description": "结果根未配置 / 不可用或任务状态存储不可用"},
     },
 )
-async def get_backtest_task(
+def get_backtest_task(
     task_id: str,
     settings: SettingsDep,
 ) -> BacktestTaskRead:

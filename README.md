@@ -106,7 +106,7 @@ P1 只读结果 API 与 P2 样本外验证验收见
   单后台线程执行器，请求断开后继续用独立数据库引擎 / 会话与 `MarketStore` 完成
   计算，发布前持久化预分配运行标识 / 清单摘要 / 实际规格，原子发布并核对唯一
   完整 v3 结果包后才记 succeeded 与暴露 `run_id`，失败或待核对不暴露运行标识，
-  待核对保留 publishing / 发布意图 / `recovery_required` 且占用名额、新提交返回 503；
+  待核对保留 publishing / 发布意图 / `recovery_required`，复核仍不通过时新提交返回 503；
   原执行者在发布中断后退出时按实际可见结果恢复（唯一匹配包补记 succeeded 并沿用原
   `run_id`、确认无包记 interrupted、无法确认保留待核对）；
   执行失败按
@@ -1137,8 +1137,11 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   执行名额，避免调用方看到活动任务已清空却仍收到缺少 `active_task_id` 的忙时冲突。
   重放先按提交结构归一化并在状态锁内只读查找已受理记录，命中时不再走完整预检，
   因此不要求原策略 / 版本仍登记或执行器仍可用；结构非法或未命中时才进入完整预检
-  与受理流程。两个进程共享同一物理结果根时，状态锁与执行名额锁按解析后的物理路径
-  哈希定位，等价路径（如符号链接）共享同一状态文件与名额；并发提交在状态锁内串行
+  与受理流程。状态锁 `.backtest-tasks.state.lock` 与执行锁
+  `.backtest-tasks.execution.<代次>.lock` 位于共享结果根中，进程的临时目录不同也能互斥。
+  启动前取消的累计次数决定代次，旧进程的迟到回调只能释放旧锁。运行中取消仍需等待清理。
+  只读访问不创建锁文件。切换到此版本前请先停止共用该结果根的所有旧版写入进程，
+  避免两套锁并存；运行期间请勿删除锁文件。并发提交在状态锁内串行
   判定，先复核已落盘提交键（同键同参仅一个 `202`、其余 `200`，同键异参返回
   `409 BACKTEST_IDEMPOTENCY_CONFLICT`），再判断忙闲（异键返回
   `409 BACKTEST_TASK_BUSY` 并给出 `active_task_id`）。取得执行名额后在同一状态锁内
@@ -1182,6 +1185,19 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   多个进程共享结果根时同样由状态锁与持久化状态裁决，以公开查询结果与可见包数量
   验收。取消后的迟到执行器启动回调因终态检查被拒绝，原任务不再迁移、不产生结果包，
   也不影响后续任务受理执行。
+- `GET /api/v1/backtest-tasks` 只读筛选并分页返回历史任务摘要，不要求写开关或执行器，
+  不访问数据库或行情库，不触发恢复、发布或重新计算，也不写状态文件。支持 `status`
+  （`accepted` / `running` / `cancel_requested` / `publishing` / `succeeded` /
+  `failed` / `cancelled` / `interrupted`）、`strategy_id` 与 `instrument_key` 组合
+  筛选，条件取交集且先筛选后分页；`page` 从 1 起、`page_size` 取 1–100（默认 20），
+  非法或未知筛选值返回统一 `422 VALIDATION_ERROR` 字段级 `details` 且不回显本机路径。
+  结果按 `created_at` 降序、同一时刻按 `task_id` 升序稳定排列；空结果返回空 `items`
+  与 `pages = 0`，越界页保留总数并返回空 `items`。每条摘要包含 `task_id`、初次提交
+  `request_id`、`strategy_id`、`strategy_version`、`instrument_key`、`status`、
+  `stage`、`progress`、成功任务的 `run_id` 与 `created_at` / `started_at` /
+  `updated_at` / `finished_at`，可定位任务详情；失败 / 取消 / 中断等无结果任务即使
+  出现在任务列表也不进入结果列表，既有 CLI 结果包仍由原只读结果接口查询且不补造
+  任务记录。
 - `GET /api/v1/backtest-tasks/{task_id}` 只读返回任务标识、初次提交的 `request_id`、
   状态、阶段、规范化请求、进度、取消 / 恢复标记、运行标识、错误与时间戳（UTC）；
   未知标识返回 `404 BACKTEST_TASK_NOT_FOUND`，不把标识拼入文件路径，不要求写开关或
@@ -1222,19 +1238,6 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `GET /api/v1/backtests/compare` 按原结果接口核对条件：同一条件判定为 `comparable`；
   仅改变行情快照或交易规格时返回 `conditions_differ` 并列出具体差异字段，指标差值
   为 `not_comparable` 而非纯参数收益差异，且不新增实验冻结或验证记录。
-- `GET /api/v1/backtest-tasks` 只读筛选并分页返回历史任务摘要，不要求写开关或执行器，
-  不访问数据库或行情库，不触发恢复、发布或重新计算，也不写状态文件。支持 `status`
-  （`accepted` / `running` / `cancel_requested` / `publishing` / `succeeded` /
-  `failed` / `cancelled` / `interrupted`）、`strategy_id` 与 `instrument_key` 组合
-  筛选，条件取交集且先筛选后分页；`page` 从 1 起、`page_size` 取 1–100（默认 20），
-  非法或未知筛选值返回统一 `422 VALIDATION_ERROR` 字段级 `details` 且不回显本机路径。
-  结果按 `created_at` 降序、同一时刻按 `task_id` 升序稳定排列；空结果返回空 `items`
-  与 `pages = 0`，越界页保留总数并返回空 `items`。每条摘要包含 `task_id`、初次提交
-  `request_id`、`strategy_id`、`strategy_version`、`instrument_key`、`status`、
-  `stage`、`progress`、成功任务的 `run_id` 与 `created_at` / `started_at` /
-  `updated_at` / `finished_at`，可定位任务详情；失败 / 取消 / 中断等无结果任务即使
-  出现在任务列表也不进入结果列表，既有 CLI 结果包仍由原只读结果接口查询且不补造
-  任务记录。
 - 任务详情的 `progress` 按交易会话报告进度：`total_sessions` 在交易日历校验完成前
   为 `null`，日历确定后固定为本次运行的实际会话总数；`completed_sessions` 在受理时
   为 0，随后按已完成逐日快照单调推进，包含末个不调用策略的会话，并在阶段切换时与
@@ -1285,9 +1288,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   `failed`（`error.code = "BACKTEST_TASK_PUBLISH_FAILED"`、`error.details.reason =
   "PUBLISH_FAILED_NO_VISIBLE_PACKAGE"`、保留 `publishing` 阶段与 `run_id = null`）并释放名额，
   不覆盖旧结果包；若完整匹配结果包实际已发布则记 `succeeded`。结果根不可读、存在重复标识、
-  包损坏或摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true`
+  包损坏、目录与清单运行标识冲突或摘要 / 规格不符时保留 `publishing` 与发布意图，标记 `recovery_required = true`
   和脱敏原因（`error.code = "BACKTEST_TASK_PUBLISH_UNCONFIRMED"`），不暴露 `run_id`、不覆盖或
-  删除结果，并继续占用执行名额直到后续恢复核对；待结果恢复为唯一可信完整包后，重启或
+  删除结果。工作单元结束时释放执行锁，由待核对记录阻止新任务。存储恢复后，重启或
   下一次合法提交会重新核对并认回原包、补记 `succeeded` 解除阻塞（单纯 GET 与只读重放不
   触发修复）；待核对期间新提交返回
   `503 BACKTEST_TASK_RECOVERY_REQUIRED`（同键重放仍返回原任务），错误不泄露异常原文或

@@ -490,13 +490,10 @@ def verify_published_package(
     try:
         for directory in directories:
             payload = _read_manifest_identity(directory)
-            if payload is not None:
-                manifest_run_id = payload.get("run_id")
-                if isinstance(manifest_run_id, str) and manifest_run_id.strip():
-                    if manifest_run_id == intent.run_id:
-                        candidates.append(directory)
-                    continue
-            if _directory_name_matches_run_id(directory.name, intent.run_id):
+            # 目录名仍对应本次发布而清单身份改变，也必须进入摘要核对。
+            if (
+                payload is not None and payload.get("run_id") == intent.run_id
+            ) or _directory_name_matches_run_id(directory.name, intent.run_id):
                 candidates.append(directory)
     except OSError:
         return PublishVerification(
@@ -603,7 +600,6 @@ class BacktestTaskBackgroundExecutor:
         self._result_root = settings.backtest_result_root
         self._condition = threading.Condition()
         self._pending: deque[TaskExecutionHandle] = deque()
-        self._held_slots: dict[str, TaskExecutionSlot] = {}
         self._active_handle: TaskExecutionHandle | None = None
         self._thread: threading.Thread | None = None
         self._started = False
@@ -687,10 +683,6 @@ class BacktestTaskBackgroundExecutor:
         with self._condition:
             self._thread = None
             self._started = False
-            held_slots = list(self._held_slots.values())
-            self._held_slots.clear()
-        for slot in held_slots:
-            slot.release()
 
     def _cancel_unpublished_handle(self, handle: TaskExecutionHandle) -> None:
         """按状态取消一个本执行器持有、尚未进入发布的任务；幂等且不抛出。"""
@@ -706,7 +698,7 @@ class BacktestTaskBackgroundExecutor:
             )
             return
         if current.is_terminal:
-            handle.slot.release()
+            handle.release()
             return
         if current.status not in (TaskStatus.ACCEPTED, TaskStatus.RUNNING):
             return
@@ -724,11 +716,7 @@ class BacktestTaskBackgroundExecutor:
             )
             return
         if updated.is_terminal:
-            handle.slot.release()
-
-    def _hold_slot(self, task_id: str, slot: TaskExecutionSlot) -> None:
-        with self._condition:
-            self._held_slots[task_id] = slot
+            handle.release()
 
     def _run(self) -> None:
         while True:
@@ -750,7 +738,7 @@ class BacktestTaskBackgroundExecutor:
                     handle.record.task_id,
                     handle.record.request_id,
                 )
-                handle.slot.release()
+                handle.release()
                 # 工作单元异常退出释放名额后立即按恢复规则收尾遗留活动任务；
                 # 其他进程抢到名额时由对方核对，不覆盖其记录。
                 self._recover_abandoned_after_failure()
@@ -799,7 +787,7 @@ class BacktestTaskBackgroundExecutor:
         """尝试把仍为 running / publishing 的任务记为失败；返回是否已处于终态。"""
         try:
             current = service.get_task(task_id)
-        except Exception:  # noqa: BLE001 - 状态不可读时保留名额等待恢复
+        except Exception:  # noqa: BLE001 - 状态不可读时移交恢复
             return False
         if current.is_terminal:
             return True
@@ -810,7 +798,7 @@ class BacktestTaskBackgroundExecutor:
             if current.status is TaskStatus.PUBLISHING and allow_publishing:
                 service.mark_failed(task_id, error, publishing=True, slot=slot)
                 return True
-        except Exception:  # noqa: BLE001 - 状态落盘失败保留名额等待恢复
+        except Exception:  # noqa: BLE001 - 状态落盘失败移交恢复
             logger.warning(
                 "回测任务失败状态落盘失败 task_id=%s",
                 task_id,
@@ -837,53 +825,48 @@ class BacktestTaskBackgroundExecutor:
         task_id: str,
         *,
         slot: TaskExecutionSlot | None = None,
-    ) -> bool:
-        """把已受理取消的任务收尾为 ``cancelled`` 并释放名额；返回是否可释放名额。"""
+    ) -> None:
+        """把已受理取消的任务收尾为 ``cancelled`` 并释放名额。"""
         try:
             current = service.get_task(task_id)
-        except Exception:  # noqa: BLE001 - 状态不可读时保留名额等待恢复
-            return False
+        except Exception:  # noqa: BLE001 - 状态不可读时移交恢复
+            return
         if current.is_terminal:
-            return True
+            return
         if current.status is not TaskStatus.CANCEL_REQUESTED:
-            return False
+            return
         try:
             service.mark_cancelled(task_id, slot=slot)
-            return True
-        except Exception:  # noqa: BLE001 - 状态落盘失败保留名额等待恢复
+        except Exception:  # noqa: BLE001 - 状态落盘失败移交恢复
             logger.warning(
                 "回测任务取消状态落盘失败 task_id=%s",
                 task_id,
             )
-            return False
 
     def _mark_unconfirmed_safely(
         self,
         service: BacktestTaskService,
         task_id: str,
         error: BacktestTaskError,
-    ) -> bool:
-        """标记发布待核对；若任务已意外处于终态则返回真以释放名额。"""
+    ) -> None:
+        """标记发布待核对。"""
         try:
             current = service.get_task(task_id)
-        except Exception:  # noqa: BLE001 - 状态不可读时保留名额等待恢复
-            return False
+        except Exception:  # noqa: BLE001 - 状态不可读时移交恢复
+            return
         if current.is_terminal:
-            return True
+            return
         try:
             service.mark_publish_unconfirmed(task_id, error)
-        except Exception:  # noqa: BLE001 - 保留发布意图与名额等待恢复
+        except Exception:  # noqa: BLE001 - 保留发布意图等待恢复
             logger.warning(
                 "回测任务待核对状态落盘失败 task_id=%s",
                 task_id,
             )
-            return False
-        return False
 
     def _process(self, handle: TaskExecutionHandle) -> None:
         task_id = handle.record.task_id
         service = BacktestTaskService(handle.store)
-        slot_can_release = True
         try:
             try:
                 started = service.start_task(task_id)
@@ -893,11 +876,6 @@ class BacktestTaskBackgroundExecutor:
                     task_id,
                     handle.record.request_id,
                 )
-                try:
-                    current = service.get_task(task_id)
-                    slot_can_release = current.is_terminal
-                except Exception:  # noqa: BLE001
-                    slot_can_release = False
                 return
 
             def ensure_not_cancelled() -> None:
@@ -1003,7 +981,7 @@ class BacktestTaskBackgroundExecutor:
                     task_id,
                     handle.record.request_id,
                 )
-                slot_can_release = self._mark_cancelled_safely(
+                self._mark_cancelled_safely(
                     service,
                     task_id,
                     slot=handle.slot,
@@ -1018,7 +996,7 @@ class BacktestTaskBackgroundExecutor:
                         handle.record.request_id,
                         type(exc).__name__,
                     )
-                    slot_can_release = self._mark_cancelled_safely(
+                    self._mark_cancelled_safely(
                         service,
                         task_id,
                         slot=handle.slot,
@@ -1030,17 +1008,17 @@ class BacktestTaskBackgroundExecutor:
                     handle.record.request_id,
                     type(exc).__name__,
                 )
-                slot_can_release = self._mark_failed_safely(
+                finalized = self._mark_failed_safely(
                     service,
                     task_id,
                     _execution_error_from_exception(exc, handle.record.request),
                     allow_publishing=True,
                     slot=handle.slot,
                 )
-                if not slot_can_release:
+                if not finalized:
                     # 失败迁移与取消受理竞争时，取消先落盘会让 mark_failed 被拒绝；
                     # 此时按已受理取消收尾并释放名额，避免任务停在 cancel_requested。
-                    slot_can_release = self._mark_cancelled_safely(
+                    self._mark_cancelled_safely(
                         service,
                         task_id,
                         slot=handle.slot,
@@ -1072,14 +1050,13 @@ class BacktestTaskBackgroundExecutor:
                         intent.run_id,
                         slot=handle.slot,
                     )
-                    slot_can_release = True
                 except TaskTransitionError:
                     logger.error(
                         "回测任务成功状态落盘失败 task_id=%s request_id=%s",
                         task_id,
                         handle.record.request_id,
                     )
-                    slot_can_release = self._mark_unconfirmed_safely(
+                    self._mark_unconfirmed_safely(
                         service,
                         task_id,
                         _publish_unconfirmed_error("成功状态写入失败"),
@@ -1087,7 +1064,7 @@ class BacktestTaskBackgroundExecutor:
                 return
 
             if verification.status is PublishVerificationStatus.NOT_FOUND:
-                slot_can_release = self._mark_failed_safely(
+                self._mark_failed_safely(
                     service,
                     task_id,
                     _publish_failed_error(),
@@ -1096,13 +1073,11 @@ class BacktestTaskBackgroundExecutor:
                 )
                 return
 
-            slot_can_release = self._mark_unconfirmed_safely(
+            self._mark_unconfirmed_safely(
                 service,
                 task_id,
                 _publish_unconfirmed_error(verification.reason),
             )
         finally:
-            if slot_can_release:
-                handle.slot.release()
-            else:
-                self._hold_slot(task_id, handle.slot)
+            # 保留持久化的 publishing 意图，但不让已结束的线程伪装成存活执行者。
+            handle.release()

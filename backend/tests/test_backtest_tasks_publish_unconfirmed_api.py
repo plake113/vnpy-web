@@ -360,7 +360,7 @@ def _apply_evidence_fault(
     result_root: Path,
     package_dir: Path,
 ) -> dict[str, bytes]:
-    """构造四类证据不足场景；返回需要还原的文件原始字节。"""
+    """构造证据不足场景；返回需要还原的文件原始字节。"""
     if scenario == "duplicate_run_id":
         shutil.copytree(
             package_dir,
@@ -372,6 +372,13 @@ def _apply_evidence_fault(
         original = daily_path.read_bytes()
         daily_path.write_bytes(b"{not-valid-json\n")
         return {"daily.jsonl": original}
+    if scenario == "identity_conflict":
+        manifest_path = package_dir / "manifest.json"
+        original = manifest_path.read_bytes()
+        data = json.loads(original)
+        data["run_id"] = "different-id"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        return {"manifest.json": original}
     if scenario == "digest_mismatch":
         manifest_path = package_dir / "manifest.json"
         original = manifest_path.read_bytes()
@@ -393,7 +400,9 @@ def _restore_evidence_fault(
         return
     for filename, content in originals.items():
         (package_dir / filename).write_bytes(content)
-    if scenario not in ("storage_unreadable", "corrupt_package", "digest_mismatch"):
+    if scenario not in (
+        "storage_unreadable", "corrupt_package", "digest_mismatch", "identity_conflict",
+    ):
         raise AssertionError(f"未知场景：{scenario!r}")
 
 
@@ -463,6 +472,7 @@ def _assert_succeeded_view(
         ("duplicate_run_id", "restart", False),
         ("corrupt_package", "next_submit", False),
         ("digest_mismatch", "restart", False),
+        ("identity_conflict", "next_submit", False),
         ("storage_unreadable", "next_submit", True),
     ],
 )

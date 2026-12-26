@@ -234,6 +234,11 @@ class TaskExecutionHandle:
     store: BacktestTaskStore
     slot: TaskExecutionSlot
 
+    def release(self) -> None:
+        """工作单元结束后移交恢复，待核对状态仍由受理服务把关。"""
+        _take_task_slot(self.record.task_id)
+        _release_slot_safely(self.slot, self.record.task_id)
+
 
 type TaskExecutor = Callable[[TaskExecutionHandle], None]
 
@@ -515,7 +520,7 @@ class BacktestTaskService:
                 _validate_source_task(request_payload, state)
                 _validate_source_run(self._store.root, request_payload)
 
-                slot = self._store.try_acquire_execution_slot()
+                slot = self._store.try_acquire_execution_slot(state)
                 if slot is None:
                     # 原执行者或其他进程仍持有执行名额：不接管活动任务，
                     # 只读按当前状态返回忙时冲突或发布待核对，不写状态。
@@ -651,8 +656,7 @@ class BacktestTaskService:
         except OSError as exc:
             raise _storage_error() from exc
         try:
-            with self._store.state_lock():
-                state = self._store.load_state_locked()
+            state = self._store.load_state()
         except TaskStoreError as exc:
             raise _storage_error() from exc
         existing = state.find_submission(idempotency_key)
@@ -779,12 +783,19 @@ class BacktestTaskService:
         active_task_id: str | None = None
         recovered: BacktestTaskState | None = None
         try:
+            # 首次启动且尚未建立状态时，不为一次空核对初始化锁文件。
+            try:
+                self._store.state_path.lstat()
+            except FileNotFoundError:
+                return None
             with self._store.state_lock():
-                slot = self._store.try_acquire_execution_slot()
+                state = self._store.load_state_locked()
+                if state.active_task_id is None:
+                    return None
+                slot = self._store.try_acquire_execution_slot(state)
                 if slot is None:
                     return None
                 try:
-                    state = self._store.load_state_locked()
                     active_task_id = state.active_task_id
                     updated = self._recovered_state_locked(state)
                     if updated is not state:
@@ -844,6 +855,7 @@ class BacktestTaskService:
                 else:
                     updated = current
         except (OSError, ValueError, TaskStoreError) as exc:
+            _release_slot_safely(_take_task_slot(task_id), task_id)
             logger.warning(
                 "回测任务停服取消状态落盘失败 task_id=%s request_id=%s error_type=%s",
                 task_id,
@@ -903,6 +915,7 @@ class BacktestTaskService:
                 else:
                     updated = current
         except (OSError, ValueError, TaskStoreError) as exc:
+            _release_slot_safely(_take_task_slot(task_id), task_id)
             logger.warning(
                 "回测任务启动失败状态落盘失败 task_id=%s request_id=%s error_type=%s",
                 task_id,

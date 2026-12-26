@@ -106,6 +106,10 @@ def _normalized(prepared: PreparedBacktestTaskSubmission) -> dict[str, Any]:
     )
 
 
+# 稳定锁属于结果根基础设施；失败时只能留下这两个锁文件。
+_LOCKS = [".backtest-tasks.execution.0.lock", ".backtest-tasks.state.lock"]
+
+
 def _snapshot(root: Path) -> list[tuple[str, bytes | None]]:
     if not root.exists():
         return []
@@ -292,7 +296,7 @@ def test_write_failure_does_not_confirm_acceptance_and_releases_slot(
     assert str(root) not in error.message
     assert calls == []
     assert not (root / TASK_STATE_FILENAME).exists()
-    assert _snapshot(root) == []
+    assert [name for name, _ in _snapshot(root)] == _LOCKS
 
     accepted = service.submit(prepared)
     assert accepted.created is True
@@ -323,7 +327,7 @@ def test_atomic_replace_failure_cleans_temp_file_and_preserves_absent_state(
             service.submit(prepared)
 
     assert exc_info.value.code == BACKTEST_TASK_STORAGE_UNAVAILABLE
-    assert _snapshot(root) == []
+    assert [name for name, _ in _snapshot(root)] == _LOCKS
     assert not (root / TASK_STATE_FILENAME).exists()
     accepted = service.submit(prepared)
     assert accepted.created is True
@@ -357,7 +361,7 @@ def test_executor_startup_failure_marks_failed_and_frees_slot(
     assert "do-not-leak" not in failed.error.message
     assert str(root) not in failed.error.message
     assert dict(failed.request) == _normalized(prepared)
-    assert sorted(path.name for path in root.iterdir()) == [TASK_STATE_FILENAME]
+    assert sorted(path.name for path in root.iterdir()) == sorted([*_LOCKS, TASK_STATE_FILENAME])
 
     fresh_store = BacktestTaskStore(root)
     state = fresh_store.load_state()
@@ -550,9 +554,9 @@ async def test_http_submit_and_query_with_controlled_executor(
         listing_body = listing.json()
         assert listing_body["items"] == []
         assert listing_body["total"] == 0
-        assert sorted(path.name for path in root.iterdir()) == [
-            TASK_STATE_FILENAME
-        ]
+        assert sorted(path.name for path in root.iterdir()) == sorted(
+            [*_LOCKS, TASK_STATE_FILENAME]
+        )
 
         captured[0].slot.release()
 
@@ -648,7 +652,7 @@ async def test_http_write_failure_does_not_confirm_acceptance_or_consume_key(
         assert error["code"] == BACKTEST_TASK_STORAGE_UNAVAILABLE
         assert str(root) not in json.dumps(error, ensure_ascii=False)
         assert captured == []
-        assert _snapshot(root) == []
+        assert [name for name, _ in _snapshot(root)] == _LOCKS
 
         retry = await client.post(
             SUBMIT_URL,

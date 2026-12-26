@@ -519,6 +519,15 @@ def _state_variants(
         ),
     ]
 
+    for field, bad_value in (("strategy_id", None), ("min_trade_unit", True)):
+        invalid = copy.deepcopy(payload)
+        request = invalid["tasks"][old_task_id]["request"]
+        if bad_value is None:
+            del request[field]
+        else:
+            request[field] = bad_value
+        variants.append((f"invalid_request_{field}", dump(invalid)))
+
     unknown_version = copy.deepcopy(payload)
     unknown_version["schema_version"] = 999
     variants.append(("unknown_schema_version", dump(unknown_version)))
@@ -920,7 +929,7 @@ def test_forced_exit_at_state_boundaries_recovers_complete_version(
         assert set(final_state.submissions) == {BASELINE_KEY, NEW_KEY}
 
 
-def test_save_state_refuses_non_regular_state_paths(tmp_path: Path) -> None:
+def test_save_state_refuses_symlink(tmp_path: Path) -> None:
     root = tmp_path / "results"
     root.mkdir()
     state_path = root / TASK_STATE_FILENAME
@@ -928,13 +937,24 @@ def test_save_state_refuses_non_regular_state_paths(tmp_path: Path) -> None:
     outside = tmp_path / "outside-state.json"
     outside.write_bytes(b"outside-content")
 
-    state_path.symlink_to(outside)
+    try:
+        state_path.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("当前 Windows 用户缺少创建文件符号链接的权限")
+        raise
     with pytest.raises(TaskStoreError):
         store.save_state(BacktestTaskState())
     assert outside.read_bytes() == b"outside-content"
     assert state_path.is_symlink()
     state_path.unlink()
 
+
+def test_save_state_refuses_non_regular_state_paths(tmp_path: Path) -> None:
+    root = tmp_path / "results"
+    root.mkdir()
+    store = BacktestTaskStore(root)
+    state_path = store.state_path
     state_path.mkdir()
     marker = state_path / "marker.bin"
     marker.write_bytes(b"marker")
@@ -943,4 +963,6 @@ def test_save_state_refuses_non_regular_state_paths(tmp_path: Path) -> None:
     assert marker.read_bytes() == b"marker"
     assert sorted(path.name for path in state_path.iterdir()) == ["marker.bin"]
     assert list(root.glob(f"{TASK_STATE_TEMP_PREFIX}*.tmp")) == []
-    assert sorted(path.name for path in root.iterdir()) == [TASK_STATE_FILENAME]
+    assert sorted(path.name for path in root.iterdir()) == [
+        TASK_STATE_FILENAME, ".backtest-tasks.state.lock"
+    ]
