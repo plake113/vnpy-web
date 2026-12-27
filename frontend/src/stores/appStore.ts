@@ -27,7 +27,7 @@ export const useAppStore = create<AppState>((set) => ({
   toasts: [],
   setApiStatus: (apiStatus) => set({ apiStatus }),
   pushToast: (message, tone = 'info') =>
-    set((state) => ({
+    set((state) => state.toasts.some(t => t.message === message && t.tone === tone) ? state : ({
       toasts: [...state.toasts, { id: `toast-${++toastSeq}`, message, tone }],
     })),
   dismissToast: (id) =>

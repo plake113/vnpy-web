@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { toApiError, type ApiError } from '@/utils/errors'
 
 type Result<T> = { data: T; error?: never } | { data?: never; error: ApiError }
@@ -23,6 +23,7 @@ export function useBacktestQuery<T>(
     return () => controller.abort()
   }, [read, key, attempt])
 
-  const current = result?.key === key && result.attempt === attempt ? result.value : undefined
-  return { data: current?.data, error: current?.error, retry: () => setAttempt(n => n + 1) }
+  const current = result?.key === key && (result.value.data || result.attempt === attempt) ? result.value : undefined
+  const retry = useCallback(() => setAttempt(n => n + 1), [])
+  return { data: current?.data, error: current?.error, retry }
 }

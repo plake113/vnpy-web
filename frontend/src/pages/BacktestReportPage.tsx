@@ -2,6 +2,10 @@ import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 
 import { getReport } from '@/api/backtests'
 import { Facts, QueryState, ReturnLink } from '@/components/BacktestShared'
+import { OpenConfig, CopyButton } from '@/components/ResearchActions'
+import { ReportEquity, RunLedger } from '@/components/RunLedger'
+import { fromReport } from '@/utils/configuration'
+import { formatPercent } from '@/utils/ledger'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Report } from '@/types/backtest'
 import { sessionDate, timestamp } from '@/utils/backtests'
@@ -19,13 +23,6 @@ const metrics = [
   ['trade_count', '平仓交易数', 'count'],
 ] as const
 
-// 只移动规范十进制字符串的小数点，极小的非零收益也不会显示成零。
-function percentage(raw: string) {
-  const [whole, fraction = ''] = raw.replace(/^-/, '').split('.')
-  const integer = (whole + fraction.padEnd(2, '0').slice(0, 2)).replace(/^0+(?=\d)/, '')
-  return (raw.startsWith('-') ? '-' : '') + integer + '.' + fraction.slice(2).padEnd(2, '0') + '%'
-}
-
 function Overview({ report }: { report: Report }) {
   const { values, unavailable, metric_units, short_sample } = report.metrics
   return (
@@ -40,7 +37,7 @@ function Overview({ report }: { report: Report }) {
           return (
             <div key={key}>
               <dt>{label}</dt>
-              <dd>{!recorded ? '—' : !hasUnit ? value : percent ? percentage(String(value))
+              <dd>{!recorded ? '—' : !hasUnit ? value : percent ? formatPercent(String(value))
                 : unit === 'count' ? value + ' 笔' : value}</dd>
               {(!recorded || !hasUnit) && <small>{reason}</small>}
             </div>
@@ -49,6 +46,7 @@ function Overview({ report }: { report: Report }) {
       </dl>
       {short_sample?.is_short_sample && <p className="bt-notice">短样本 · {short_sample.reason}</p>}
       {!short_sample && <p className="bt-notice">未记录短样本标记。</p>}
+      <ReportEquity id={report.run_id} />
       <h2>运行摘要</h2>
       <Facts rows={[
         ['运行创建时间（北京）', timestamp(report.created_at)],
@@ -56,7 +54,7 @@ function Overview({ report }: { report: Report }) {
         ['初始资金', report.initial_capital], ['币种', report.currency],
         ['结果包版本', 'v' + report.schema_version], ['指标公式版本', report.formula_version],
       ]} />
-      <p className="bt-muted">指标取自已发布结果包。权益曲线和回撤明细尚未接入。</p>
+      <p className="bt-muted">总收益率与最大资产回撤率按盯市净值统计。胜率、盈亏比和平仓交易数仅使用已平仓交易。指标取自已发布结果包。</p>
     </>
   )
 }
@@ -69,15 +67,20 @@ function Configuration({ report }: { report: Report }) {
     <>
       <h2>策略与账户</h2>
       <Facts rows={[
+        ['申请区间', report.requested_date_range.start_date + ' 至 ' + report.requested_date_range.end_date],
+        ['实际区间', sessionDate(report.actual_sessions.first_session) + ' 至 ' + sessionDate(report.actual_sessions.last_session)],
+        ['直接复跑来源', '结果包未记录'],
         ['策略标识', strategy.id], ['版本', strategy.version], ['生效参数', params],
         ['回看窗口', report.lookback_bars], ['初始资金', report.initial_capital], ['币种', report.currency],
         ['年化无风险利率（小数）', report.risk_free_rate_annual],
         ['引擎', report.engine.id + ' · ' + report.engine.version],
       ]} />
-      <h2>交易规格与行情</h2>
+      <h2>实际交易规格与行情</h2>
+      <p className="bt-muted">结果包记录实际生效值，原提交请求请在对应任务详情中核对。</p>
       <Facts rows={[
         ['最小交易单位', spec?.min_trade_unit], ['最小价格变动', spec?.price_tick],
         ['每单位费用', spec?.fee_per_unit], ['每单位滑点', spec?.slippage],
+        ['规格来源', spec?.sources && Object.entries(spec.sources).map(([key, value]) => key + ' · ' + (value ?? '未记录')).join('，')],
         ['行情来源', attribution.sources?.join('、') || attribution.unavailable_reason],
         ['行情快照', market_data?.snapshot_id],
       ]} />
@@ -94,7 +97,17 @@ export function ReportContent({ report }: { report: Report }) {
   return (
     <>
       <header className="bt-sticky">
-        <ReturnLink />
+        <div className="bt-heading">
+          <ReturnLink />
+          <div className="bt-actions">
+            <CopyButton text={() => report.run_id} label="复制运行标识" />
+            <OpenConfig origin="报告复跑" values={fromReport(report)}
+              note={report.strategy.parameters == null || report.unrecorded_fields.length
+                ? '历史包有未记录项，请核对并显式补齐。' : '沿用已记录的实际规格，价格变动以显式值带入。'}>
+              修改并复跑
+            </OpenConfig>
+          </div>
+        </div>
         <div className="bt-heading">
           <h1>{strategy.id} <span>版本 {strategy.version}</span></h1>
           <code>运行 {report.run_id}</code>
@@ -102,13 +115,13 @@ export function ReportContent({ report }: { report: Report }) {
         <p>{report.instrument_key}　日线　实际会话 {sessionDate(sessions.first_session)} 至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日</p>
         <nav className="bt-tabs" aria-label="报告分析">
           {Object.entries(sections).map(([key, label]) =>
-            <Link key={key} to={'?section=' + key} state={state} replace
+            <Link key={key} to={'?' + new URLSearchParams({ ...Object.fromEntries(params), section: key })} state={state} replace
               aria-current={section === key ? 'location' : undefined}>{label}</Link>)}
         </nav>
       </header>
       <section className="bt-section">
         {section === 'configuration' ? <Configuration report={report} />
-          : section === 'trades' ? <p>交易复盘尚未接入每日账户、持仓、执行事件和平仓交易明细。</p>
+          : section === 'trades' ? <RunLedger id={report.run_id} />
           : section === 'performance' ? <p>月度收益与分项绩效分析尚未接入。核心指标可在总览查看。</p>
           : <Overview report={report} />}
       </section>

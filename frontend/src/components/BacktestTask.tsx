@@ -4,6 +4,8 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { getTask } from '@/api/backtests'
 import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
+import { OpenConfig, PendingSubmission } from '@/components/ResearchActions'
+import { fromTask } from '@/utils/configuration'
 import type { TaskDetail, TaskSummary } from '@/types/backtest'
 import { requestNumber, stageText, statusLabels, taskReportPath, timestamp } from '@/utils/backtests'
 
@@ -60,6 +62,8 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
         <TaskStatus task={task} />
       </div>
       <p>{stageText(task)}</p>
+      {['succeeded', 'failed', 'cancelled', 'interrupted'].includes(task.status) && !task.recovery_required &&
+        <OpenConfig origin="任务复跑" values={fromTask(task)}>修改并复跑</OpenConfig>}
       {task.recovery_required && <p role="alert">发布待核对，请等待服务端确认结果。</p>}
       {task.error && (
         <div className="bt-notice">
@@ -89,6 +93,12 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
 export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const { data, ...state } = useBacktestQuery(getTask, id)
+  const retry = state.retry
+  useEffect(() => {
+    if (!data || data.task.finished_at || data.task.recovery_required) return
+    const timer = window.setTimeout(retry, 1500)
+    return () => window.clearTimeout(timer)
+  }, [data, retry])
   useEffect(() => {
     const element = dialog.current!
     element.showModal()
@@ -105,6 +115,7 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
         </div>
       </div>
       <p>任务标识 <code>{id}</code></p>
+      <PendingSubmission />
       {data ? <TaskContent {...data} /> : <QueryState name="任务详情" {...state} />}
     </dialog>
   )

@@ -52,6 +52,8 @@ for (const [path, name] of pages) {
       if (path === '/backtests') {
         assert.match(html, /aria-current="location"[^>]*>回测报告<.*?>任务记录<.*?>本机草稿</)
         assert.match(html, /正在读取回测报告列表/)
+      } else if (path === '/strategies') {
+        assert.match(html, /正在读取策略目录/)
       } else {
         assert.match(html, /尚未接入/)
       }

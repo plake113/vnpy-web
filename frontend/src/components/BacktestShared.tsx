@@ -37,12 +37,15 @@ export function QueryState({ name, error, retry }: {
   name: string; error?: ApiError; retry: () => void
 }) {
   if (!error) return <div className="bt-empty" role="status">正在读取{name}…</div>
+  const page = error.code === 'INCOMPLETE_PAGE'
+    ? error.details as { page: number; loaded: number; total?: number } : undefined
   const fallback = error.status === 422 ? '查询条件有误，请检查后重试。'
     : error.status ? '服务暂时无法完成查询。' : '无法连接到服务，请检查网络或后端状态。'
   return (
     <section className="bt-empty" role="alert">
       <h2>{name}查询失败</h2>
-      <p>{errors[error.code] ?? fallback}</p>
+      <p>{page ? '第 ' + page.page + ' 页未读取完整，已取得 ' + page.loaded + ' / ' + (page.total ?? '未知') + ' 条，已暂停展示。'
+        : errors[error.code] ?? fallback}</p>
       <p>{error.code} · 本次查询请求编号 {requestNumber(error.requestId)}</p>
       <div className="bt-actions">
         <button className="bt-button" onClick={retry}>重试</button>
@@ -54,6 +57,10 @@ export function QueryState({ name, error, retry }: {
 
 export function ReturnLink() {
   const { state } = useLocation()
+  if (typeof state?.comparison === 'string') return (
+    <Link className="bt-link" to={{ pathname: '/backtests/compare', search: state.comparison }}
+      state={{ listSearch: state.listSearch }}>← 返回对比</Link>
+  )
   const search = typeof state?.listSearch === 'string' ? state.listSearch : ''
   const params = new URLSearchParams(search)
   return <Link className="bt-link" to={{ pathname: '/backtests', search }}>

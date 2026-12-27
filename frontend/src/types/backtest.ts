@@ -104,4 +104,49 @@ export interface Comparison {
   candidate: ComparisonSide
   status: 'comparable' | 'conditions_differ' | 'insufficient_information'
   reasons: string[]
+  conditions: Condition[]
+  strategy: {
+    strategy_id: Condition
+    strategy_version: Condition
+    parameters: Condition
+    single_parameter_control: boolean
+    parameter_changes: { name: string; a_value: unknown; b_value: unknown; status: string }[]
+  }
+  metrics: {
+    items: {
+      metric: string; label: string; a: MetricSide; b: MetricSide
+      difference: number | string | null; difference_unit: string
+      difference_status: string; difference_reason: string | null
+    }[]
+    base_short_sample: { is_short_sample: boolean | null }
+    candidate_short_sample: { is_short_sample: boolean | null }
+  }
+  executions: {
+    status: string
+    first_difference: {
+      session_ts: string; difference_kind: 'a_missing' | 'b_missing' | 'field_change'
+      a_event: Execution | null; b_event: Execution | null
+      field_differences: { field: string; label: string; a_value: unknown; b_value: unknown }[]
+    } | null
+  }
+}
+
+interface Condition {
+  field: string; label: string; a_value: unknown; b_value: unknown
+  status: 'same' | 'different' | 'missing'; reason: string | null
+}
+
+interface MetricSide { value: number | string | null; status: string; reason: string | null }
+
+export type LedgerRow = Record<string, string | number | null>
+export interface Daily extends LedgerRow {
+  as_of: string; nav: string; realized_equity: string; initial_capital: string
+  nav_drawdown_pct: string | null; realized_equity_drawdown_pct: string | null
+  daily_pnl: string; unrealized_pnl: string; position_qty: number
+}
+export interface Execution extends LedgerRow {
+  seq: number; session_ts: string; kind: string; lot_id: number | null; qty: number | null; price: string | null
+}
+export interface Trade extends LedgerRow {
+  lot_id: number; exit_time: string; exit_price: string; qty: number
 }

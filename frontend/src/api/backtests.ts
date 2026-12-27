@@ -1,5 +1,6 @@
 import type { Page } from '@/types/api'
-import type { Comparison, Report, ReportSummary, TaskDetail, TaskSummary } from '@/types/backtest'
+import type { Comparison, Daily, Execution, LedgerRow, Report, ReportSummary, TaskDetail, TaskSummary, Trade } from '@/types/backtest'
+import { readPages } from './workflow'
 import { ApiError } from '@/utils/errors'
 import { http } from './client'
 
@@ -52,3 +53,13 @@ export async function getComparison(query: string, signal: AbortSignal) {
     && data?.candidate?.run_id === params.get('candidate_run_id'))
   return data
 }
+
+function ledger<T>(name: string) {
+  return (runId: string, signal: AbortSignal) =>
+    readPages<T>('/backtests/' + pathId(runId) + '/' + name, signal)
+}
+
+export const getDaily = ledger<Daily>('daily')
+export const getPositions = ledger<LedgerRow>('positions')
+export const getExecutions = ledger<Execution>('executions')
+export const getTrades = ledger<Trade>('trades')

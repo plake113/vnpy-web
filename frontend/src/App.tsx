@@ -3,10 +3,14 @@ import { createPortal } from 'react-dom'
 import { useLocation } from 'react-router-dom'
 
 import Sidebar from '@/components/Sidebar'
+import ConfigDrawer from '@/components/ConfigDrawer'
+import { CopyButton, ResearchStatus } from '@/components/ResearchActions'
+import { useWorkflow } from '@/stores/workflowStore'
 import ResearchRoutes from '@/routes'
 import { useAppStore } from '@/stores/appStore'
 import '@/styles/workspace.css'
 import '@/styles/backtests.css'
+import '@/styles/research.css'
 
 const beijingTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -48,17 +52,28 @@ function ToastRegion() {
   if (!toast) return null
   // 原生模态框以外的内容不可交互，提示也要进入当前打开的对话框。
   return createPortal(
-    <div className="workspace-toast" role="status">{toast.message}</div>,
-    document.querySelector('dialog[open]') ?? document.body,
+    <div className="workspace-toast" role="status">
+      {toast.message}
+      <button aria-label="关闭提示" onClick={() => dismiss(toast.id)}>×</button>
+    </div>,
+    Array.from(document.querySelectorAll('dialog[open]')).at(-1) ?? document.body,
   )
 }
 
 export default function App() {
   const { pathname } = useLocation()
+  const editor = useWorkflow(s => s.editor)
+  const sync = useWorkflow(s => s.sync)
+  useEffect(() => {
+    sync()
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [sync])
   return (
     <div className="workspace">
       <Sidebar />
       <ToastRegion />
+      {editor && <ConfigDrawer key={editor.id} editor={editor} />}
       <div className="workspace-body">
         <header className="workspace-bar">
           <span>
@@ -67,10 +82,14 @@ export default function App() {
             </svg>
             量化研究工作区
           </span>
-          <WorkspaceClock />
+          <div className="bt-actions">
+            <CopyButton label="复制地址" text={() => window.location.href} />
+            <WorkspaceClock />
+          </div>
         </header>
         <main key={pathname}>
           <div className="workspace-content">
+            <ResearchStatus />
             <ResearchRoutes />
           </div>
         </main>

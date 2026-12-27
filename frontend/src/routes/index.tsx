@@ -4,6 +4,7 @@ import BacktestComparePage from '@/pages/BacktestComparePage'
 import BacktestReportPage from '@/pages/BacktestReportPage'
 import BacktestsPage from '@/pages/BacktestsPage'
 import ResearchPage from '@/pages/ResearchPage'
+import StrategiesPage from '@/pages/StrategiesPage'
 import WorkbenchPage from '@/pages/WorkbenchPage'
 import { backtestRoutes, sections } from './navigation'
 
@@ -14,7 +15,8 @@ export default function ResearchRoutes() {
       {sections.map(({ pages }) =>
         pages.map((page) => (
           <Route key={page.path} path={page.path} element={
-            page.path === '/backtests' ? <BacktestsPage /> : <ResearchPage page={page} />
+            page.path === '/backtests' ? <BacktestsPage />
+              : page.path === '/strategies' ? <StrategiesPage /> : <ResearchPage page={page} />
           } />
         )),
       )}

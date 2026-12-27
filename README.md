@@ -44,7 +44,7 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 不写数据库，任务调度尚未交付）；
 行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
 批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；
-前端 [newone 工作台](#前端) 已提供五个研究页面的导航和只读回测中心；
+前端 [newone 工作台](#前端) 支持日线回测配置、预检、明确提交、复跑与对比复盘。
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
 [归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
@@ -139,7 +139,7 @@ P1 只读结果 API 与 P2 样本外验证验收见
   数据库引擎 / 会话、行情读取资源与执行名额，重新启动可读回原终态并提交下一次任务；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TypeScript + React Router 实现工作台、分组导航与独立页面地址。
-  回测中心通过统一 axios 客户端查询报告、任务及有序对比，草稿只保存在本机浏览器；
+  回测中心通过统一 axios 客户端进行预检、提交、任务跟踪与报告查询，草稿只保存在本机浏览器。
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
 
 ## 目录结构
@@ -192,14 +192,14 @@ vnpy/                            # 仓库根目录
     └── src/
         ├── main.tsx / App.tsx   # 浏览器路由与工作区外壳
         ├── routes/              # 路由注册与导航清单
-        ├── components/          # 侧栏、设置入口、模块图标、任务详情与本机草稿
-        ├── pages/               # 工作台、研究页面、回测中心、独立报告与对比
-        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts
-        ├── hooks/               # useApiHealth.ts、useBacktestQuery.ts
-        ├── stores/              # appStore（toast / 连接状态）、preferencesStore、index.ts
-        ├── types/               # api.ts（Page / ApiErrorPayload）、backtest.ts
-        ├── utils/               # errors.ts（ApiError）、backtests.ts
-        ├── styles/              # tokens.css、base.css、workspace.css、backtests.css
+        ├── components/          # 侧栏、设置、配置抽屉、任务详情、草稿、权益图与账本
+        ├── pages/               # 工作台、区间检查、策略目录、回测中心、独立报告与对比
+        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts
+        ├── hooks/               # useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts
+        ├── stores/              # appStore、preferencesStore、workflowStore
+        ├── types/               # api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts
+        ├── utils/               # errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts
+        ├── styles/              # tokens.css、base.css、workspace.css、backtests.css、research.css
         └── vite-env.d.ts
 ```
 
@@ -253,21 +253,36 @@ npm run dev
 **回测中心（[信息架构与研究对象 · #150](https://github.com/plake113/vnpy-web/issues/150)）**
 
 查询历史时启动后端，将 `BACKTEST_RESULT_ROOT` 指向已发布结果包的上级目录。可保持
-`BACKTEST_TASKS_ENABLED=false`。浏览器只发起查询，任务与报告可以分别访问。
+`BACKTEST_TASKS_ENABLED=false`。任务与报告可以分别访问，策略目录和配置预检在只读模式下也可使用。
 
 | 入口 | 用法 |
 | --- | --- |
 | `/backtests` | 默认按创建时间倒序展示回测报告，每页 10 条。可按策略标识、版本、标的和创建日期组合筛选。日期按北京时间含首尾两天，与申请区间和实际交易会话分开。 |
 | `/backtests?tab=tasks` | 按状态、策略和标的筛选任务。点“详情”按 `task_id` 查看原请求、阶段、进度、时间与失败原因。初次提交请求编号和当前查询编号分开显示。 |
-| `/backtests?tab=drafts` | 将名称、策略标识、版本和标的保存在当前浏览器并重新编辑。草稿不生成任务或报告。完整配置编辑、恢复副本和删除尚未接入。 |
-| `/backtests/reports/<run_id>` | 按运行标识独立查看总览、实际配置和旧包缺失说明。绩效分析与交易复盘页签标注待接入范围。 |
-| `/backtests/compare?base_run_id=…&candidate_run_id=…` | 在报告列表按顺序勾选两份报告，查看 A、B 身份和服务端可比性结论。刷新保留顺序，浏览器返回恢复筛选、页码及选择。 |
+| `/backtests?tab=drafts` | 保存、重新编辑或删除当前浏览器的完整或部分配置。草稿与未保存编辑的恢复副本分开存放，不生成任务或报告。 |
+| `/backtests/reports/<run_id>` | 查看六项核心指标、短样本提示、实际配置和旧包缺失说明。锁定权益图日期后查看当日账户、持仓、执行事件及平仓交易。分项绩效分析尚未接入。 |
+| `/backtests/compare?base_run_id=…&candidate_run_id=…` | 按勾选顺序核对 A、B 的条件与参数，可交换两侧。查看服务端给出的差值、按实际日期对齐的曲线和首次执行差异，点击已有事件定位到账本后可返回对比。 |
 
 只有状态为 `succeeded` 且返回 `run_id` 的任务提供报告链接。结果包被移走、损坏或版本不支持时，
 可返回原任务查看当时的成功记录。命令行报告不需要任务记录。任务查询失败时仍可直接访问报告。
 列表只展示摘要已有的数字，详情区分真实零值、无定义原因和未记录项。复制诊断只包含错误码、时间及请求编号。
 
-在 `frontend/` 运行 `npm test` 可检查主导航、筛选边界、任务与报告关联、旧包显示和只读请求。
+**从配置到复盘（[#151](https://github.com/plake113/vnpy-web/issues/151)）**
+
+1. 在工作台或回测中心点“新建回测”。也可从行情或数据页带入标的和交易日期，或在策略目录选择
+   具体版本、填写参数或主动载入示例。回测使用日线，日期含首尾两天。抽屉内可核查区间 K 线数。
+2. 填完五组配置后自动预检，也可点“预检配置”。观察窗口以服务端要求为准，双均线 5/20
+   最少需要 21 根。自动价格变动在预检摘要中为 `null`，提交时省略该字段。行情完整性、归属、
+   日历与元数据留待运行时验证。修改配置后需重新通过预检。
+3. 要实际执行，请按下方显式写入部署配置可写结果根和只读行情，准备好合约元数据。
+   点“核对并运行”查看本次规范化请求，点“确认运行”才会提交。受理后按任务标识跟踪，
+   离开页面不会取消执行。若显示“提交待确认”，可刷新后点“按原意图核对”找回同一任务。
+   浏览器会在发送前保存原配置和提交键，保存失败时不会发送。待确认期间请保留当前站点数据。
+4. 在终态任务或独立报告点“修改并复跑”。任务沿用原请求，报告带入已记录的实际规格，
+   旧包缺项需手动补齐。再次确认会创建独立提交，只保留直接来源。完成后按顺序选两份报告对比。
+
+在 `frontend/` 运行 `npm test` 可检查主导航、草稿、精度、幂等恢复、明细分页、报告关联与对比。
+实际请求与浏览器验收见[研究流程验收记录](docs/design/2026-12-27-newone-workflow.md)。
 
 ### Docker Compose
 
@@ -1451,7 +1466,7 @@ npm run build          # 生产构建
 ## 尚未包含（后续迭代）
 
 - 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果写接口、
-  数据库表、前端任务提交与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
+  数据库表与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；

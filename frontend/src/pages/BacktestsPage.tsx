@@ -5,6 +5,8 @@ import { getReports, getTasks } from '@/api/backtests'
 import { QueryState } from '@/components/BacktestShared'
 import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
+import { OpenConfig } from '@/components/ResearchActions'
+import { useWorkflow } from '@/stores/workflowStore'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { backtestRoutes } from '@/routes/navigation'
 import type { Page } from '@/types/api'
@@ -117,6 +119,7 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
         <span>{selected.length ? selected.map((id, i) => (i ? 'B · ' : 'A · ') + id).join('　') : '按顺序选择两份报告进行对比'}</span>
         <div className="bt-actions">
           {selected.length > 0 && <button className="bt-link" onClick={() => changeSelection([])}>清空</button>}
+          {comparison && <button className="bt-link" onClick={() => changeSelection([selected[1], selected[0]])}>交换 A/B</button>}
           {comparison
             ? <Link className="bt-button" to={backtestRoutes.compare + '?' + comparison} state={{ listSearch: search }}>对比报告</Link>
             : <button className="bt-button" disabled>对比报告</button>}
@@ -180,6 +183,7 @@ export default function BacktestsPage() {
   const tasks = tab === 'tasks'
   const filters = listFilters(params, tasks)
   const taskId = tasks && params.get('task_id')
+  const editing = useWorkflow(s => !!s.editor)
   function closeTask() {
     if (state?.openedTask) return navigate(-1)
     const next = new URLSearchParams(params)
@@ -189,7 +193,9 @@ export default function BacktestsPage() {
   return (
     <div className="bt">
       <title>回测 · newone</title>
-      <div className="bt-heading"><h1>回测</h1><span>单标的日线 · 北京时间</span></div>
+      <div className="bt-heading"><h1>回测</h1>
+        <div className="bt-actions"><small>单标的日线 · 北京时间</small><OpenConfig origin="回测中心">新建回测</OpenConfig></div>
+      </div>
       <section className="bt-panel">
         <nav className="bt-tabs" aria-label="回测中心">
           {Object.entries(tabs).map(([key, label]) =>
@@ -199,10 +205,10 @@ export default function BacktestsPage() {
         {tab === 'drafts' ? <LocalDrafts /> : <>
           <Filters key={tab + filters?.key} tasks={tasks} />
           {!filters ? <p role="alert">创建日期区间无效，请调整后查询。</p>
-            : tasks ? <Tasks filters={filters} /> : <Reports filters={filters} />}
+            : tasks ? <Tasks key={taskId || 'list'} filters={filters} /> : <Reports filters={filters} />}
         </>}
       </section>
-      {taskId && <TaskDrawer id={taskId} close={closeTask} />}
+      {taskId && !editing && <TaskDrawer id={taskId} close={closeTask} />}
     </div>
   )
 }
