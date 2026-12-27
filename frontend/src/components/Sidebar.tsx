@@ -1,7 +1,7 @@
 import { useRef } from 'react'
-import { Link, useMatch } from 'react-router-dom'
+import { Link, matchPath, useLocation } from 'react-router-dom'
 
-import { sections, type ResearchPageInfo } from '@/routes/navigation'
+import { backtestRoutes, sections, type ResearchPageInfo } from '@/routes/navigation'
 
 type PagePath = '/' | ResearchPageInfo['path']
 
@@ -19,7 +19,9 @@ function Icon({ path }: { path: string }) {
 
 function PageLink({ path, name }: { path: PagePath; name: string }) {
   // 与 Route 使用相同的匹配规则，包括带尾斜杠的直达地址。
-  const active = useMatch(path)
+  const { pathname } = useLocation()
+  const active = matchPath(path, pathname)
+    || (path === '/backtests' && Object.values(backtestRoutes).some(route => matchPath(route, pathname)))
   return (
     <Link to={path} aria-current={active ? 'page' : undefined}>
       <Icon path={icons[path]} />

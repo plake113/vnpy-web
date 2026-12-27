@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import SectionArt from '@/components/SectionArt'
 import type { ResearchPageInfo } from '@/routes/navigation'
 
-export default function ResearchPage({ page }: { page: ResearchPageInfo }) {
+export default function ResearchPage({ page }: { page: Exclude<ResearchPageInfo, { path: '/backtests' }> }) {
   return (
     <>
       <title>{page.name + ' · newone'}</title>

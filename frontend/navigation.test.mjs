@@ -7,7 +7,7 @@ import { createServer } from 'vite'
 
 // 用现有的 Vite 配置加载真实页面，每次从指定地址启动，不需要端口或后端。
 const vite = await createServer({
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 })
 after(() => vite.close())
@@ -49,15 +49,46 @@ for (const [path, name] of pages) {
       assert.deepEqual(links(html).filter(link => link.active).map(link => link.path), [path], url)
       assert.ok(html.includes('<title>' + name + ' · newone</title>'))
       assert.ok(html.includes('<h1>' + name + '</h1>'))
-      assert.match(html, /尚未接入/)
+      if (path === '/backtests') {
+        assert.match(html, /aria-current="location"[^>]*>回测报告<.*?>任务记录<.*?>本机草稿</)
+        assert.match(html, /正在读取回测报告列表/)
+      } else {
+        assert.match(html, /尚未接入/)
+      }
       assert.doesNotMatch(html, /登录|创建项目|实验|模拟交易|下单|收益率|[+-]?\d+(\.\d+)?%/)
     }
   })
 }
 
 test('未知地址提供返回入口，不冒充主页面', () => {
-  const html = render('/data/unknown')
-  assert.match(html, /页面未找到/)
-  assert.match(html, /返回工作台/)
-  assert.ok(links(html).every(link => !link.active))
+  for (const path of ['/data/unknown', '/backtests/unknown', '/backtests/reports']) {
+    const html = render(path)
+    assert.match(html, /页面未找到/)
+    assert.match(html, /返回工作台/)
+    assert.ok(links(html).every(link => !link.active))
+  }
+})
+
+test('报告和有序对比在刷新后仍属于回测，不需要先打开任务列表', () => {
+  for (const [path, expected] of [
+    ['/backtests/reports/cli-1?section=trades', '回测报告 · cli-1'],
+    ['/backtests/compare?base_run_id=b&candidate_run_id=a', '报告对比'],
+  ]) {
+    const html = render(path)
+    assert.deepEqual(links(html).filter(link => link.active).map(link => link.path), ['/backtests'])
+    assert.ok(html.includes(expected))
+    assert.match(html, /返回回测中心/)
+    assert.doesNotMatch(html, /正在读取任务记录/)
+  }
+})
+
+test('任务直达保留状态、策略、标的和当前任务，无任务结果时也可定位', () => {
+  const html = render('/backtests?tab=tasks&strategy_id=s&instrument_key=600000.XSHG&status=failed&task_id=t1')
+  assert.match(html, /aria-current="location"[^>]*>任务记录/)
+  assert.match(html, /value="failed" selected=""/)
+  assert.match(html, /value="s"/)
+  assert.match(html, /value="600000.XSHG"/)
+  assert.match(html, /任务标识 <code>t1<\/code>/)
+  assert.match(html, /正在读取任务详情/)
+  assert.doesNotMatch(html, /查看报告|暂无任务/)
 })

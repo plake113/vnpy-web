@@ -1,8 +1,11 @@
 import { Link, Route, Routes } from 'react-router-dom'
 
+import BacktestComparePage from '@/pages/BacktestComparePage'
+import BacktestReportPage from '@/pages/BacktestReportPage'
+import BacktestsPage from '@/pages/BacktestsPage'
 import ResearchPage from '@/pages/ResearchPage'
 import WorkbenchPage from '@/pages/WorkbenchPage'
-import { sections } from './navigation'
+import { backtestRoutes, sections } from './navigation'
 
 export default function ResearchRoutes() {
   return (
@@ -10,9 +13,13 @@ export default function ResearchRoutes() {
       <Route path="/" element={<WorkbenchPage />} />
       {sections.map(({ pages }) =>
         pages.map((page) => (
-          <Route key={page.path} path={page.path} element={<ResearchPage page={page} />} />
+          <Route key={page.path} path={page.path} element={
+            page.path === '/backtests' ? <BacktestsPage /> : <ResearchPage page={page} />
+          } />
         )),
       )}
+      <Route path={backtestRoutes.report} element={<BacktestReportPage />} />
+      <Route path={backtestRoutes.compare} element={<BacktestComparePage />} />
       <Route
         path="*"
         element={

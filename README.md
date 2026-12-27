@@ -41,10 +41,10 @@ OMS 与交易运行时、Parquet 行情库、交易 / 行情 API、历史数据�
 日线首版，结果以文件为唯一事实来源，
 提供历史列表（支持策略 / 版本 / 标的 / 创建时间筛选）、按运行标识的单次详情、逐日净值 /
 双曲线回撤明细、逐日持仓明细、执行事件账本明细、平仓交易明细与双结果包离线对比只读 API，
-不写数据库；报告查看页面与任务调度尚未交付）；
+不写数据库，任务调度尚未交付）；
 行情库升至 **schema v3**，行级 `ingest_batch_id` 绑定无复权归属证据与 `_meta`
 批次账本，回测严格校验归属后才运行（结果包 schema v3，记录生效策略参数；旧 v1 / v2 只读兼容且不改写）；
-前端 [newone 工作台](#前端) 已提供五个研究页面的导航；
+前端 [newone 工作台](#前端) 已提供五个研究页面的导航和只读回测中心；
 纸面 / 回放网关尚未开始。真实行情库迁移 / 切换须等 #69 盘点方案与维护者明确批准（见
 [归属迁移隔离演练记录](docs/data-quality/2026-12-22-归属迁移隔离演练记录.md)）。
 回测口径见 [回测 V2 设计与指标口径](docs/design/2026-12-21-回测V2设计与指标口径.md)，
@@ -139,7 +139,7 @@ P1 只读结果 API 与 P2 样本外验证验收见
   数据库引擎 / 会话、行情读取资源与执行名额，重新启动可读回原终态并提交下一次任务；
   领域层回测核心不依赖 FastAPI、SQLAlchemy 或行情库；
 - **前端**：Vite + React + TypeScript + React Router 实现工作台、分组导航与独立页面地址。
-  已保留 axios 实例、健康检查接口、契约类型、UI 状态与错误工具，业务页面尚未接入数据；
+  回测中心通过统一 axios 客户端查询报告、任务及有序对比，草稿只保存在本机浏览器；
 - **工程化**：pytest（异步 HTTP 集成测试）、ruff、mypy、Docker Compose 一键启动；
 
 ## 目录结构
@@ -192,14 +192,14 @@ vnpy/                            # 仓库根目录
     └── src/
         ├── main.tsx / App.tsx   # 浏览器路由与工作区外壳
         ├── routes/              # 路由注册与导航清单
-        ├── components/          # 侧栏、设置入口与模块图标
-        ├── pages/               # 工作台与研究页面
-        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、index.ts
-        ├── hooks/               # useApiHealth.ts（占位）、index.ts
+        ├── components/          # 侧栏、设置入口、模块图标、任务详情与本机草稿
+        ├── pages/               # 工作台、研究页面、回测中心、独立报告与对比
+        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts
+        ├── hooks/               # useApiHealth.ts、useBacktestQuery.ts
         ├── stores/              # appStore（toast / 连接状态）、preferencesStore、index.ts
-        ├── types/               # api.ts（Page / ApiErrorPayload）、index.ts
-        ├── utils/               # errors.ts（ApiError）、index.ts
-        ├── styles/              # tokens.css、base.css、workspace.css
+        ├── types/               # api.ts（Page / ApiErrorPayload）、backtest.ts
+        ├── utils/               # errors.ts（ApiError）、backtests.ts
+        ├── styles/              # tokens.css、base.css、workspace.css、backtests.css
         └── vite-env.d.ts
 ```
 
@@ -249,8 +249,25 @@ npm run dev
 
 地址可以收藏或在新标签页打开。刷新、前进和后退时，当前地址决定侧栏选中项。
 用 Tab 移动焦点、Enter 打开入口。侧栏底部的“系统设置”显示语言和时区，按 Esc 关闭。
-目前仅交付页面导航。页面不请求业务接口，不展示模拟数据，也不提交任务。
-在 `frontend/` 运行 `npm test` 可检查入口顺序、地址匹配、选中状态和未知地址回退。
+
+**回测中心（[信息架构与研究对象 · #150](https://github.com/plake113/vnpy-web/issues/150)）**
+
+查询历史时启动后端，将 `BACKTEST_RESULT_ROOT` 指向已发布结果包的上级目录。可保持
+`BACKTEST_TASKS_ENABLED=false`。浏览器只发起查询，任务与报告可以分别访问。
+
+| 入口 | 用法 |
+| --- | --- |
+| `/backtests` | 默认按创建时间倒序展示回测报告，每页 10 条。可按策略标识、版本、标的和创建日期组合筛选。日期按北京时间含首尾两天，与申请区间和实际交易会话分开。 |
+| `/backtests?tab=tasks` | 按状态、策略和标的筛选任务。点“详情”按 `task_id` 查看原请求、阶段、进度、时间与失败原因。初次提交请求编号和当前查询编号分开显示。 |
+| `/backtests?tab=drafts` | 将名称、策略标识、版本和标的保存在当前浏览器并重新编辑。草稿不生成任务或报告。完整配置编辑、恢复副本和删除尚未接入。 |
+| `/backtests/reports/<run_id>` | 按运行标识独立查看总览、实际配置和旧包缺失说明。绩效分析与交易复盘页签标注待接入范围。 |
+| `/backtests/compare?base_run_id=…&candidate_run_id=…` | 在报告列表按顺序勾选两份报告，查看 A、B 身份和服务端可比性结论。刷新保留顺序，浏览器返回恢复筛选、页码及选择。 |
+
+只有状态为 `succeeded` 且返回 `run_id` 的任务提供报告链接。结果包被移走、损坏或版本不支持时，
+可返回原任务查看当时的成功记录。命令行报告不需要任务记录。任务查询失败时仍可直接访问报告。
+列表只展示摘要已有的数字，详情区分真实零值、无定义原因和未记录项。复制诊断只包含错误码、时间及请求编号。
+
+在 `frontend/` 运行 `npm test` 可检查主导航、筛选边界、任务与报告关联、旧包显示和只读请求。
 
 ### Docker Compose
 
@@ -1051,9 +1068,9 @@ GET /api/v1/backtests/compare?base_run_id=...&candidate_run_id=...
   并归入 `insufficient_information`，查询前后原包字节与修改时间不变。
 - 旧 v1 / v2 结果包未记录的内容保持 `null` 并在对应原因字段或 `unrecorded_fields` 中说明，
   不猜测、不回填、不改写。当前只覆盖列表（含筛选）、单次详情、逐日净值 / 双曲线回撤、
-  逐日持仓明细、执行事件账本明细、平仓交易明细与离线对比 API；前端报告与任务调度尚未交付。
+  逐日持仓明细、执行事件账本明细、平仓交易明细与离线对比 API。前端接入情况见[回测中心](#前端)。
 
-范围边界：结果不写数据库，无结果写接口，也无前端报告、任务队列或调度；
+范围边界：结果不写数据库，无结果写接口、任务队列或调度；
 纸面 / 回放、OMS、真实可交易性规则、1 分钟、多标的、基准对比、复权/公司行为等均不在首版交付内。
 
 ### 离线策略目录 API
@@ -1434,14 +1451,14 @@ npm run build          # 生产构建
 ## 尚未包含（后续迭代）
 
 - 纸面 / 回放网关与 OMS 交易链路；回测 V2 的结果写接口、
-  数据库表、前端页面与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
+  数据库表、前端任务提交与任务调度（当前已交付真实日线、文件结果包、CLI 与只读列表（含筛选）/
   单次详情 / 逐日净值与双曲线回撤 / 逐日持仓明细 / 执行事件账本明细 / 平仓交易明细 /
   双结果包离线对比 API）；
 - 实时行情推送（当前 WebSocket 只推委托 / 成交 / 持仓 / 账户 / 合约 / 报价，tick 未进推送通道）；
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
 - 历史同步的 HTTP 任务端点（当前是 CLI，配合系统计划任务运行）；
-- 工作台的最近记录、行情图表、数据核查、策略管理和回测报告等业务功能；
+- 工作台的最近记录、行情图表、数据核查、策略管理、回测报告曲线与交易复盘等业务功能；
 - 任务队列（Celery / ARQ）与定时任务；
 - CI / CD 流水线与生产部署配置。
 

@@ -1,0 +1,111 @@
+import { useEffect, useRef } from 'react'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+
+import { getTask } from '@/api/backtests'
+import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
+import { useBacktestQuery } from '@/hooks/useBacktestQuery'
+import type { TaskDetail, TaskSummary } from '@/types/backtest'
+import { requestNumber, stageText, statusLabels, taskReportPath, timestamp } from '@/utils/backtests'
+
+function TaskStatus({ task }: { task: TaskSummary | TaskDetail }) {
+  return <span className="bt-status" data-status={task.status}>{statusLabels[task.status]}</span>
+}
+
+function TaskReport({ task }: { task: TaskSummary | TaskDetail }) {
+  const { search } = useLocation()
+  const path = taskReportPath(task)
+  return path && <Link className="bt-link" to={path} state={{ listSearch: search }}>查看报告</Link>
+}
+
+export function TaskTable({ items }: { items: TaskSummary[] }) {
+  const [params] = useSearchParams()
+  return (
+    <div className="bt-scroll">
+      <table>
+        <thead><tr>
+          <th>任务标识</th><th>策略 / 版本</th><th>标的</th><th>状态</th>
+          <th>阶段 / 进度</th><th aria-sort="descending">创建时间 ↓</th><th>操作</th>
+        </tr></thead>
+        <tbody>
+          {items.map(task => {
+            const target = new URLSearchParams(params)
+            target.set('task_id', task.task_id)
+            return (
+              <tr key={task.task_id}>
+                <td><code className="bt-id">{task.task_id}</code></td>
+                <td><strong>{task.strategy_id}</strong><small>版本 {task.strategy_version}</small></td>
+                <td>{task.instrument_key}</td>
+                <td><TaskStatus task={task} /></td>
+                <td>{stageText(task)}</td>
+                <td className="bt-time">{timestamp(task.created_at)}</td>
+                <td><div className="bt-actions">
+                  <Link className="bt-link" to={'?' + target} state={{ openedTask: true }}>详情</Link>
+                  <TaskReport task={task} />
+                </div></td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: string }) {
+  const request = task.request
+  return (
+    <>
+      <div className="bt-heading">
+        <h2>{request.strategy_id} · {request.strategy_version}　{request.instrument_key}</h2>
+        <TaskStatus task={task} />
+      </div>
+      <p>{stageText(task)}</p>
+      {task.recovery_required && <p role="alert">发布待核对，请等待服务端确认结果。</p>}
+      {task.error && (
+        <div className="bt-notice">
+          <strong>{task.error.code}</strong>
+          <p>{task.error.message}</p>
+          <CopyDiagnostic code={task.error.code} originalId={task.request_id} queryId={queryId} />
+        </div>
+      )}
+      {taskReportPath(task) && (
+        <div className="bt-notice">
+          <TaskReport task={task} />
+          <p>已发布运行 <code>{task.run_id}</code></p>
+        </div>
+      )}
+      <Facts rows={[
+        ['创建时间', timestamp(task.created_at)], ['开始时间', timestamp(task.started_at)],
+        ['更新时间', timestamp(task.updated_at)], ['结束时间', timestamp(task.finished_at)],
+        ['初次提交请求编号', requestNumber(task.request_id)], ['本次查询请求编号', requestNumber(queryId)],
+      ]} />
+      <h2>原始请求</h2>
+      <p>以下为初次提交时保存的规范化配置。</p>
+      <pre>{JSON.stringify(request, null, 2)}</pre>
+    </>
+  )
+}
+
+export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const { data, ...state } = useBacktestQuery(getTask, id)
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  return (
+    <dialog ref={dialog} className="bt-drawer" aria-labelledby="bt-task-title"
+      onCancel={event => { event.preventDefault(); close() }}>
+      <div className="bt-heading">
+        <h2 id="bt-task-title">任务详情</h2>
+        <div className="bt-actions">
+          {data && <button className="bt-link" onClick={state.retry}>刷新详情</button>}
+          <button className="bt-button" onClick={close}>关闭</button>
+        </div>
+      </div>
+      <p>任务标识 <code>{id}</code></p>
+      {data ? <TaskContent {...data} /> : <QueryState name="任务详情" {...state} />}
+    </dialog>
+  )
+}

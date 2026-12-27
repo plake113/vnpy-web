@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --test navigation.test.mjs",
+    "test": "node --test navigation.test.mjs backtests.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

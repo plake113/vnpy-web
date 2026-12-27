@@ -32,7 +32,7 @@ export default function WorkbenchPage() {
           <circle cx="12" cy="12" r="9" />
           <path d="M12 11v5m0-9v.5" />
         </svg>
-        当前可浏览各研究页面，业务数据和回测功能尚未接入。
+        回测可查历史报告和任务记录，行情、数据和策略页面尚未接入业务数据。
       </p>
     </>
   )

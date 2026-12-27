@@ -29,11 +29,15 @@ export const sections = [
       {
         path: '/backtests',
         name: '回测',
-        summary: '回测配置、任务与历史报告',
-        unavailable: '任务和报告尚未接入，暂时无法在这里提交回测或查看结果。',
+        summary: '历史报告、任务记录与本机草稿',
       },
     ],
   },
 ] as const
 
 export type ResearchPageInfo = (typeof sections)[number]['pages'][number]
+
+export const backtestRoutes = {
+  report: '/backtests/reports/:runId',
+  compare: '/backtests/compare',
+} as const

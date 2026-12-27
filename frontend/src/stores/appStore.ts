@@ -19,7 +19,7 @@ interface AppState {
   dismissToast: (id: string) => void
 }
 
-/** 占位实现：自动消失与队列渲染待外壳重建时补（Toast 视图）。 */
+/** 外壳的 ToastRegion 负责按队列展示和自动关闭。 */
 let toastSeq = 0
 
 export const useAppStore = create<AppState>((set) => ({

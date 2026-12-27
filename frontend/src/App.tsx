@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useLocation } from 'react-router-dom'
 
 import Sidebar from '@/components/Sidebar'
 import ResearchRoutes from '@/routes'
+import { useAppStore } from '@/stores/appStore'
 import '@/styles/workspace.css'
+import '@/styles/backtests.css'
 
 const beijingTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -34,11 +37,28 @@ function WorkspaceClock() {
   )
 }
 
+function ToastRegion() {
+  const toast = useAppStore(state => state.toasts[0])
+  const dismiss = useAppStore(state => state.dismissToast)
+  useEffect(() => {
+    if (!toast) return
+    const handle = window.setTimeout(() => dismiss(toast.id), 3000)
+    return () => window.clearTimeout(handle)
+  }, [toast, dismiss])
+  if (!toast) return null
+  // 原生模态框以外的内容不可交互，提示也要进入当前打开的对话框。
+  return createPortal(
+    <div className="workspace-toast" role="status">{toast.message}</div>,
+    document.querySelector('dialog[open]') ?? document.body,
+  )
+}
+
 export default function App() {
   const { pathname } = useLocation()
   return (
     <div className="workspace">
       <Sidebar />
+      <ToastRegion />
       <div className="workspace-body">
         <header className="workspace-bar">
           <span>

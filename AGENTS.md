@@ -33,7 +33,9 @@
   领域对象、网关 / 数据源端口、OMS 与交易运行时、Parquet 行情库（DuckDB）、
   交易 / 行情 API、历史数据导入 CLI、测试与 Docker；
 - 前端 newone V1 已完成 WEB01（#161）的工作台、市场与研究分组导航、五个独立地址和底部设置入口。
-  业务数据和设置偏好暂未接入，后续范围见 `docs/design/newone-v1-tickets.md`；
+  WEB14–16、WEB18（#174–176、#178）已接入只读回测中心、任务详情、独立报告与成功任务的
+  明确运行引用。报告和任务分开查询，禁止按时间或配置猜测关联。本机草稿只保存对象字段，
+  对比页面已显示有序身份与可比性。后续范围见 `docs/design/newone-v1-tickets.md`；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
   版本化六文件结果包（原子发布、不覆盖，schema v3，记录生效策略参数；旧 v1 / v2 只读兼容）
@@ -207,7 +209,7 @@
   不产生实验记录）；
   同键重放不重新解析来源，双来源或缺必填配置返回 422，同键改参或改源返回 409，
   未配置可用执行器时通过门禁仍返回 `503 BACKTEST_TASK_STORAGE_UNAVAILABLE`
-  （受控执行器仅测试注入或禁用），尚未接入数据库结果表、前端页面或任务调度；
+  （受控执行器仅测试注入或禁用），尚未接入数据库结果表、前端提交或任务调度；
   纸面 / 回放网关与 OMS 交易链路尚未开始；
 - `items` 是占位示例模块（跑通 model → schema → crud → service → api；前端数据层与页面待重建），
   落地第一个真实业务模块时可删除或替换；
@@ -233,14 +235,14 @@ backend/app/
 frontend/src/      # newone 研究工作区
 ├── main.tsx / App.tsx   BrowserRouter 与应用外壳
 ├── routes/      index.tsx（路由注册）、navigation.ts（侧栏与工作台共用入口清单）
-├── components/  Sidebar（含设置入口）、SectionArt
-├── pages/       WorkbenchPage、ResearchPage（未接入的业务范围说明）
-├── api/         client.ts（axios 实例 + 错误归一）、health.ts
-├── hooks/       useApiHealth.ts（占位）
+├── components/  Sidebar（含设置入口）、SectionArt、BacktestShared、BacktestTask、LocalDrafts
+├── pages/       WorkbenchPage、ResearchPage、BacktestsPage、BacktestReportPage、BacktestComparePage
+├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts
+├── hooks/       useApiHealth.ts（占位）、useBacktestQuery.ts
 ├── stores/      appStore（toast / 连接状态）、preferencesStore
-├── types/       api.ts（Page / ApiErrorPayload）
-├── utils/       errors.ts（ApiError）
-├── styles/      tokens.css（设计令牌）、base.css（全局基础）、workspace.css（工作区）
+├── types/       api.ts（Page / ApiErrorPayload）、backtest.ts
+├── utils/       errors.ts（ApiError）、backtests.ts
+├── styles/      tokens.css（设计令牌）、base.css（全局基础）、workspace.css（工作区）、backtests.css
 └── vite-env.d.ts
 ```
 
@@ -285,10 +287,9 @@ frontend/src/      # newone 研究工作区
 ## 4. 前端约定
 
 - 类型与后端字段保持 snake_case，不额外增加映射层。
-- HTTP 调用集中在 `src/api/`，错误由 `src/api/client.ts` 的 axios 拦截器统一转换为 `ApiError`
-  （当前为最小占位：client / health / types / errors / stores / useApiHealth，其余待重建时补齐）。
+- HTTP 调用集中在 `src/api/`，错误由 `src/api/client.ts` 的 axios 拦截器统一转换为 `ApiError`。
 - 用户可见反馈通过 `useAppStore().pushToast(message, tone)`，不要每个页面各写一套提示
-  （store 已占位，视图待重建时补齐）。
+  （外壳 `ToastRegion` 统一展示）。
 - 默认保持轻量依赖（React / Router / axios / zustand）；引入 UI 库、数据请求库或 Redux 时先说明理由。
 - 使用路径别名 `@/`；页面级逻辑放 hooks；前端业务目录见第 2 节。
 - 新增页面：`pages/XxxPage.tsx` → `routes/index.tsx` 注册 → 需要时在 `routes/navigation.ts` 中增加入口。
@@ -330,7 +331,7 @@ cd backend
 # 前端
 cd frontend
 npm run dev                                  # http://127.0.0.1:5173，/api 代理到 8000
-npm test                                     # 主导航、页面直达与未知地址回退
+npm test                                     # 主导航、页面直达、回测查询与身份关联
 npm run typecheck
 npm run build
 

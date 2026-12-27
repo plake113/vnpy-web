@@ -1,0 +1,72 @@
+import type { ReactNode } from 'react'
+import { Link, useLocation } from 'react-router-dom'
+
+import { useAppStore } from '@/stores/appStore'
+import { diagnostic, requestNumber } from '@/utils/backtests'
+import type { ApiError } from '@/utils/errors'
+
+export function CopyDiagnostic({ code, queryId, originalId }: {
+  code: string; queryId?: string | null; originalId?: string
+}) {
+  const push = useAppStore(state => state.pushToast)
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(diagnostic(code, queryId, originalId))
+      push('已复制脱敏诊断', 'success')
+    } catch {
+      push('无法写入剪贴板，请检查浏览器权限。', 'error')
+    }
+  }
+  return <button className="bt-link" onClick={copy}>复制脱敏诊断</button>
+}
+
+const errors: Record<string, string> = {
+  BACKTEST_RESULT_NOT_FOUND: '找不到该运行的结果包，可能已被移走。',
+  BACKTEST_RESULT_CORRUPT: '结果包损坏或不完整。',
+  BACKTEST_RESULT_SCHEMA_UNSUPPORTED: '当前服务不支持该结果包版本。',
+  BACKTEST_RESULT_DUPLICATE: '存在相同运行标识的多个结果包，无法确定原报告。',
+  BACKTEST_RESULT_ROOT_NOT_CONFIGURED: '服务端尚未配置回测结果目录。',
+  BACKTEST_RESULT_ROOT_UNAVAILABLE: '服务端暂时无法读取回测结果目录。',
+  BACKTEST_TASK_NOT_FOUND: '找不到该任务，请核对任务标识。',
+  BACKTEST_TASK_STORAGE_UNAVAILABLE: '任务记录暂时无法读取，仍可独立查看回测报告。',
+  IDENTITY_MISMATCH: '返回的记录与请求标识不符，已停止显示。',
+  INVALID_RESPONSE: '服务未返回可识别的列表。',
+}
+
+export function QueryState({ name, error, retry }: {
+  name: string; error?: ApiError; retry: () => void
+}) {
+  if (!error) return <div className="bt-empty" role="status">正在读取{name}…</div>
+  const fallback = error.status === 422 ? '查询条件有误，请检查后重试。'
+    : error.status ? '服务暂时无法完成查询。' : '无法连接到服务，请检查网络或后端状态。'
+  return (
+    <section className="bt-empty" role="alert">
+      <h2>{name}查询失败</h2>
+      <p>{errors[error.code] ?? fallback}</p>
+      <p>{error.code} · 本次查询请求编号 {requestNumber(error.requestId)}</p>
+      <div className="bt-actions">
+        <button className="bt-button" onClick={retry}>重试</button>
+        <CopyDiagnostic code={error.code} queryId={error.requestId} />
+      </div>
+    </section>
+  )
+}
+
+export function ReturnLink() {
+  const { state } = useLocation()
+  const search = typeof state?.listSearch === 'string' ? state.listSearch : ''
+  const params = new URLSearchParams(search)
+  return <Link className="bt-link" to={{ pathname: '/backtests', search }}>
+    ← {params.has('task_id') ? '返回任务详情' : params.get('tab') === 'tasks' ? '返回任务记录' : '返回回测中心'}
+  </Link>
+}
+
+export function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="bt-facts">
+      {rows.map(([name, value]) => (
+        <div key={name}><dt>{name}</dt><dd>{value ?? '未记录'}</dd></div>
+      ))}
+    </dl>
+  )
+}

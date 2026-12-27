@@ -1,0 +1,133 @@
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
+
+import { getReport } from '@/api/backtests'
+import { Facts, QueryState, ReturnLink } from '@/components/BacktestShared'
+import { useBacktestQuery } from '@/hooks/useBacktestQuery'
+import type { Report } from '@/types/backtest'
+import { sessionDate, timestamp } from '@/utils/backtests'
+
+const sections = {
+  overview: '总览', performance: '绩效分析', trades: '交易复盘', configuration: '运行配置',
+}
+
+const metrics = [
+  ['nav_total_return', '总收益率', 'return'],
+  ['max_asset_drawdown_pct', '最大资产回撤率', 'ratio'],
+  ['sharpe', '夏普比率', 'ratio'],
+  ['win_rate', '胜率', 'ratio'],
+  ['payoff_ratio', '盈亏比', 'ratio'],
+  ['trade_count', '平仓交易数', 'count'],
+] as const
+
+// 只移动规范十进制字符串的小数点，极小的非零收益也不会显示成零。
+function percentage(raw: string) {
+  const [whole, fraction = ''] = raw.replace(/^-/, '').split('.')
+  const integer = (whole + fraction.padEnd(2, '0').slice(0, 2)).replace(/^0+(?=\d)/, '')
+  return (raw.startsWith('-') ? '-' : '') + integer + '.' + fraction.slice(2).padEnd(2, '0') + '%'
+}
+
+function Overview({ report }: { report: Report }) {
+  const { values, unavailable, metric_units, short_sample } = report.metrics
+  return (
+    <>
+      <dl className="bt-metrics">
+        {metrics.map(([key, label, unit]) => {
+          const value = values[key]
+          const recorded = typeof value === 'string' || typeof value === 'number'
+          const hasUnit = metric_units?.[key] === unit
+          const percent = ['nav_total_return', 'max_asset_drawdown_pct', 'win_rate'].includes(key)
+          const reason = unavailable[key] ?? (recorded ? '单位未记录或不匹配，显示原值' : '未记录')
+          return (
+            <div key={key}>
+              <dt>{label}</dt>
+              <dd>{!recorded ? '—' : !hasUnit ? value : percent ? percentage(String(value))
+                : unit === 'count' ? value + ' 笔' : value}</dd>
+              {(!recorded || !hasUnit) && <small>{reason}</small>}
+            </div>
+          )
+        })}
+      </dl>
+      {short_sample?.is_short_sample && <p className="bt-notice">短样本 · {short_sample.reason}</p>}
+      {!short_sample && <p className="bt-notice">未记录短样本标记。</p>}
+      <h2>运行摘要</h2>
+      <Facts rows={[
+        ['运行创建时间（北京）', timestamp(report.created_at)],
+        ['申请区间', report.requested_date_range.start_date + ' 至 ' + report.requested_date_range.end_date],
+        ['初始资金', report.initial_capital], ['币种', report.currency],
+        ['结果包版本', 'v' + report.schema_version], ['指标公式版本', report.formula_version],
+      ]} />
+      <p className="bt-muted">指标取自已发布结果包。权益曲线和回撤明细尚未接入。</p>
+    </>
+  )
+}
+
+function Configuration({ report }: { report: Report }) {
+  const { strategy, instrument_spec: spec, attribution, market_data } = report
+  const params = strategy.parameters === null ? strategy.parameters_unavailable_reason ?? '未记录'
+    : Object.entries(strategy.parameters).map(([key, value]) => key + ' = ' + value).join('，') || '无专属参数'
+  return (
+    <>
+      <h2>策略与账户</h2>
+      <Facts rows={[
+        ['策略标识', strategy.id], ['版本', strategy.version], ['生效参数', params],
+        ['回看窗口', report.lookback_bars], ['初始资金', report.initial_capital], ['币种', report.currency],
+        ['年化无风险利率（小数）', report.risk_free_rate_annual],
+        ['引擎', report.engine.id + ' · ' + report.engine.version],
+      ]} />
+      <h2>交易规格与行情</h2>
+      <Facts rows={[
+        ['最小交易单位', spec?.min_trade_unit], ['最小价格变动', spec?.price_tick],
+        ['每单位费用', spec?.fee_per_unit], ['每单位滑点', spec?.slippage],
+        ['行情来源', attribution.sources?.join('、') || attribution.unavailable_reason],
+        ['行情快照', market_data?.snapshot_id],
+      ]} />
+      {!!report.unrecorded_fields.length && <p className="bt-notice">旧包未记录字段　{report.unrecorded_fields.join('、')}</p>}
+    </>
+  )
+}
+
+export function ReportContent({ report }: { report: Report }) {
+  const [params] = useSearchParams()
+  const { state } = useLocation()
+  const section = params.get('section') ?? 'overview'
+  const { strategy, actual_sessions: sessions } = report
+  return (
+    <>
+      <header className="bt-sticky">
+        <ReturnLink />
+        <div className="bt-heading">
+          <h1>{strategy.id} <span>版本 {strategy.version}</span></h1>
+          <code>运行 {report.run_id}</code>
+        </div>
+        <p>{report.instrument_key}　日线　实际会话 {sessionDate(sessions.first_session)} 至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日</p>
+        <nav className="bt-tabs" aria-label="报告分析">
+          {Object.entries(sections).map(([key, label]) =>
+            <Link key={key} to={'?section=' + key} state={state} replace
+              aria-current={section === key ? 'location' : undefined}>{label}</Link>)}
+        </nav>
+      </header>
+      <section className="bt-section">
+        {section === 'configuration' ? <Configuration report={report} />
+          : section === 'trades' ? <p>交易复盘尚未接入每日账户、持仓、执行事件和平仓交易明细。</p>
+          : section === 'performance' ? <p>月度收益与分项绩效分析尚未接入。核心指标可在总览查看。</p>
+          : <Overview report={report} />}
+      </section>
+    </>
+  )
+}
+
+export default function BacktestReportPage() {
+  const { runId = '' } = useParams()
+  const { data, ...state } = useBacktestQuery(getReport, runId)
+  return (
+    <div className="bt">
+      <title>{'回测报告 · ' + runId + ' · newone'}</title>
+      {data ? <ReportContent report={data} /> : <>
+        <ReturnLink />
+        <h1>回测报告</h1>
+        <code>运行 {runId}</code>
+        <QueryState name="回测报告" {...state} />
+      </>}
+    </div>
+  )
+}

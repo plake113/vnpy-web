@@ -4,6 +4,18 @@
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
 }
 
+.workspace-toast {
+  position: fixed;
+  bottom: 28px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 10px 16px;
+  border-radius: var(--r-control);
+  background: var(--surface-inverse);
+  color: var(--text-inverse);
+}
+
 .icon {
   width: 17px;
   height: 17px;
