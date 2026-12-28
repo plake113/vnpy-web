@@ -192,14 +192,14 @@ vnpy/                            # 仓库根目录
     └── src/
         ├── main.tsx / App.tsx   # 浏览器路由与工作区外壳
         ├── routes/              # 路由注册与导航清单
-        ├── components/          # 侧栏、设置、配置抽屉、任务详情、草稿、权益图与账本
-        ├── pages/               # 工作台、区间检查、策略目录、回测中心、独立报告与对比
-        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts
-        ├── hooks/               # useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts
+        ├── components/          # 侧栏、顶栏、行情图、标的目录、配置抽屉、任务详情、草稿、权益图与账本
+        ├── pages/               # 工作台、行情、数据核查、策略目录、回测中心、独立报告与对比
+        ├── api/                 # client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts、market.ts
+        ├── hooks/               # useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts、useLayout.ts
         ├── stores/              # appStore、preferencesStore、workflowStore
-        ├── types/               # api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts
-        ├── utils/               # errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts
-        ├── styles/              # tokens.css、base.css、workspace.css、backtests.css、research.css
+        ├── types/               # api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts、market.ts
+        ├── utils/               # errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts、market.ts
+        ├── styles/              # tokens.css、base.css、workspace.css、backtests.css、research.css、market.css
         └── vite-env.d.ts
 ```
 
@@ -249,6 +249,21 @@ npm run dev
 
 地址可以收藏或在新标签页打开。刷新、前进和后退时，当前地址决定侧栏选中项。
 用 Tab 移动焦点、Enter 打开入口。侧栏底部的“系统设置”显示语言和时区，按 Esc 关闭。
+
+**页面布局与交互（[#152](https://github.com/plake113/vnpy-web/issues/152)）**
+
+- 顶栏可折叠导航、切换明暗、查系统状态和最近十个任务，通知保留本次会话最近二十条轻提示。
+  Ctrl+K 打开页面搜索，方向键选择，回车前往。宽度小于 900 像素时从左上角打开菜单。
+- 行情与策略目录可收起。拖动分隔线或聚焦后按方向键，调整列表宽度和复盘图高度。
+  偏好只记在当前浏览器，窗口收窄时自动适配。行情图可双击放大，行情和权益图均可点
+  “专注查看”。按 Esc 先关闭上层工具，再退出专注。
+- 历史行情支持日线和 1 分钟。选择列表中的标的，或输入完整键和起止日期查询。
+  时间按北京时间收盘展示，首尾两天均包含。点“选择区间”后依次点两根柱，可带日期核查数据
+  或配置日线回测。历史图不推送实时行情，不补午休空柱。
+- 数据页按完整键核对已发布覆盖。排序和跨页选择覆盖当前全部匹配项，改筛选时清空选择。
+  点标的键查看主数据、覆盖与分页原始记录。缺少证据的来源明确标记待核实。
+- 报告和对比可在新标签独立打开。报告页签、定位日期和执行序号随地址复访，对比保留 A/B
+  顺序。原标签内可返回筛选列表。详见[浏览器验收记录](docs/design/2026-12-27-newone-layout.md)。
 
 **回测中心（[信息架构与研究对象 · #150](https://github.com/plake113/vnpy-web/issues/150)）**
 
@@ -464,6 +479,13 @@ python -m app.cli.market_history sync --source tushare \
 行情读取不经过 PostgreSQL：`MarketStore`（`app/services/market_store.py`）是**唯一入口**，
 DuckDB 是进程内库（不需要部署服务），读写 Parquet、写 delta、按月合并。
 `/api/v1/market/bars` 与 `/api/v1/market/overview` 都从这里取数。
+
+`GET /api/v1/market/instruments` 按 MIC、代码升序分页，支持组合条件 `code`（含点时匹配完整键）、
+`name`、`market`（MIC）、`product`（资产大类或细分品种）、`interval`（`d` / `1m`）。
+范围为已发布日线和分钟线主布局的并集（`scope=published_ts_major`），排除未合并增量和查询副本。
+按实际行数和首末收盘时刻统计各周期，首次查询需扫描主布局，进程内按文件身份、大小和修改时间
+复用汇总。已知月份缺失时返回 503。主数据取在市记录，若只有历史行取最新登记的一条。
+主数据连接不可用时响应中 `metadata_available=false`，仍能按完整键核对覆盖，不推断名称或规格。
 
 ```text
 {MARKET_ROOT}（默认 D:/data/market，环境变量 MARKET_ROOT）
@@ -1473,7 +1495,7 @@ npm run build          # 生产构建
 - 行情库的运维入口：`python -m app.cli.market_store merge --month ...`（delta 合并）、
   `python scripts/build_meta.py`（`_meta` 重建，`--with-symbols` 另生成标的索引）；
 - 历史同步的 HTTP 任务端点（当前是 CLI，配合系统计划任务运行）；
-- 工作台的最近记录、行情图表、数据核查、策略管理、回测报告曲线与交易复盘等业务功能；
+- 工作台完整最近记录、行情批次质量明细、策略管理和报告分项绩效分析；
 - 任务队列（Celery / ARQ）与定时任务；
 - CI / CD 流水线与生产部署配置。
 

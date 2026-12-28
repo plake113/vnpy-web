@@ -1,0 +1,133 @@
+import { useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes } from 'react'
+
+export function readPreference(key: string) {
+  try { return localStorage.getItem('newone.layout.' + key) } catch { return null }
+}
+
+export function remember(key: string, value: string) {
+  try { localStorage.setItem('newone.layout.' + key, value) } catch { /* 禁用存储时保留当前窗口状态 */ }
+}
+
+export function useCollapsed(key: string) {
+  const [value, set] = useState(() => readPreference(key) === 'true')
+  return [value, (next: boolean) => { set(next); remember(key, String(next)) }] as const
+}
+
+export function useNarrow() {
+  const [narrow, set] = useState(false)
+  useLayoutEffect(() => {
+    const media = matchMedia('(max-width: 899px)')
+    const update = () => set(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  return narrow
+}
+
+export function clampSize(size: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, Math.round(size)))
+}
+
+/** 仅拖动或按键时写入偏好。自动收窄不会覆盖桌面尺寸。 */
+export function useSplit(key: string, label: string, side: 'right' | 'top' | 'left', initial: number) {
+  const host = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ origin: number; size: number } | null>(null)
+  const [preferred, set] = useState(() => Number(readPreference(key)) || initial)
+  const [limit, resize] = useState(600)
+  const vertical = side === 'top'
+  const min = vertical ? 210 : 216
+  const max = Math.max(min, limit)
+  const size = clampSize(preferred, min, max)
+  useLayoutEffect(() => {
+    const update = () => resize(Math.round(vertical ? window.innerHeight * 0.66 : (host.current?.clientWidth || 0) * 0.44))
+    const observer = new ResizeObserver(update)
+    if (host.current) observer.observe(host.current)
+    window.addEventListener('resize', update)
+    update()
+    return () => { observer.disconnect(); window.removeEventListener('resize', update) }
+  }, [vertical])
+  function change(value: number) {
+    const next = clampSize(value, min, max)
+    set(next)
+    remember(key, String(next))
+  }
+  const direction = side === 'right' ? -1 : 1
+  const separator: HTMLAttributes<HTMLDivElement> = {
+    role: 'separator', tabIndex: 0, className: 'split-bar', 'aria-label': label,
+    'aria-orientation': vertical ? 'horizontal' : 'vertical',
+    'aria-valuemin': min, 'aria-valuemax': max, 'aria-valuenow': size, 'aria-valuetext': size + ' 像素',
+    onPointerDown(e) {
+      if (e.button !== 0) return
+      e.currentTarget.setPointerCapture(e.pointerId)
+      drag.current = { origin: vertical ? e.clientY : e.clientX, size }
+    },
+    onPointerMove(e) {
+      if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+      change(drag.current.size + direction * ((vertical ? e.clientY : e.clientX) - drag.current.origin))
+    },
+    onLostPointerCapture() { drag.current = null },
+    onKeyDown(e) {
+      const keys = vertical ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight']
+      if (!keys.includes(e.key)) return
+      e.preventDefault()
+      change(size + direction * (e.key === keys[0] ? -16 : 16))
+    },
+  }
+  return { host, size, separator }
+}
+
+export function useFocusChart() {
+  const [focused, focus] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const position = useRef(0)
+  function toggle() {
+    if (!focused) position.current = document.querySelector('main')?.scrollTop ?? 0
+    focus(!focused)
+  }
+  useLayoutEffect(() => {
+    if (!focused) return
+    const main = document.querySelector('main')
+    const exit = button.current
+    exit?.focus({ preventScroll: true })
+    function escape(e: KeyboardEvent) {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || document.querySelector('dialog[open]')) return
+      e.preventDefault()
+      focus(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('keydown', escape)
+      if (main) requestAnimationFrame(() => { main.scrollTop = position.current })
+    }
+  }, [focused])
+  return { focused, toggle, button }
+}
+
+export function useTheme(theme: string) {
+  useLayoutEffect(() => {
+    const media = matchMedia('(prefers-color-scheme: dark)')
+    function apply() {
+      const root = document.documentElement
+      root.dataset.theme = theme === 'system' ? (media.matches ? 'dark' : 'light') : theme
+      root.dataset.priceScheme = 'cn'
+      root.style.colorScheme = root.dataset.theme
+    }
+    apply()
+    media.addEventListener('change', apply)
+    return () => media.removeEventListener('change', apply)
+  }, [theme])
+}
+
+export function useShortcut(open: () => void) {
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k'
+        || document.querySelector('dialog[open]') || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable]'))) return
+      e.preventDefault()
+      open()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open])
+}

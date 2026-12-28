@@ -1,3 +1,4 @@
+import { useCollapsed, useSplit } from '@/hooks/useLayout'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { getStrategies } from '@/api/workflow'
@@ -45,7 +46,8 @@ function StrategyView({ strategy }: { strategy: Strategy }) {
 
 function Catalog({ items, retry }: { items: Strategy[]; retry: () => void }) {
   const [selected, select] = useState('')
-  const [collapsed, collapse] = useState(false)
+  const [collapsed, collapse] = useCollapsed('strategies')
+  const split = useSplit('strategyWidth', '策略目录宽度', 'left', 270)
   const [search, setSearch] = useState('')
   const [kind, setKind] = useState('')
   const [interval, setInterval] = useState('')
@@ -54,8 +56,8 @@ function Catalog({ items, retry }: { items: Strategy[]; retry: () => void }) {
   const active = filtered.find(item => strategyKey(item) === selected) ?? filtered[0]
   if (!items.length) return <section className="bt-empty">尚无已登记策略。<button className="bt-link" onClick={retry}>重新加载</button></section>
   return (
-    <div className="strategy-layout">
-      <aside className="bt-panel strategy-list">
+    <div ref={split.host} className="strategy-layout">
+      <aside className="bt-panel strategy-list" style={collapsed ? undefined : { flexBasis: split.size }}>
         <button className="bt-link" onClick={() => collapse(!collapsed)}>{collapsed ? '展开目录' : '收起目录'}</button>
         {!collapsed && <>
           <input type="search" aria-label="搜索策略" placeholder="搜索名称、标识或版本" value={search} onChange={e => setSearch(e.target.value)} />
@@ -74,6 +76,7 @@ function Catalog({ items, retry }: { items: Strategy[]; retry: () => void }) {
           </button>)}
         </>}
       </aside>
+      {!collapsed && <div {...split.separator} />}
       {active ? <StrategyView key={strategyKey(active)} strategy={active} />
         : <div className="bt-empty">没有匹配的策略。<button className="bt-link" onClick={() => {
           setKind(''); setInterval(''); setSearch(''); collapse(false)

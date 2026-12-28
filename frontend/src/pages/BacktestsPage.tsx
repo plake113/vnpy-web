@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import { getReports, getTasks } from '@/api/backtests'
@@ -6,7 +6,6 @@ import { QueryState } from '@/components/BacktestShared'
 import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
 import { OpenConfig } from '@/components/ResearchActions'
-import { useWorkflow } from '@/stores/workflowStore'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { backtestRoutes } from '@/routes/navigation'
 import type { Page } from '@/types/api'
@@ -121,7 +120,8 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
           {selected.length > 0 && <button className="bt-link" onClick={() => changeSelection([])}>清空</button>}
           {comparison && <button className="bt-link" onClick={() => changeSelection([selected[1], selected[0]])}>交换 A/B</button>}
           {comparison
-            ? <Link className="bt-button" to={backtestRoutes.compare + '?' + comparison} state={{ listSearch: search }}>对比报告</Link>
+            ? <><Link className="bt-button" to={backtestRoutes.compare + '?' + comparison} state={{ listSearch: search }}>对比报告</Link>
+              <Link className="bt-link" target="_blank" rel="noopener" to={backtestRoutes.compare + '?' + comparison}>新标签对比 ↗</Link></>
             : <button className="bt-button" disabled>对比报告</button>}
         </div>
       </div>
@@ -149,7 +149,7 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
                   <td className="bt-number">{summary.closed_trade_count} / {summary.fill_count}</td>
                   <td className="bt-time">{timestamp(created_at)}</td>
                   <td><Link className="bt-link" to={reportPath(run_id)} state={{ listSearch: search }}
-                    title={run_id}>查看报告</Link><small className="bt-id" title={run_id}>{run_id}</small></td>
+                    title={run_id}>查看报告</Link> <Link className="bt-link" target="_blank" rel="noopener" to={reportPath(run_id)}>新标签打开 ↗</Link><small className="bt-id" title={run_id}>{run_id}</small></td>
                 </tr>
               )
             })}
@@ -170,6 +170,14 @@ function Reports({ filters }: { filters: FiltersApplied }) {
 
 function Tasks({ filters }: { filters: FiltersApplied }) {
   const { data, ...state } = useBacktestQuery(getTasks, filters.key)
+  const [params] = useSearchParams()
+  const task = params.get('task_id')
+  const previous = useRef(task)
+  const { retry } = state
+  useEffect(() => {
+    if (!task && previous.current) retry()
+    previous.current = task
+  }, [retry, task])
   if (!data) return <QueryState name="任务记录" {...state} />
   return <ListResults page={data} filtered={filters.filtered}><TaskTable items={data.items} /></ListResults>
 }
@@ -183,7 +191,6 @@ export default function BacktestsPage() {
   const tasks = tab === 'tasks'
   const filters = listFilters(params, tasks)
   const taskId = tasks && params.get('task_id')
-  const editing = useWorkflow(s => !!s.editor)
   function closeTask() {
     if (state?.openedTask) return navigate(-1)
     const next = new URLSearchParams(params)
@@ -205,10 +212,11 @@ export default function BacktestsPage() {
         {tab === 'drafts' ? <LocalDrafts /> : <>
           <Filters key={tab + filters?.key} tasks={tasks} />
           {!filters ? <p role="alert">创建日期区间无效，请调整后查询。</p>
-            : tasks ? <Tasks key={taskId || 'list'} filters={filters} /> : <Reports filters={filters} />}
+            : tasks ? <Tasks filters={filters} /> : <Reports filters={filters} />}
         </>}
       </section>
-      {taskId && !editing && <TaskDrawer id={taskId} close={closeTask} />}
+      {/* 复跑编辑期间保留详情及其焦点返回链。 */}
+      {taskId && <TaskDrawer key={taskId} id={taskId} close={closeTask} />}
     </div>
   )
 }

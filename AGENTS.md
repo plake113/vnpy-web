@@ -37,6 +37,9 @@
   明确运行引用。报告和任务分开查询，禁止按时间或配置猜测关联。#151 已接入策略版本目录、
   共享日线配置、草稿和恢复副本、预检与确认提交、原意图重放、直接来源复跑、权益图与四类
   账本、按有序运行标识对比和首次差异定位。验收见 `docs/design/2026-12-27-newone-workflow.md`。
+  #152 已接入桌面折叠与窄窗菜单、顶栏、分隔线与专注模式、可复访的报告和有序对比，
+  以及 `GET /api/v1/market/instruments`、历史日线 / 分钟图和数据详情。目录仅统计已发布的
+  `ts_major`，主数据不可用时保留行情键和覆盖。验收见 `docs/design/2026-12-27-newone-layout.md`。
   后续范围见 `docs/design/newone-v1-tickets.md`；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
@@ -237,14 +240,14 @@ backend/app/
 frontend/src/      # newone 研究工作区
 ├── main.tsx / App.tsx   createBrowserRouter 与应用外壳
 ├── routes/      index.tsx（路由注册）、navigation.ts（侧栏与工作台共用入口清单）
-├── components/  侧栏与设置、配置抽屉、策略参数、数据检查、任务、草稿、权益图与账本
-├── pages/       WorkbenchPage、ResearchPage、StrategiesPage、BacktestsPage、BacktestReportPage、BacktestComparePage
-├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts
-├── hooks/       useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts
+├── components/  侧栏与顶栏、行情图、标的目录、配置抽屉、策略参数、数据检查、任务、草稿、权益图与账本
+├── pages/       WorkbenchPage、MarketPage、ResearchPage、StrategiesPage、BacktestsPage、BacktestReportPage、BacktestComparePage
+├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts、market.ts
+├── hooks/       useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts、useLayout.ts
 ├── stores/      appStore（toast / 连接状态）、preferencesStore、workflowStore
-├── types/       api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts
-├── utils/       errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts
-├── styles/      tokens.css、base.css、workspace.css、backtests.css、research.css
+├── types/       api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts、market.ts
+├── utils/       errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts、market.ts
+├── styles/      tokens.css、base.css、workspace.css、backtests.css、research.css、market.css
 └── vite-env.d.ts
 ```
 

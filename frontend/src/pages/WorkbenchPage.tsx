@@ -47,7 +47,7 @@ export default function WorkbenchPage() {
           <circle cx="12" cy="12" r="9" />
           <path d="M12 11v5m0-9v.5" />
         </svg>
-        日线回测需预检并确认后才会提交。行情图表和批次质量明细尚未接入。
+        日线回测需预检并确认后才会提交。行情按历史收盘时刻展示，批次质量明细尚未接入。
       </p>
     </>
   )

@@ -1,5 +1,6 @@
 /** 全局偏好（zustand）：主题、涨跌配色、侧栏折叠。 */
 
+import { readPreference, remember } from '@/hooks/useLayout'
 import { create } from 'zustand'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
@@ -14,12 +15,12 @@ interface PreferencesState {
   setRailCollapsed: (collapsed: boolean) => void
 }
 
-/** 占位实现：localStorage 持久化与 `html[data-theme]` 写入待外壳重建时补。 */
+const theme = readPreference('theme')
 export const usePreferencesStore = create<PreferencesState>((set) => ({
-  theme: 'light',
+  theme: theme === 'dark' || theme === 'system' ? theme : 'light',
   priceScheme: 'cn',
-  railCollapsed: false,
-  setTheme: (theme) => set({ theme }),
+  railCollapsed: readPreference('rail') === 'true',
+  setTheme: (theme) => { set({ theme }); remember('theme', theme) },
   setPriceScheme: (priceScheme) => set({ priceScheme }),
-  setRailCollapsed: (railCollapsed) => set({ railCollapsed }),
+  setRailCollapsed: (railCollapsed) => { set({ railCollapsed }); remember('rail', String(railCollapsed)) },
 }))

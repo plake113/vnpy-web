@@ -93,7 +93,7 @@
 .bt [role=alert]:not(.bt-empty) { color: var(--status-danger); flex-basis: 100%; }
 .bt-compare, .bt-footer { padding: 10px 18px; }
 
-.bt-scroll { overflow-x: auto; }
+.bt-scroll { overflow-x: auto; max-width: 100%; min-width: 0; }
 .bt table {
   width: 100%;
   text-align: left;
@@ -179,6 +179,7 @@
 .bt-drawer::backdrop { background: var(--surface-scrim); }
 .bt-drawer .bt-heading { padding-block: 18px 10px; }
 .bt-drawer .bt-heading:first-child {
+  z-index: 2;
   position: sticky;
   top: 0;
   background: var(--surface-raised);
@@ -248,4 +249,14 @@
   .bt .bt-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bt-metrics > div { border: none; padding-inline: 10px; }
   .bt-metrics dd { font-size: 17px; }
+}
+.bt-heading > *, .bt-actions > *, .bt-section { min-width: 0; max-width: 100%; }
+.bt-sticky { top: -26px; padding-top: 12px; }
+@media (max-width: 630px) {
+  .bt-sticky { top: -16px; padding-top: 8px; }
+  .bt-sticky .bt-heading, .bt-sticky .bt-actions { gap: 6px; }
+  .bt-sticky .bt-tabs { gap: 12px; }
+  .bt-sticky .bt-tabs a { padding-block: 8px; }
+  .bt-sticky .bt-heading code { font-size: 11px; }
+  .bt-button { padding-inline: 8px; }
 }

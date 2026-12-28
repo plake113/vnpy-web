@@ -115,7 +115,7 @@ export function ReportContent({ report }: { report: Report }) {
         <p>{report.instrument_key}　日线　实际会话 {sessionDate(sessions.first_session)} 至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日</p>
         <nav className="bt-tabs" aria-label="报告分析">
           {Object.entries(sections).map(([key, label]) =>
-            <Link key={key} to={'?' + new URLSearchParams({ ...Object.fromEntries(params), section: key })} state={state} replace
+            <Link key={key} to={'?' + new URLSearchParams({ ...Object.fromEntries(params), section: key })} state={state}
               aria-current={section === key ? 'location' : undefined}>{label}</Link>)}
         </nav>
       </header>

@@ -31,11 +31,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.market_data import InstrumentRecord
 
 __all__ = [
+    "catalog_metadata",
     "ensure_instrument",
     "get_instrument",
     "list_instruments",
     "save_instruments",
 ]
+
+
+async def catalog_metadata(db: AsyncSession) -> dict[tuple[str, str], InstrumentRecord]:
+    """同一代码优先在市主数据，否则展示最新登记的历史记录。"""
+    statement = select(InstrumentRecord).order_by(
+        InstrumentRecord.delist_date.is_(None), InstrumentRecord.id
+    )
+    return {(row.mic, row.symbol): row for row in await db.scalars(statement)}
 
 
 async def get_instrument(

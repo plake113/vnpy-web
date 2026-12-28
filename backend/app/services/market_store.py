@@ -205,6 +205,15 @@ class AttributedBar:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageStats:
+    """同一标的、同一周期跨全部已发布分区的汇总，时刻为 UTC。"""
+
+    rows: int
+    first_ts: datetime
+    last_ts: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class BarOverview:
     """行情库的月份级概览。
 
@@ -292,6 +301,9 @@ class MarketStore:
         self._temp_dir.mkdir(parents=True, exist_ok=True)
         self._conn.execute(f"SET temp_directory='{_sql_path(self._temp_dir)}'")
         self._instruments: list[InstrumentRecord] = []
+        self._catalog_lock = threading.Lock()
+        self._catalog_files: list[tuple[Path, int, int, int]] = []
+        self._catalog: dict[tuple[str, str], dict[Interval, CoverageStats]] = {}
 
     @property
     def ledger(self) -> MarketLedger:
@@ -675,6 +687,55 @@ class MarketStore:
         ]
 
     # ------------------------------------------------------------------ 读：概览
+
+    def _published_files(self) -> list[tuple[Path, int, int, int]]:
+        base = self._ts_major_dir(Interval.MINUTE)
+        paths = sorted(base.glob("year=????/month=??/data.parquet"))
+        if any(self._merge_target(m)[1] not in paths for m in self._known_minute_months()):
+            raise FileNotFoundError("已发布的分钟行情分区缺失")
+        daily = self._ts_major_dir(Interval.DAILY) / "data.parquet"
+        if daily.is_file():
+            paths.append(daily)
+        result = []
+        for path in paths:
+            stat = path.stat()
+            result.append((path, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        return result
+
+    def instrument_coverage(self) -> dict[tuple[str, str], dict[Interval, CoverageStats]]:
+        """仅聚合已发布主布局。按文件身份复用整次统计，分页不反复扫描历史。"""
+        with self._catalog_lock:
+            files = self._published_files()
+            if files == self._catalog_files:
+                return self._catalog
+            result: dict[tuple[str, str], dict[Interval, CoverageStats]] = {}
+            for path, *_ in files:
+                interval = (
+                    Interval.DAILY
+                    if path.parent == self._ts_major_dir(Interval.DAILY)
+                    else Interval.MINUTE
+                )
+                # 按月释放连接锁，允许同步的 K 线查询穿插执行。
+                try:
+                    rows = self._query(
+                        "SELECT mic, symbol, count(*), min(ts), max(ts) "
+                        "FROM read_parquet(?, hive_partitioning=false) GROUP BY mic, symbol",
+                        [str(path)],
+                    )
+                except duckdb.Error as exc:
+                    raise OSError("行情分区无法读取") from exc
+                for mic, symbol, count, first, last in rows:
+                    periods = result.setdefault((mic, symbol), {})
+                    first, last = _parse_meta_ts(first), _parse_meta_ts(last)
+                    if previous := periods.get(interval):
+                        count += previous.rows
+                        first = min(first, previous.first_ts)
+                        last = max(last, previous.last_ts)
+                    periods[interval] = CoverageStats(count, first, last)
+            if files != self._published_files():
+                raise OSError("行情分区已更新，请重试")
+            self._catalog_files, self._catalog = files, result
+            return result
 
     def overview(self) -> list[BarOverview]:
         """月份级概览：读 ``_meta/month=YYYY-MM.json``，日线单独一条 ``month="d"``。

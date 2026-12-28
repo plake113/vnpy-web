@@ -4,42 +4,17 @@ import { useLocation } from 'react-router-dom'
 
 import Sidebar from '@/components/Sidebar'
 import ConfigDrawer from '@/components/ConfigDrawer'
-import { CopyButton, ResearchStatus } from '@/components/ResearchActions'
+import Toolbar from '@/components/Toolbar'
+import { usePreferencesStore } from '@/stores/preferencesStore'
+import { useNarrow, useTheme } from '@/hooks/useLayout'
+import { ResearchStatus } from '@/components/ResearchActions'
 import { useWorkflow } from '@/stores/workflowStore'
 import ResearchRoutes from '@/routes'
 import { useAppStore } from '@/stores/appStore'
 import '@/styles/workspace.css'
 import '@/styles/backtests.css'
 import '@/styles/research.css'
-
-const beijingTime = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-})
-
-function WorkspaceClock() {
-  const [now, setNow] = useState(() => new Date())
-  useEffect(() => {
-    const untilNextMinute = 60_000 - (Date.now() % 60_000)
-    const timer = window.setTimeout(() => setNow(new Date()), untilNextMinute)
-    return () => window.clearTimeout(timer)
-  }, [now])
-
-  return (
-    <time dateTime={now.toISOString()}>
-      <svg className="icon" aria-hidden="true" viewBox="0 0 24 24">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 7v5l3 2" />
-      </svg>
-      北京时间 {beijingTime.format(now)}
-    </time>
-  )
-}
+import '@/styles/market.css'
 
 function ToastRegion() {
   const toast = useAppStore(state => state.toasts[0])
@@ -61,7 +36,12 @@ function ToastRegion() {
 }
 
 export default function App() {
-  const { pathname } = useLocation()
+  const { pathname, key } = useLocation()
+  const narrow = useNarrow()
+  const [menu, setMenu] = useState(false)
+  const { railCollapsed, setRailCollapsed, theme } = usePreferencesStore()
+  useTheme(theme)
+  useEffect(() => setMenu(false), [key, narrow])
   const editor = useWorkflow(s => s.editor)
   const sync = useWorkflow(s => s.sync)
   useEffect(() => {
@@ -70,23 +50,12 @@ export default function App() {
     return () => window.removeEventListener('storage', sync)
   }, [sync])
   return (
-    <div className="workspace">
-      <Sidebar />
+    <div className={'workspace' + (!narrow && railCollapsed ? ' compact' : '')}>
+      {(!narrow || menu) && <Sidebar menu={narrow} close={() => setMenu(false)} />}
       <ToastRegion />
-      {editor && <ConfigDrawer key={editor.id} editor={editor} />}
       <div className="workspace-body">
-        <header className="workspace-bar">
-          <span>
-            <svg className="icon" aria-hidden="true" viewBox="0 0 24 24">
-              <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" />
-            </svg>
-            量化研究工作区
-          </span>
-          <div className="bt-actions">
-            <CopyButton label="复制地址" text={() => window.location.href} />
-            <WorkspaceClock />
-          </div>
-        </header>
+        <Toolbar narrow={narrow} expanded={narrow ? menu : !railCollapsed}
+          toggle={() => narrow ? setMenu(!menu) : setRailCollapsed(!railCollapsed)} />
         <main key={pathname}>
           <div className="workspace-content">
             <ResearchStatus />
@@ -94,6 +63,7 @@ export default function App() {
           </div>
         </main>
       </div>
+      {editor && <ConfigDrawer key={editor.id} editor={editor} />}
     </div>
   )
 }

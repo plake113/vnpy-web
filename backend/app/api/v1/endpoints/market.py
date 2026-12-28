@@ -10,7 +10,7 @@ K 线 / 概览是只读查询，数据来自 Parquet 行情库（``MarketStore``
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, Response, status
 
@@ -18,16 +18,41 @@ from app.api.deps import (
     MarketDataServiceDep,
     MarketPaginationDep,
     MarketQueryServiceDep,
+    SessionDep,
 )
 from app.domain.enums import Interval
 from app.schemas.common import Page
 from app.schemas.market_data import (
     BarRead,
+    MarketInstrumentPage,
     MarketOverviewRead,
     SubscriptionCreate,
 )
 
 router = APIRouter()
+
+
+@router.get("/instruments", summary="已发布行情标的及可用主数据")
+async def list_instruments(
+    service: MarketQueryServiceDep,
+    session: SessionDep,
+    pagination: MarketPaginationDep,
+    code: Annotated[str, Query(max_length=128)] = "",
+    name: Annotated[str, Query(max_length=128)] = "",
+    market: Annotated[str | None, Query(pattern="^[A-Z0-9]{4}$")] = None,
+    product: Annotated[str, Query(max_length=32)] = "",
+    interval: Literal["1m", "d"] | None = None,
+) -> MarketInstrumentPage:
+    return await service.list_instruments(
+        session,
+        code=code.strip(),
+        name=name.strip(),
+        market=market or "",
+        product=product,
+        interval=interval,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
 
 
 @router.get("/bars", response_model=Page[BarRead], summary="分页查询历史 K 线")

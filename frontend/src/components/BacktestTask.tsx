@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
 import { getTask } from '@/api/backtests'
@@ -14,9 +14,9 @@ function TaskStatus({ task }: { task: TaskSummary | TaskDetail }) {
 }
 
 function TaskReport({ task }: { task: TaskSummary | TaskDetail }) {
-  const { search } = useLocation()
+  const { pathname, search } = useLocation()
   const path = taskReportPath(task)
-  return path && <Link className="bt-link" to={path} state={{ listSearch: search }}>查看报告</Link>
+  return path && <><Link className="bt-link" to={path} state={{ listSearch: pathname === '/backtests' ? search : '?tab=tasks' }}>查看报告</Link> <Link className="bt-link" target="_blank" rel="noopener" to={path}>新标签打开</Link></>
 }
 
 export function TaskTable({ items }: { items: TaskSummary[] }) {
@@ -99,14 +99,20 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
     const timer = window.setTimeout(retry, 1500)
     return () => window.clearTimeout(timer)
   }, [data, retry])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
     return () => element.close()
   }, [])
   return (
     <dialog ref={dialog} className="bt-drawer" aria-labelledby="bt-task-title"
-      onCancel={event => { event.preventDefault(); close() }}>
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
+        event.stopPropagation()
+        event.preventDefault()
+        if (!event.repeat) close()
+      }}
+      onCancel={event => { event.stopPropagation(); event.preventDefault(); close() }}>
       <div className="bt-heading">
         <h2 id="bt-task-title">任务详情</h2>
         <div className="bt-actions">

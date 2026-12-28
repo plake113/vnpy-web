@@ -160,7 +160,7 @@ export default function BacktestComparePage() {
   const candidate = params.get('candidate_run_id')
   return (
     <div className="bt">
-      <title>报告对比 · newone</title>
+      <title>{'报告对比' + (base && candidate ? ' · A ' + base + ' / B ' + candidate : '') + ' · newone'}</title>
       <ReturnLink />
       <h1>报告对比</h1>
       {base && candidate && base !== candidate

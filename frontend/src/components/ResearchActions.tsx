@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 
 import { getTask } from '@/api/backtests'
@@ -11,18 +11,33 @@ import type { ApiError } from '@/utils/errors'
 import { stageText, statusLabels } from '@/utils/backtests'
 import { clearRecovery, localId, saveDraft } from '@/utils/researchStorage'
 
-export function Modal({ title, close, children, wide = false }: {
-  title: string; close: () => void; children: ReactNode; wide?: boolean
+export function Modal({ title, close, children, wide = false, drawer = false }: {
+  title: string; close: () => void; children: ReactNode; wide?: boolean; drawer?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
-    return () => dialog.close()
+    dialog.querySelector<HTMLInputElement>('[data-initial-focus]')?.focus()
+    return () => {
+      // 放弃编辑会同时卸载确认框和编辑器。先还原内层焦点，再交还外层触发按钮。
+      for (const child of Array.from(dialog.querySelectorAll<HTMLDialogElement>('dialog[open]')).reverse()) {
+        child.close()
+      }
+      dialog.close()
+    }
   }, [])
   return (
-    <dialog ref={ref} className={wide ? 'bt bt-drawer research-editor' : 'bt research-dialog'}
-      aria-label={title} onCancel={event => { event.preventDefault(); close() }}>
+    <dialog ref={ref} className={drawer ? 'bt bt-drawer instrument-detail' : wide ? 'bt bt-drawer research-editor' : 'bt research-dialog'}
+      aria-label={title}
+      onKeyDown={event => {
+        // 连续 Escape 时浏览器的原生 cancel 事件可能不可取消。先由最上层处理按键。
+        if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
+        event.stopPropagation()
+        event.preventDefault()
+        if (!event.repeat) close()
+      }}
+      onCancel={event => { event.stopPropagation(); event.preventDefault(); close() }}>
       {children}
     </dialog>
   )

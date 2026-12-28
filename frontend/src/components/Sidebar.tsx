@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
 import { backtestRoutes, sections, type ResearchPageInfo } from '@/routes/navigation'
@@ -23,23 +23,31 @@ function PageLink({ path, name }: { path: PagePath; name: string }) {
   const active = matchPath(path, pathname)
     || (path === '/backtests' && Object.values(backtestRoutes).some(route => matchPath(route, pathname)))
   return (
-    <Link to={path} aria-current={active ? 'page' : undefined}>
+    <Link title={name} aria-label={name} to={path} aria-current={active ? 'page' : undefined}>
       <Icon path={icons[path]} />
-      {name}
+      <span>{name}</span>
     </Link>
   )
 }
 
-export default function Sidebar() {
+export default function Sidebar({ menu, close }: { menu: boolean; close: () => void }) {
+  const panel = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = panel.current
+    if (!dialog) return
+    dialog.showModal()
+    return () => dialog.close()
+  }, [menu])
   const settings = useRef<HTMLDialogElement>(null)
 
-  return (
+  const sidebar = (
     <aside className="sidebar">
       <div className="brand">
         <Icon path="M2 18 9 11 13 15 22 5M15 5h7v7" />
         <span>newone</span>
+        {menu && <button aria-label="关闭菜单" onClick={close}>×</button>}
       </div>
-      <nav aria-label="主导航">
+      <nav aria-label="主导航" onClick={e => { if (menu && (e.target as Element).closest('a')) close() }}>
         <PageLink path="/" name="工作台" />
         {sections.map(({ label, pages }) => (
           <div role="group" aria-label={label} key={label}>
@@ -51,12 +59,12 @@ export default function Sidebar() {
         ))}
       </nav>
       <button
-        className="settings-trigger"
+        className="settings-trigger" title="系统设置" aria-label="系统设置"
         aria-haspopup="dialog"
         onClick={() => settings.current?.showModal()}
       >
         <Icon path="M3 7h5m6 0h7M3 17h9m6 0h3M8 7a3 3 0 1 1 6 0 3 3 0 1 1-6 0M12 17a3 3 0 1 1 6 0 3 3 0 1 1-6 0" />
-        系统设置
+        <span>系统设置</span>
       </button>
       <dialog ref={settings} aria-labelledby="settings-title" className="settings-dialog">
         <form method="dialog">
@@ -67,8 +75,12 @@ export default function Sidebar() {
           <dt>语言</dt><dd>简体中文</dd>
           <dt>时区</dt><dd>北京时间（UTC+8）</dd>
         </dl>
-        <p>外观、工作区与图表偏好暂未接入。</p>
+        <p>通过顶栏切换明暗和侧栏。布局偏好仅保存在本机。</p>
       </dialog>
     </aside>
   )
+  return menu ? <dialog className="nav-menu" aria-label="导航菜单" ref={panel}
+    onCancel={e => { if (e.target === panel.current) { e.preventDefault(); close() } }}>
+    {sidebar}
+  </dialog> : sidebar
 }

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import { useFocusChart, useSplit } from '@/hooks/useLayout'
+import { usePreferencesStore } from '@/stores/preferencesStore'
 import type { IChartApi } from 'lightweight-charts'
 import type { Daily } from '@/types/backtest'
 import { equityRows, formatPercent } from '@/utils/ledger'
@@ -7,6 +9,9 @@ import { equityRows, formatPercent } from '@/utils/ledger'
 const pct = (value?: string | null) => value == null ? '—' : formatPercent(value)
 
 export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
+  const { focused, toggle, button } = useFocusChart()
+  const split = useSplit('equityHeight', '调整权益图高度', 'top', 334)
+  const theme = usePreferencesStore(s => s.theme)
   const [params, setParams] = useSearchParams()
   const { state } = useLocation()
   const rows = useMemo(() => equityRows(a, b), [a, b])
@@ -49,7 +54,7 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
       const graph = createChart(el, {
         autoSize: true, grid: { vertLines: grid, horzLines: grid },
         layout: { background: { type: ColorType.Solid, color: token('surface-canvas') }, textColor: token('text-secondary') },
-        crosshair: { mode: CrosshairMode.Normal }, timeScale: { borderVisible: false },
+        crosshair: { mode: CrosshairMode.Normal }, timeScale: { borderVisible: false, lockVisibleTimeRangeOnResize: true },
         rightPriceScale: { borderVisible: false }, localization: { locale: 'zh-CN' },
       })
       chart.current = graph
@@ -102,7 +107,7 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
       chart.current?.remove()
       chart.current = null
     }
-  }, [rows, visible, normalized, b])
+  }, [rows, visible, normalized, b, theme])
 
   if (!current) return <p>未记录逐日权益。</p>
   const session = current.a
@@ -113,9 +118,10 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
   next.delete('seq')
   next.delete('lot')
   return (
-    <section className="bt-panel equity">
+    <section className={'bt-panel equity chart-panel' + (focused ? ' is-focused' : '')}>
       <div className="bt-heading">
         <h2>权益与回撤</h2>
+        <button ref={button} className="bt-button focus-toggle" onClick={toggle}>{focused ? '退出专注' : '专注查看'}</button>
         <div className="bt-actions">
           {names.map((name, i) => <label key={name}>
             <input type="checkbox" checked={visible[i]} disabled={!visible[1 - i]}
@@ -129,10 +135,11 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
       </div>
       <p className="bt-muted">{rows[0].date} 至 {rows.at(-1)?.date} · {rows.length} 个日期 · 上图{normalized ? '以初始资金为 1' : '金额'}，下图各自回撤率</p>
       {failed && <p role="alert">图表加载失败，可通过下方日期选择器逐日核对。</p>}
-      <div className="chart-frame">
+      <div ref={split.host} className="chart-frame" style={focused ? undefined : { height: split.size }}>
         <div className="chart-host" ref={element} />
         <div ref={marker} className="chart-pin" aria-hidden hidden />
       </div>
+      {!focused && <div {...split.separator} />}
       <div className="bt-actions">
         <label>锁定日期 <select value={locked ?? ''} onChange={e => lock(e.target.value)}>
           <option value="">跟随光标</option>

@@ -3,6 +3,7 @@ import { Link, Route, Routes } from 'react-router-dom'
 import BacktestComparePage from '@/pages/BacktestComparePage'
 import BacktestReportPage from '@/pages/BacktestReportPage'
 import BacktestsPage from '@/pages/BacktestsPage'
+import MarketPage from '@/pages/MarketPage'
 import ResearchPage from '@/pages/ResearchPage'
 import StrategiesPage from '@/pages/StrategiesPage'
 import WorkbenchPage from '@/pages/WorkbenchPage'
@@ -16,7 +17,7 @@ export default function ResearchRoutes() {
         pages.map((page) => (
           <Route key={page.path} path={page.path} element={
             page.path === '/backtests' ? <BacktestsPage />
-              : page.path === '/strategies' ? <StrategiesPage /> : <ResearchPage page={page} />
+              : page.path === '/strategies' ? <StrategiesPage /> : page.path === '/market' ? <MarketPage /> : <ResearchPage page={page} />
           } />
         )),
       )}

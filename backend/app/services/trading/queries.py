@@ -21,9 +21,11 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TypeVar
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
+from app.crud.instruments import catalog_metadata
 from app.crud.trading import (
     get_order as get_order_record,
 )
@@ -47,6 +49,9 @@ from app.schemas.common import Page
 from app.schemas.market_data import (
     BarOverviewRead,
     BarRead,
+    InstrumentCoverage,
+    MarketInstrumentPage,
+    MarketInstrumentRead,
     MarketOverviewRead,
 )
 from app.schemas.trading import (
@@ -59,6 +64,7 @@ from app.schemas.trading import (
 )
 from app.services.market_store import MarketStore
 from app.services.trading.oms import OmsService
+from app.utils.pagination import compute_pages
 
 __all__ = ["MarketQueryService", "TradingQueryService"]
 
@@ -107,10 +113,80 @@ def _require_aware(name: str, value: datetime) -> None:
 
 
 class MarketQueryService:
-    """行情历史查询（Parquet + DuckDB 行情库；PostgreSQL 不再参与）。"""
+    """历史行情只读行情库，目录另关联可用的主数据。"""
 
     def __init__(self, store: MarketStore) -> None:
         self._store = store
+
+    async def list_instruments(
+        self,
+        session: AsyncSession,
+        *,
+        code: str,
+        name: str,
+        market: str,
+        product: str,
+        interval: str | None,
+        page: int,
+        page_size: int,
+    ) -> MarketInstrumentPage:
+        try:
+            coverage = await _in_thread(self._store.instrument_coverage)
+        except (OSError, ValueError) as exc:
+            raise ServiceUnavailableError(
+                "行情分区不完整或正在更新，请重试", code="MARKET_CATALOG_UNAVAILABLE"
+            ) from exc
+        available = True
+        try:
+            metadata = await catalog_metadata(session)
+        except (SQLAlchemyError, OSError):
+            metadata, available = {}, False
+
+        items: list[MarketInstrumentRead] = []
+        total = 0
+        offset = (page - 1) * page_size
+        for (mic, symbol), periods in sorted(coverage.items()):
+            key = f"{symbol}.{mic}"
+            row = metadata.get((mic, symbol))
+            if (
+                (market and mic != market)
+                or (interval and interval not in periods)
+                or ("." in code and code.casefold() != key.casefold())
+                or ("." not in code and code.casefold() not in symbol.casefold())
+                or (name and (not row or name.casefold() not in (row.name or "").casefold()))
+                or (product and (not row or product not in (row.asset_class, row.instrument_type)))
+            ):
+                continue
+            total += 1
+            if total <= offset or len(items) == page_size:
+                continue
+            items.append(
+                MarketInstrumentRead(
+                    instrument_key=key,
+                    symbol=symbol,
+                    exchange=mic,
+                    name=row.name if row else None,
+                    asset_class=row.asset_class if row else None,
+                    instrument_type=row.instrument_type if row else None,
+                    tick_size=row.tick_size if row else None,
+                    lot_size=row.lot_size if row else None,
+                    source=row.source if row else None,
+                    coverage=[
+                        InstrumentCoverage(
+                            interval=period, rows=c.rows, first_ts=c.first_ts, last_ts=c.last_ts
+                        )
+                        for period, c in periods.items()
+                    ],
+                )
+            )
+        return MarketInstrumentPage(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            pages=compute_pages(total, page_size),
+            metadata_available=available,
+        )
 
     async def list_bars(
         self,

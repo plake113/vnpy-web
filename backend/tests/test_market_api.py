@@ -18,7 +18,10 @@ from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.crud.instruments import catalog_metadata
+from app.models.market_data import InstrumentRecord
 from tests.market_seed import minute_row, write_daily, write_minute_month, write_month_meta
 
 
@@ -59,6 +62,82 @@ def seed_market(market_root: Path, *, count: int = 3) -> None:
         first_ts=rows[0][2],
         last_ts=rows[-1][2],
     )
+
+
+async def test_directory_without_metadata(
+    client: AsyncClient, market_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_market(market_root)
+
+    async def unavailable(session: AsyncSession) -> None:
+        raise ConnectionError("private database details")
+
+    monkeypatch.setattr("app.services.trading.queries.catalog_metadata", unavailable)
+    response = await client.get("/api/v1/market/instruments", params={"code": "600000.XSHG"})
+    assert response.status_code == 200
+    body = response.json()
+    assert not body["metadata_available"]
+    assert body["items"][0]["name"] is None
+    assert len(body["items"][0]["coverage"]) == 2
+    assert "private" not in response.text
+
+
+async def test_directory_missing_partition(client: AsyncClient, market_root: Path) -> None:
+    seed_market(market_root)
+    url = "/api/v1/market/instruments"
+    assert (await client.get(url, params={"code": "00000.XSHG"})).json()["total"] == 0
+    write_month_meta(market_root, "2024-02", rows=1, first_ts=moment(), last_ts=moment())
+    response = await client.get(url)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "MARKET_CATALOG_UNAVAILABLE"
+    assert str(market_root) not in response.text
+
+
+async def test_instrument_directory(
+    client: AsyncClient,
+    market_root: Path,
+    db_session: AsyncSession,
+) -> None:
+    seed_market(market_root)
+    write_minute_month(
+        market_root,
+        "2024-02",
+        [minute_row(mic, "600000", datetime(2024, 2, 1, 1, 31), 10.0) for mic in ("XSHE", "XSHG")],
+    )
+    for symbol in ("600000", "999999"):
+        db_session.add(
+            InstrumentRecord(
+                symbol=symbol,
+                mic="XSHG",
+                asset_class="EQUITY",
+                instrument_type="COMMON_STOCK",
+                name="测试甲",
+                source="sample",
+                lot_size=100,
+            )
+        )
+    await db_session.commit()
+    before = {p: p.read_bytes() for p in market_root.rglob("*") if p.is_file()}
+    url = "/api/v1/market/instruments"
+    first = (await client.get(url, params={"page_size": 1})).json()
+    assert first["scope"] == "published_ts_major" and first["metadata_available"]
+    assert first["total"] == first["pages"] == 2
+    unknown = first["items"][0]
+    assert unknown["instrument_key"] == "600000.XSHE"
+    assert unknown["name"] is unknown["lot_size"] is unknown["tick_size"] is None
+    assert (await client.get(url, params={"code": "600000.XSHE"})).json()["items"] == [unknown]
+    second = (await client.get(url, params={"page_size": 1, "page": 2})).json()["items"]
+    params = dict(code="600", name="甲", market="XSHG", product="COMMON_STOCK", interval="d")
+    assert (await client.get(url, params=params)).json()["items"] == second
+    assert second[0]["lot_size"] == 100
+    assert {c["interval"]: c["rows"] for c in second[0]["coverage"]} == {"1m": 4, "d": 1}
+    assert (await client.get(url, params={"interval": "1h"})).status_code == 422
+    assert set(await catalog_metadata(db_session)) == {("XSHG", "600000"), ("XSHG", "999999")}
+    assert {p: p.read_bytes() for p in market_root.rglob("*") if p.is_file()} == before
+    write_minute_month(
+        market_root, "2024-03", [minute_row("XSHG", "600001", datetime(2024, 3, 1, 1, 31), 10.0)]
+    )
+    assert (await client.get(url)).json()["total"] == 3
 
 
 def bars_params(**overrides: str) -> dict[str, str]:

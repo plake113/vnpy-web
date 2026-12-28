@@ -39,7 +39,7 @@ test('工作台和分组侧栏按相同顺序提供研究入口，设置独立�
   assert.equal(nav.replace(/<[^>]*>/g, ''), '工作台市场行情数据研究策略回测')
   assert.deepEqual(links(nav).map(link => link.path), pages.map(([path]) => path))
   assert.deepEqual(links(main).map(link => link.path), pages.slice(1).map(([path]) => path))
-  assert.match(html, /<\/nav><button[^>]*aria-haspopup="dialog"[^>]*>.*?系统设置<\/button>/s)
+  assert.match(html, /<\/nav><button[^>]*aria-haspopup="dialog"[^>]*>.*?系统设置<\/span><\/button>/s)
 })
 
 for (const [path, name] of pages) {
@@ -54,8 +54,10 @@ for (const [path, name] of pages) {
         assert.match(html, /正在读取回测报告列表/)
       } else if (path === '/strategies') {
         assert.match(html, /正在读取策略目录/)
-      } else {
-        assert.match(html, /尚未接入/)
+      } else if (path === '/data') {
+        assert.match(html, /正在读取标的目录/)
+      } else if (path === '/market') {
+        assert.match(html, /历史行情/)
       }
       assert.doesNotMatch(html, /登录|创建项目|实验|模拟交易|下单|收益率|[+-]?\d+(\.\d+)?%/)
     }

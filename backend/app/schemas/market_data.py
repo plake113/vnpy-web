@@ -11,15 +11,21 @@
 from __future__ import annotations
 
 from datetime import datetime as Datetime
+from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.domain.enums import Exchange, Interval
 from app.domain.market import SubscribeRequest
+from app.schemas.common import Page
 
 __all__ = [
     "BarOverviewRead",
     "BarRead",
+    "InstrumentCoverage",
+    "MarketInstrumentPage",
+    "MarketInstrumentRead",
     "MarketOverviewRead",
     "SubscriptionCreate",
 ]
@@ -67,6 +73,31 @@ class BarRead(BaseModel):
     close_price: float
     volume: float
     turnover: float
+
+
+class InstrumentCoverage(BaseModel):
+    interval: Interval
+    rows: int
+    first_ts: Datetime
+    last_ts: Datetime
+
+
+class MarketInstrumentRead(BaseModel):
+    instrument_key: str
+    symbol: str
+    exchange: Exchange
+    name: str | None
+    asset_class: str | None
+    instrument_type: str | None
+    tick_size: Decimal | None
+    lot_size: int | None
+    source: str | None
+    coverage: list[InstrumentCoverage]
+
+
+class MarketInstrumentPage(Page[MarketInstrumentRead]):
+    scope: Literal["published_ts_major"] = "published_ts_major"
+    metadata_available: bool
 
 
 class BarOverviewRead(BaseModel):

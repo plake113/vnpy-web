@@ -52,12 +52,17 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
   const coverage = coverageQuery({ ...f, interval: 'd' })
   const blocker = useBlocker(() => {
     const state = useWorkflow.getState()
-    return !!state.editor && (state.sending || (state.dirty && !state.pending))
+    return !!state.editor
   })
   const blocked = blocker.state === 'blocked'
   useEffect(() => {
-    if (blocker.state === 'blocked' && pending) blocker.reset()
-  }, [blocker, pending])
+    if (blocker.state !== 'blocked') return
+    if (sending) blocker.reset()
+    else if (!dirty || pending) {
+      finish()
+      blocker.proceed()
+    }
+  }, [blocker, dirty, pending, sending, finish])
   function cancelLeave() {
     setLeaving(false)
     if (blocked) blocker.reset()
