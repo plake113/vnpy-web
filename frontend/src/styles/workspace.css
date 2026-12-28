@@ -145,7 +145,7 @@
 .workspace-bar [type=search] { width: 100%; margin: 16px 0; background: var(--surface-sunken); padding: 10px; border: 1px solid var(--control-track); }
 .tool-row { display: grid; gap: 4px; width: 100%; padding: 10px; text-align: left; border-radius: var(--r-control); }
 .tool-row:hover { background: var(--surface-hover); }
-.tool-row[aria-current=true], .tool-row[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.tool-row.selected, .tool-row[aria-current=true], .tool-row[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
 .workspace.compact { --rail-w: var(--rail-w-collapsed); }
 .compact .sidebar :is(.nav-label, a > span, .brand > span, .settings-trigger > span) { display: none; }
 .compact .sidebar :is(a,.brand,.settings-trigger) { justify-content: center; padding: 0; }
@@ -186,59 +186,18 @@
   line-height: 24px;
 }
 
-.entry-section {
-  margin-top: 26px;
-}
-
-.entry-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
-  margin-top: 12px;
-}
-
-.entry,
 .page-scope {
   border: 1px solid var(--border-workspace);
   border-radius: var(--r-panel);
   background: var(--surface-raised);
 }
 
-.entry {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 22px 5%;
-  min-height: clamp(152px, 21vh, 196px);
-  background: linear-gradient(105deg, var(--surface-raised) 38%, var(--illustration-wash));
-}
-
-.entry h3 {
-  font-size: 19px;
-  font-weight: 650;
-}
-
-.entry p,
 .page-scope p,
 .settings-dialog p {
   color: var(--text-secondary);
   margin-top: 7px;
   line-height: 1.7;
 }
-
-.entry .icon {
-  display: block;
-  color: var(--accent);
-  margin-top: 24px;
-  width: 22px;
-  height: 22px;
-}
-
-.entry:is(:hover, :focus-visible) {
-  border-color: var(--illustration-shade);
-}
-
 
 .section-art {
   display: block;
@@ -347,30 +306,16 @@
 
 @media (max-width: 1000px) {
   .workspace { --rail-w: 164px; }
-  .entry-list { gap: 12px; }
-  .entry p { font-size: 13px; }
-  .entry .section-art { width: 33%; }
 }
 
-@media (max-width: 830px) {
-  .entry-list { grid-template-columns: minmax(0, 1fr); }
-  .entry { min-height: 128px; padding-block: 16px; }
-  .entry .section-art { max-width: 132px; }
-  .entry .icon { margin-top: 12px; }
-}
 
 @media (max-width: 630px) {
   .workspace-body { --gutter: 14px; }
   .workspace main { padding-block: 16px; }
   .workspace h1 { font-size: 21px; }
-  .entry-section { margin-top: 16px; }
-  .entry h3 { font-size: 16px; }
   .workspace .scope-note { align-items: flex-start; }
 }
 
-@media (max-width: 369px) {
-  .entry .section-art { display: none; }
-}
 
 .appearance { display: grid; gap: 16px; margin-block: 18px; }
 .appearance fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
@@ -413,4 +358,32 @@
 @media (max-width: 380px) {
   .workspace-bar > strong { display: none; }
   .workspace-bar { justify-content: space-between; }
+}
+.workspace-bar em { font-size: 12px; font-style: normal; white-space: nowrap; }
+.workspace-bar > button { position: relative; white-space: nowrap; }
+.system-label[data-state=正常] { color: var(--status-success); }
+.system-label[data-state=连接中断], .system-label[data-state=部分异常] { color: var(--status-danger); }
+.task-progress { color: var(--accent); }
+.notice-count {
+  position: absolute; right: -6px; top: -4px; padding: 1px 5px; line-height: 15px;
+  background: var(--accent); color: var(--text-on-accent); border-radius: var(--r-pill);
+}
+.workspace-bar .research-dialog[aria-label=通知] {
+  margin: 0 0 0 auto; height: 100%; max-height: 100%; width: min(380px, 100%); border-radius: 0;
+}
+.workspace-bar .research-dialog[aria-label=通知] > .bt-heading { margin-bottom: 16px; }
+.workspace-bar .research-dialog .tool-row { border-bottom: 1px solid var(--border-workspace); }
+.local-warning { padding: 10px; background: var(--status-warning-soft); color: var(--status-warning); }
+@media (max-width: 1320px) {
+  .workspace-bar:has(.task-progress) time { display: none; }
+  .workspace-bar:has(.task-progress) > strong { display: inline; }
+}
+@media (max-width: 1160px) {
+  .workspace-bar:has(.task-progress) > button span { display: none; }
+}
+@media (max-width: 600px) {
+  .workspace-bar em.system-label { font-size: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .workspace-bar:has(.task-progress) > strong { display: none; }
+  .workspace-bar .task-progress { max-width: 23vw; text-overflow: ellipsis; overflow: hidden; }
+  .workspace-bar > button { padding-inline: 5px; gap: 2px; }
 }

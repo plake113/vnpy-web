@@ -63,3 +63,7 @@ export const getDaily = ledger<Daily>('daily')
 export const getPositions = ledger<LedgerRow>('positions')
 export const getExecutions = ledger<Execution>('executions')
 export const getTrades = ledger<Trade>('trades')
+
+// 首页按不同来源的时刻混排，必须先完整读取各自分页，不能只拼两个首页。
+export const allReports = (_: string, signal: AbortSignal) => readPages<ReportSummary>('/backtests', signal)
+export const allTasks = (_: string, signal: AbortSignal) => readPages<TaskSummary>('/backtest-tasks', signal)

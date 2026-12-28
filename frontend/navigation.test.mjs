@@ -38,7 +38,7 @@ test('工作台和分组侧栏按相同顺序提供研究入口，设置独立�
   const main = html.match(/<main\b[^>]*>(.*?)<\/main>/s)[1]
   assert.equal(nav.replace(/<[^>]*>/g, ''), '工作台市场行情数据研究策略回测')
   assert.deepEqual(links(nav).map(link => link.path), pages.map(([path]) => path))
-  assert.deepEqual(links(main).map(link => link.path), pages.slice(1).map(([path]) => path))
+  assert.deepEqual(links(main.match(/<nav[^>]*aria-label="研究入口"[^>]*>(.*?)<\/nav>/s)[1]).map(link => link.path), pages.slice(1).map(([path]) => path))
   assert.match(html, /<\/nav><button[^>]*aria-haspopup="dialog"[^>]*>.*?系统设置<\/span><\/button>/s)
 })
 
@@ -55,7 +55,7 @@ for (const [path, name] of pages) {
       } else if (path === '/strategies') {
         assert.match(html, /正在读取策略目录/)
       } else if (path === '/data') {
-        assert.match(html, /正在读取标的目录/)
+        assert.match(html, /正在读取行情概览/)
       } else if (path === '/market') {
         assert.match(html, /历史行情/)
       }

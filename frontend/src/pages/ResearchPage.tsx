@@ -1,12 +1,45 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
+import { getInventory, type InventoryRow } from '@/api/market'
+import { useBacktestQuery } from '@/hooks/useBacktestQuery'
+import { Figure, QueryState } from '@/components/BacktestShared'
+import { timestamp } from '@/utils/backtests'
 import { coverageQuery, DataCheck } from '@/components/DataCheck'
 import { OpenConfig } from '@/components/ResearchActions'
-import InstrumentCatalog from '@/components/InstrumentCatalog'
 import type { ResearchPageInfo } from '@/routes/navigation'
+
+const InstrumentCatalog = lazy(() => import('@/components/InstrumentCatalog'))
+const tabs = { overview: '概览', instruments: '标的管理', quality: '质量检查', maintenance: '数据维护' }
+
+export function Inventory({ daily, bars }: { daily: InventoryRow | null; bars: InventoryRow[] }) {
+  return <section className="inventory">
+    <h2>全库行情覆盖</h2>
+    <p>按北京时间显示首尾收盘时刻。全库覆盖不能证明单一标的在区间内连续。</p>
+    {!daily && <p>暂无日线记录</p>}
+    {!bars.length && <p>暂无分钟线记录</p>}
+    {(daily || bars.length > 0) && <div className="bt-scroll">
+      <table><thead><tr><th>周期</th><th className="bt-number">记录数（根）</th>
+        <th>首次收盘</th><th>末次收盘</th></tr></thead>
+        <tbody>{[...(daily ? [daily] : []), ...bars].map(row => <tr key={row.month}>
+          <td>{row.month === 'd' ? '日线' : '1 分钟 · ' + row.month}</td>
+          <td className="bt-number"><Figure value={row.rows} format="count" /></td>
+          <td>{timestamp(row.first_ts)}</td><td>{timestamp(row.last_ts)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+    <p>概览未提供标的数量、品种分布、存储占用和最近维护记录，均待核实。</p>
+    <Link className="bt-link" to="?tab=quality">检查单标的历史覆盖 →</Link>
+  </section>
+}
+
+function Overview() {
+  const { data, ...state } = useBacktestQuery(getInventory, '')
+  return data ? <Inventory {...data} /> : <QueryState name="行情概览" {...state} />
+}
 
 export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo, { path: '/data' }> }) {
   const [params] = useSearchParams()
+  const tab = params.get('tab') ?? (params.has('instrument_key') ? 'quality' : 'overview')
   const [selection, setSelection] = useState({
     instrument_key: params.get('instrument_key') ?? '', start_date: params.get('start_date') ?? '',
     end_date: params.get('end_date') ?? '', interval: params.get('interval') === '1m' ? '1m' : 'd',
@@ -19,7 +52,14 @@ export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo,
   }
   return <div className="bt research">
     <title>{page.name + ' · newone'}</title><h1>{page.name}</h1>
-    <details className="bt-panel" open={!!params.get('instrument_key')}>
+    <nav className="bt-tabs" aria-label="数据页">
+      {Object.entries(tabs).map(([key, label]) => {
+        const next = new URLSearchParams(params)
+        next.set('tab', key)
+        return <Link key={key} to={'?' + next} aria-current={tab === key ? 'location' : undefined}>{label}</Link>
+      })}
+    </nav>
+    {tab === 'quality' ? <details className="bt-panel" open>
       <summary className="catalog-tools">检查历史覆盖</summary>
       <div className="strategy-body">
       <div className="research-fields">
@@ -42,7 +82,10 @@ export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo,
       {query && <DataCheck query={query} />}
       <p className="bt-muted">批次质量明细待核实。</p>
       </div>
-    </details>
-    <InstrumentCatalog />
+    </details> : tab === 'instruments' ? <Suspense fallback={<p>正在打开标的目录…</p>}><InstrumentCatalog /></Suspense> : tab === 'maintenance'
+      ? <section className="inventory"><h2>数据维护</h2>
+        <p>维护历史与最近一次处理时间待核实。此处只读，导入和合并仍通过命令行完成。</p>
+        <Link className="bt-link" to="?tab=overview">返回全库概览</Link></section>
+      : <Overview />}
   </div>
 }

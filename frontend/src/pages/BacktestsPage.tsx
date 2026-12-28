@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import { getReports, getTasks } from '@/api/backtests'
-import { Figure, QueryState } from '@/components/BacktestShared'
+import { Figure, QueryState, RunPreview } from '@/components/BacktestShared'
 import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
 import { CopyButton, OpenConfig } from '@/components/ResearchActions'
@@ -103,6 +103,7 @@ function ListResults<T>({ page, filtered, children }: {
 export function ReportTable({ items }: { items: ReportSummary[] }) {
   const { search } = useLocation()
   const [params, setParams] = useSearchParams()
+  const [preview, showPreview] = useState('')
   const selected = [...new Set(params.getAll('pick').filter(Boolean))].slice(0, 2)
   function changeSelection(ids: string[]) {
     const next = new URLSearchParams(params)
@@ -125,6 +126,7 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
             : <button className="bt-button" disabled>对比报告</button>}
         </div>
       </div>
+      {preview && items.some(item => item.run_id === preview) && <RunPreview key={preview} id={preview} search={search} />}
       <div className="bt-scroll">
         <table>
           <thead><tr>
@@ -143,6 +145,8 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
                     onChange={() => changeSelection(picked ? selected.filter(id => id !== run_id) : [...selected, run_id])} />
                     <Link className="bt-link" to={reportPath(run_id)} state={{ listSearch: search }}
                       title={run_id}>查看报告</Link>
+                    <button className="bt-link" aria-expanded={preview === run_id}
+                      onClick={() => showPreview(preview === run_id ? '' : run_id)}>{preview === run_id ? '收起' : '预览'}</button>
                   </div></td>
                   <td><strong>{strategy.id}</strong><small>版本 {strategy.version} · 包 v{schema_version}</small></td>
                   <td>{instrument_key}</td>

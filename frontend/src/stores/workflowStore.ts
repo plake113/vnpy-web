@@ -7,6 +7,7 @@ import {
   clearRecovery, forgetIntent, lastTaskKey, localId, persistIntent, readIntent,
   readRecovery, saveDraft, saveRecovery,
 } from '@/utils/researchStorage'
+import { useWorkbench } from './workbenchStore'
 import { useAppStore } from './appStore'
 
 interface Workflow {
@@ -48,6 +49,7 @@ export const useWorkflow = create<Workflow>((set, get) => ({
     set({ storageError, draftVersion: get().draftVersion + 1 })
   },
   begin(editor, restored = false) {
+    if (editor.savedAt) useWorkbench.getState().visit({ kind: 'draft', id: editor.id })
     set({ editor, dirty: restored, submissionError: undefined })
   },
   change(update) {
@@ -65,6 +67,7 @@ export const useWorkflow = create<Workflow>((set, get) => ({
     if (!editor || get().pending) return false
     try {
       const draft = saveDraft(editor)
+      useWorkbench.getState().visit({ kind: 'draft', id: draft.id })
       set({ editor: draftEditor(draft), dirty: false, draftVersion: get().draftVersion + 1 })
       try {
         clearRecovery(editor.id)

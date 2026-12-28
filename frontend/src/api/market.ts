@@ -42,3 +42,20 @@ export async function getRawBars(query: string, signal: AbortSignal) {
   verifyBars(data.items, query)
   return data
 }
+
+export interface InventoryRow {
+  month: string
+  rows: number
+  first_ts: string
+  last_ts: string
+}
+
+export async function getInventory(_: string, signal: AbortSignal) {
+  const { data } = await http.get<{ daily: InventoryRow | null; bars: InventoryRow[] }>('/market/overview', { signal })
+  if (!Array.isArray(data?.bars) || !('daily' in data) || [...data.bars, ...(data.daily === null ? [] : [data.daily])]
+    .some(row => !row || !Number.isSafeInteger(row.rows) || row.rows < 0 || !Number.isFinite(Date.parse(row.first_ts))
+      || !Number.isFinite(Date.parse(row.last_ts)) || Date.parse(row.first_ts) > Date.parse(row.last_ts))) {
+    throw new ApiError({ code: 'INVALID_RESPONSE', message: '行情概览无效' })
+  }
+  return data
+}

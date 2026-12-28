@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
+import { useWorkbench } from '@/stores/workbenchStore'
 import { getTask } from '@/api/backtests'
 import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
@@ -93,6 +94,10 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
 export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const { data, ...state } = useBacktestQuery(getTask, id)
+  const viewed = data?.task.task_id
+  useEffect(() => {
+    if (viewed) useWorkbench.getState().visit({ kind: 'task', id: viewed })
+  }, [viewed])
   const retry = state.retry
   useEffect(() => {
     if (!data || data.task.finished_at || data.task.recovery_required) return

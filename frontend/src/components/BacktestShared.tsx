@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 
+import { useWorkbench } from '@/stores/workbenchStore'
 import { useAppStore } from '@/stores/appStore'
 import { formatValue, trend, type Format } from '@/utils/financial'
 import { diagnostic, requestNumber } from '@/utils/backtests'
@@ -67,6 +68,7 @@ export function QueryState({ name, error, retry }: {
 
 export function ReturnLink() {
   const { state } = useLocation()
+  if (state?.workbench) return <Link className="bt-link" to="/">← 返回工作台</Link>
   if (typeof state?.comparison === 'string') return (
     <Link className="bt-link" to={{ pathname: '/backtests/compare', search: state.comparison }}
       state={{ listSearch: state.listSearch }}>← 返回对比</Link>
@@ -86,4 +88,18 @@ export function Facts({ rows }: { rows: [string, ReactNode][] }) {
       ))}
     </dl>
   )
+}
+
+export function Favorite({ id }: { id: string }) {
+  const active = useWorkbench(s => s.favorites.includes(id))
+  const favorite = useWorkbench(s => s.favorite)
+  return <button className="bt-button" aria-pressed={active} onClick={() => favorite(id, !active)}>
+    {active ? '★ 取消收藏' : '☆ 收藏报告'}
+  </button>
+}
+
+const Preview = lazy(() => import('./RunPreview'))
+
+export function RunPreview(props: { id: string; search?: string; home?: boolean }) {
+  return <Suspense fallback={<p className="bt-empty">正在打开摘要…</p>}><Preview {...props} /></Suspense>
 }

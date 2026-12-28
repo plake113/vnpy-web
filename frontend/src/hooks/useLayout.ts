@@ -130,13 +130,22 @@ export function useTheme(theme: string, priceScheme: string, density: string) {
   return resolved
 }
 
-export function useShortcut(open: () => void) {
+export function shortcut(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.repeat || e.altKey) return
+  if (e.metaKey) return !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'k' ? 'commands' : undefined
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'l') return 'sidebar'
+  if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'k') return 'commands'
+  if (!e.ctrlKey && e.key === '?') return 'help'
+}
+
+export function useShortcut(open: (action: 'commands' | 'sidebar' | 'help') => void) {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k'
-        || document.querySelector('dialog[open]') || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable]'))) return
+      const action = shortcut(e)
+      if (!action || document.querySelector('dialog[open]') || (e.target instanceof Element
+        && e.target.closest('input,textarea,select,[contenteditable],[role=textbox]'))) return
       e.preventDefault()
-      open()
+      open(action)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

@@ -1,14 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { useLayoutEffect, useRef, type ReactNode, type Ref } from 'react'
 
-import { getTask } from '@/api/backtests'
-import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { useOpenEditor, useSubmit } from '@/hooks/useWorkflow'
 import { useAppStore } from '@/stores/appStore'
 import { draftEditor, useWorkflow } from '@/stores/workflowStore'
 import type { Configuration, Draft, Editor, Intent } from '@/types/workflow'
 import type { ApiError } from '@/utils/errors'
-import { stageText, statusLabels } from '@/utils/backtests'
 import { clearRecovery, localId, saveDraft } from '@/utils/researchStorage'
 
 export function Modal({ title, close, children, wide = false, drawer = false }: {
@@ -43,8 +39,8 @@ export function Modal({ title, close, children, wide = false, drawer = false }: 
   )
 }
 
-export function OpenConfig({ origin, values, draft, note, children, className = 'bt-button primary' }: {
-  origin: string; values?: Partial<Configuration>; draft?: Draft; note?: string; children: ReactNode; className?: string
+export function OpenConfig({ trigger, origin, values, draft, note, children, className = 'bt-button primary' }: {
+  trigger?: Ref<HTMLButtonElement>; origin: string; values?: Partial<Configuration>; draft?: Draft; note?: string; children: ReactNode; className?: string
 }) {
   const { start, open, choice, setChoice } = useOpenEditor()
   const recovery = useWorkflow(s => s.recovery)
@@ -59,7 +55,7 @@ export function OpenConfig({ origin, values, draft, note, children, className = 
     } catch { push('无法保存恢复副本，请继续编辑原配置。', 'error') }
   }
   return <>
-    <button type="button" className={className} disabled={!!pending}
+    <button ref={trigger} type="button" className={className} disabled={!!pending}
       onClick={() => draft ? open(draftEditor(draft)) : start(origin, values, note)}>{children}</button>
     {choice && recovery && (
       <Modal title="处理恢复副本" close={() => setChoice(undefined)}>
@@ -113,27 +109,12 @@ export function PendingNotice({ pending, sending, submissionError, replay }: {
   </div>
 }
 
-function TrackedTask({ id }: { id: string }) {
-  const { data, error, retry } = useBacktestQuery(getTask, id)
-  const task = data?.task
-  useEffect(() => {
-    if (!task || task.finished_at || task.recovery_required) return
-    const handle = window.setTimeout(retry, 2000)
-    return () => window.clearTimeout(handle)
-  }, [task, retry])
-  return <Link className="bt-link" to={'/backtests?tab=tasks&task_id=' + encodeURIComponent(id)}>
-    {task ? task.recovery_required ? '发布待核对' : statusLabels[task.status] + ' · ' + stageText(task)
-      : error ? '任务查询失败' : '最近任务'}
-  </Link>
-}
-
 export function ResearchStatus() {
-  const { recovery, pending, editor, storageError, lastTask } = useWorkflow()
+  const { recovery, pending, editor, storageError } = useWorkflow()
   const { open } = useOpenEditor()
   return (
     <div className="bt research-status">
       <div className="bt-actions">
-        {lastTask && <TrackedTask id={lastTask} />}
         {!editor && !pending && recovery &&
           <button className="bt-button" onClick={() => open(recovery, true)}>恢复编辑 · {recovery.name || recovery.origin}</button>}
       </div>

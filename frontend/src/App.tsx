@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation } from 'react-router-dom'
 
 import Sidebar from '@/components/Sidebar'
-import ConfigDrawer from '@/components/ConfigDrawer'
 import Toolbar from '@/components/Toolbar'
 import { readAppearance, usePreferencesStore } from '@/stores/preferencesStore'
 import { useNarrow, useTheme } from '@/hooks/useLayout'
@@ -15,6 +14,10 @@ import '@/styles/workspace.css'
 import '@/styles/backtests.css'
 import '@/styles/research.css'
 import '@/styles/market.css'
+import '@/styles/workbench.css'
+import { syncWorkbench, useWorkbench } from '@/stores/workbenchStore'
+
+const ConfigDrawer = lazy(() => import('@/components/ConfigDrawer'))
 
 function ToastRegion() {
   const toast = useAppStore(state => state.toasts[0])
@@ -43,11 +46,15 @@ export default function App() {
   const { railCollapsed, setRailCollapsed, theme, priceScheme, density } = usePreferencesStore()
   const resolved = useTheme(theme, priceScheme, density)
   useEffect(() => setMenu(false), [key, narrow])
+  const temporary = useWorkbench(s => s.temporary)
   const editor = useWorkflow(s => s.editor)
   const sync = useWorkflow(s => s.sync)
   useEffect(() => {
     sync()
+    useWorkbench.getState().sync()
     function onStorage(event: StorageEvent) {
+      syncWorkbench(event)
+      if (event.key?.startsWith('newone.workbench.')) return
       if (!event.key || /^newone\.layout\.(theme|priceScheme|density)$/.test(event.key)) {
         usePreferencesStore.setState(readAppearance())
       }
@@ -65,12 +72,15 @@ export default function App() {
           toggle={() => narrow ? setMenu(!menu) : setRailCollapsed(!railCollapsed)} />
         <main key={pathname}>
           <div className="workspace-content">
+            {temporary && <p className="local-warning" role="alert">本机工作台存储不可用或记录损坏，收藏、最近访问和通知变更仅本次有效。</p>}
             <ResearchStatus />
             <ResearchRoutes />
           </div>
         </main>
       </div>
-      {editor && <ConfigDrawer key={editor.id} editor={editor} />}
+      {editor && <Suspense fallback={<div className="workspace-toast" role="status">正在打开配置…</div>}>
+        <ConfigDrawer key={editor.id} editor={editor} />
+      </Suspense>}
     </div>
   )
 }

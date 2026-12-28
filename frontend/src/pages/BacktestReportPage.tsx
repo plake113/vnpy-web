@@ -1,7 +1,9 @@
+import { useEffect } from 'react'
+import { useWorkbench } from '@/stores/workbenchStore'
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 
 import { getReport } from '@/api/backtests'
-import { Facts, Figure, QueryState, ReturnLink } from '@/components/BacktestShared'
+import { Facts, Favorite, Figure, QueryState, ReturnLink } from '@/components/BacktestShared'
 import { OpenConfig, CopyButton } from '@/components/ResearchActions'
 import { ReportEquity, RunLedger } from '@/components/RunLedger'
 import { fromReport } from '@/utils/configuration'
@@ -131,6 +133,7 @@ export function ReportContent({ report }: { report: Report }) {
         <div className="bt-heading">
           <ReturnLink />
           <div className="bt-actions">
+            <Favorite id={report.run_id} />
             <CopyButton text={() => report.run_id} label="复制运行标识" />
             <OpenConfig origin="报告复跑" values={fromReport(report)}
               note={report.strategy.parameters == null || report.unrecorded_fields.length
@@ -163,6 +166,15 @@ export function ReportContent({ report }: { report: Report }) {
 export default function BacktestReportPage() {
   const { runId = '' } = useParams()
   const { data, ...state } = useBacktestQuery(getReport, runId)
+  const { search } = useLocation()
+  useEffect(() => {
+    if (!data) return
+    const params = new URLSearchParams(search)
+    for (const key of [...params.keys()]) {
+      if (!['section', 'ledger', 'date', 'lot', 'seq'].includes(key)) params.delete(key)
+    }
+    useWorkbench.getState().visit({ kind: 'report', id: data.run_id, search: params.toString() })
+  }, [data, search])
   return (
     <div className="bt">
       <title>{'回测报告 · ' + runId + ' · newone'}</title>
