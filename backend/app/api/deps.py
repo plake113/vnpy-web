@@ -98,7 +98,13 @@ def get_market_store() -> MarketStore:
     DuckDB 是进程内库、连接不跨进程复用，因此用一个模块级 ``lru_cache`` 而不是
     ``app.state``：测试可以用 ``dependency_overrides`` 换成 ``tmp_path`` 下的微型数据集。
     """
-    return MarketStore(get_settings().market_root)
+    try:
+        # Web 只读查询不能触发行情事务恢复。
+        return MarketStore(get_settings().market_root, recover=False)
+    except (ValueError, OSError) as exc:
+        raise ServiceUnavailableError(
+            "行情库暂不可读，请核对结构和待处理事务", code="MARKET_STORE_UNAVAILABLE"
+        ) from exc
 
 
 MarketStoreDep = Annotated[MarketStore, Depends(get_market_store)]

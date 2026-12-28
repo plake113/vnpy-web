@@ -9,7 +9,7 @@ K 线 / 概览是只读查询，数据来自 Parquet 行情库（``MarketStore``
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, Response, status
@@ -18,6 +18,7 @@ from app.api.deps import (
     MarketDataServiceDep,
     MarketPaginationDep,
     MarketQueryServiceDep,
+    MarketStoreDep,
     SessionDep,
 )
 from app.domain.enums import Interval
@@ -28,8 +29,26 @@ from app.schemas.market_data import (
     MarketOverviewRead,
     SubscriptionCreate,
 )
+from app.schemas.market_inspection import BatchRead, InspectionRead
+from app.services.market_inspection import inspect_market, list_maintenance
 
 router = APIRouter()
+
+
+@router.get("/maintenance", summary="按记账时间倒序查看已提交导入批次")
+def maintenance(store: MarketStoreDep, pagination: MarketPaginationDep) -> Page[BatchRead]:
+    return list_maintenance(store, pagination.page, pagination.page_size)
+
+
+@router.get("/inspection", summary="只读核对申请区间的覆盖、来源与回测数据条件")
+def inspect_interval(
+    store: MarketStoreDep,
+    instrument_key: Annotated[str, Query(min_length=1, max_length=128)],
+    interval: Literal["1m", "d"],
+    start_date: date,
+    end_date: date,
+) -> InspectionRead:
+    return inspect_market(store, instrument_key, Interval(interval), start_date, end_date)
 
 
 @router.get("/instruments", summary="已发布行情标的及可用主数据")

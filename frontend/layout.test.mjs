@@ -89,3 +89,68 @@ test('布局偏好与运行地址分离，收窄不覆盖之前的大小', () =>
   }
   assert.doesNotMatch(html, /Idempotency-Key|watchWidth/)
 })
+
+test('额外指标默认关闭，完整窗口起算，MACD 先预热慢线再预热信号', async () => {
+  const { defaults, calculate, validate } = await load('utils/indicators.ts')
+  const rows = [1,2,3,4,5].map((close_price,i) => ({...bar(i), close_price,high_price:close_price,low_price:close_price}))
+  const layers = defaults()
+  assert.deepEqual(layers.filter(l=>l.enabled).map(l=>l.id), ['MA5','MA10','MA20','MA60','VOL'])
+  const series = (id, params) => calculate(rows,{...layers.find(l=>l.id===id),params,enabled:true}).map(l=>l.values)
+  assert.deepEqual(series('EMA',[3])[0],[null,null,2,3,4])
+  assert.deepEqual(series('BOLL',[2,2]).map(v=>v[1]),[1.5,2.5,0.5])
+  assert.deepEqual(series('MACD',[2,3,2]).map(v=>v[3]),[0.5,0.5,0])
+  assert.deepEqual(series('RSI',[2])[0],[null,null,100,100,100])
+  assert.deepEqual(series('KDJ',[2,2,2]).map(v=>v[1]),[75,62.5,100])
+  assert.match(validate({...layers.find(l=>l.id==='MACD'),params:[9,6,2]}),/快/)
+  assert.match(validate({...layers[0],params:[0]}),/周期/)
+})
+
+test('自选分组与访问记录独立，移动不复制，失效的组名和重复添加有反馈', async () => {
+  const { updateWatch, newWatch } = await load('utils/watch.ts')
+  const a='600000.XSHG', b='600000.XSHE'
+  let state = newWatch()
+  const apply = (type,value,target) => state=updateWatch(state,{type,value,target})
+  apply('add',a); apply('add',b)
+  assert.throws(()=>apply('add',a),/已在/)
+  assert.throws(()=>apply('rename','  '),/名称/)
+  apply('move',b,a); apply('new','组二'); apply('add',a); apply('rename','跟踪')
+  apply('visit',a); apply('visit',b); apply('visit',a); apply('remove',a)
+  assert.deepEqual(state.recent,[a,b])
+  assert.deepEqual(state.groups.map(g=>g.keys),[[b,a],[]])
+})
+
+test('测量首尾按时间排序，方向相反时价差取反，选区只恢复实际存在的两端', async () => {
+  const { measure, restoreRange, dailyValues } = await load('utils/drawings.ts')
+  const a = { time:bar(1).datetime,price:11 }, b = { time:bar(3).datetime,price:13 }
+  assert.deepEqual(measure(a,b),{start:a.time,end:b.time,delta:2})
+  assert.deepEqual(measure(b,a),{start:a.time,end:b.time,delta:-2})
+  assert.deepEqual(restoreRange([b.time,a.time],[bar(1),bar(2),bar(3)]),[a.time,b.time])
+  assert.deepEqual(restoreRange([b.time,a.time],[bar(1),bar(2)]),[])
+  assert.deepEqual(dailyValues(instrument_key,[]),{instrument_key})
+  assert.deepEqual(dailyValues(instrument_key,[a.time,b.time]),{instrument_key,start_date:'2024-01-02',end_date:'2024-01-02'})
+})
+
+test('区间检查只读且绑定标的、周期和申请区间，拒绝串标及日期错位', async () => {
+  const { getInspection } = await load('api/market.ts')
+  const params={instrument_key,interval:'1m',start_date:'2024-01-02',end_date:'2024-01-02'}
+  const result={...params,days:[{day:params.start_date,actual:0}],rows:0,batches:[]}
+  http.defaults.adapter=async config=>{
+    assert.equal(config.method,'get')
+    assert.equal(config.url,'/market/inspection')
+    return response(config,result)
+  }
+  const key=new URLSearchParams(params).toString()
+  assert.equal((await getInspection(key,signal)).instrument_key,instrument_key)
+  result.instrument_key='600000.XSHE'
+  await assert.rejects(getInspection(key,signal))
+  result.instrument_key=instrument_key
+  result.days[0].day='2024-01-03'
+  await assert.rejects(getInspection(key,signal))
+})
+
+test('分页读取的行情与核查使用同一量价校验值，单根修订也能识别',async()=>{
+  const { barsChecksum }=await load('utils/market.ts')
+  const row={datetime:'2024-01-02T05:20:00.000Z',open_price:10,high_price:10,low_price:10,close_price:10,volume:100,turnover:1000}
+  assert.equal(barsChecksum([row]),4239722140)
+  assert.notEqual(barsChecksum([row]),barsChecksum([{...row,volume:101}]))
+})

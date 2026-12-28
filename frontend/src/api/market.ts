@@ -1,5 +1,5 @@
 import type { Page } from '@/types/api'
-import type { Bar, Directory, Instrument } from '@/types/market'
+import type { Bar, Batch, Directory, Inspection, Instrument } from '@/types/market'
 import { ApiError } from '@/utils/errors'
 import { verifyBars } from '@/utils/market'
 import { http } from './client'
@@ -39,7 +39,7 @@ export async function getRawBars(query: string, signal: AbortSignal) {
     || data.items.length !== Math.min(data.page_size, Math.max(0, data.total - (data.page - 1) * data.page_size))) {
     throw new ApiError({ code: 'INVALID_RESPONSE', message: '行情分页不完整' })
   }
-  verifyBars(data.items, query)
+  verifyBars(data.items, query, true)
   return data
 }
 
@@ -58,4 +58,22 @@ export async function getInventory(_: string, signal: AbortSignal) {
     throw new ApiError({ code: 'INVALID_RESPONSE', message: '行情概览无效' })
   }
   return data
+}
+
+export async function getInspection(key: string, signal: AbortSignal) {
+  const params = new URLSearchParams(key)
+  const { data } = await http.get<Inspection>('/market/inspection', { params, signal, timeout: 120_000 })
+  const start = Date.parse(data.start_date), end = Date.parse(data.end_date)
+  if ((['instrument_key', 'interval', 'start_date', 'end_date'] as const).some(k => data[k] !== params.get(k))
+    || !Array.isArray(data.days) || !Array.isArray(data.batches)
+    || data.days.length !== (end - start) / 86400000 + 1
+    || data.days.some((d, i) => Date.parse(d.day) !== start + i * 86400000)
+    || data.days.reduce((n, d) => n + d.actual, 0) !== data.rows) {
+    throw new ApiError({ code: 'IDENTITY_MISMATCH', message: '核查对象或日期不符' })
+  }
+  return data
+}
+
+export async function getMaintenance(page: string, signal: AbortSignal) {
+  return (await http.get<Page<Batch>>('/market/maintenance', { params: { page, page_size: 10 }, signal })).data
 }

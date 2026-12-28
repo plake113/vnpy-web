@@ -39,3 +39,53 @@ details > summary.catalog-tools { cursor: pointer; font-weight: 600; }
   .range-form input { width: 100%; }
   .instrument-detail { padding-inline: 14px; }
 }
+
+.watch-filter, .watch-group, .market-tabs, .watch-item { display: flex; gap: 6px; align-items: center; }
+.watch-filter select, .watch-group select, .watch-item > .tool-row { min-width: 0; flex: 1; }
+.watch-group .bt-link, .watch-item .bt-link { flex-shrink: 0; }
+.market-tabs { padding: 3px; border-radius: 8px; background: var(--surface-canvas); }
+.market-tabs button { flex: 1; font-size: 13px; padding: 6px; border-radius: 6px; color: var(--text-secondary); }
+.market-tabs [aria-pressed=true], .drawing-list [aria-pressed=true] { background: var(--accent); color: var(--text-on-accent); }
+.watch-item { border-bottom: 1px solid var(--border-subtle); }
+.watch-item[data-sortable=true] .tool-row { cursor: grab; touch-action: pan-x; user-select: none; }
+.watch-item[data-target=true] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.price-chart .bt-heading:first-child { margin-bottom: 0; }
+.price-chart { gap: 9px; }
+.price-chart .chart-frame:focus-visible { outline: 2px solid var(--accent); }
+.watch-rows { scrollbar-gutter: stable; }
+.watch-item .tool-row { border: 0; gap: 4px; padding: 10px 6px; }
+.watch-item .watch-star { font-size: 19px; padding-inline: 4px; }
+.watch-item:has([aria-pressed=true]) { background: color-mix(in srgb, var(--accent) 9%, transparent); box-shadow: inset 3px 0 var(--accent); }
+.watch-item > div { display: grid; }
+.watch-item .bt-link:disabled { opacity: .3; }
+.chart-evidence, .layer-edit, .coverage-legend, .check-result { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.chart-evidence { border-top: 1px solid var(--border-workspace); padding-top: 10px; color: var(--text-secondary); font-size: 13px; }
+.layer-edit { align-items: flex-end; border-bottom: 1px solid var(--border-workspace); padding-block: 12px; }
+.layer-edit label:first-child { display: flex; flex-direction: row; align-items: center; width: 78px; height: 34px; }
+.layer-edit input[type=checkbox] { width: 15px; margin: 0; }
+.layer-edit input[type=number] { width: 72px; }
+.layer-edit input[type=color], .annotation-form input[type=color] { width: 40px; padding: 3px; }
+.layer-edit [role=alert] { flex-basis: 100%; color: var(--text-primary); }
+.drawing-list, .annotation-form, .batch-list, .inspection, .day-records, .problem-days { display: grid; gap: 10px; grid-template-columns: minmax(0,1fr); }
+.drawing-list, .problem-days { max-height: 180px; overflow: auto; overflow-wrap: anywhere; }
+.drawing-list { padding: 10px; background: var(--surface-canvas); border-radius: 8px; }
+.annotation-form { margin-block: 14px; }
+.batch-list > div, .check-result, .day-records { padding: 12px; border-radius: 8px; background: var(--surface-canvas); overflow-wrap: anywhere; }
+.inspection { border-top: 1px solid var(--border-workspace); padding-block: 16px; font-size: 13px; }
+.inspection h3, .inspection p { margin: 0; }
+.inspection summary { cursor: pointer; color: var(--accent); }
+.inspection .problem-days button { text-align: start; }
+.coverage-legend { font-size: 12px; }
+.coverage-legend i { width: 12px; height: 12px; display: inline-block; margin-right: 4px; }
+.coverage-month { display: grid; grid-template-columns: 34px minmax(0,1fr); gap: 4px; }
+.coverage-month > div { display: grid; grid-template-columns: repeat(auto-fill,minmax(25px,1fr)); gap: 3px; }
+.inspection [data-day] { font-size: 11px; border-radius: 4px; color: #193251; font-variant-numeric: tabular-nums; min-height: 23px; }
+.inspection i[data-day] { min-height: 12px; }
+.inspection button[data-day]:is(:hover,[aria-pressed=true]) { outline: 2px solid var(--accent); outline-offset: 0; }
+[data-day=complete] { background: #93ceff; }
+[data-day=incomplete] { background: #ffdc76; }
+[data-day=missing] { background: #ff9e9e; }
+[data-day=closed] { background: #e3e6ec; }
+[data-day=unknown] { background: repeating-linear-gradient(-45deg,#f7f9ff 0 3px,#c5ccda 3px 5px); }
+[data-day=uncovered] { background: transparent; border: 1px dashed var(--text-secondary); }
+.inspection [data-day=uncovered] { color: var(--text-secondary); }

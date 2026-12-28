@@ -12,7 +12,7 @@ export function initialDates(period: Period, coverage?: Coverage) {
   return { start_date: first && first > start ? first : start, end_date }
 }
 
-export function verifyBars(rows: Bar[], query: string) {
+export function verifyBars(rows: Bar[], query: string, allowDuplicates = false) {
   const params = new URLSearchParams(query)
   const start = Date.parse(params.get('start')!)
   const end = Date.parse(params.get('end')!)
@@ -20,7 +20,7 @@ export function verifyBars(rows: Bar[], query: string) {
   for (const row of rows) {
     const time = Date.parse(row.datetime)
     if (row.instrument_key !== params.get('instrument_key') || row.interval !== params.get('interval')
-      || !(time > previous && time >= start && time < end)
+      || !(time >= start && time < end) || time < previous || !allowDuplicates && time === previous
       || ![row.open_price, row.high_price, row.low_price, row.close_price, row.volume].every(Number.isFinite)) {
       throw new ApiError({ code: 'IDENTITY_MISMATCH', message: '行情身份或收盘时刻异常' })
     }
@@ -61,4 +61,19 @@ export function movingAverages(rows: Bar[]) {
     })
     return { period, values }
   })
+}
+
+/** 按大端双精度逐根计算 Adler-32，识别图表分页与区间核查之间的行情修订。 */
+export function barsChecksum(rows: Bar[]) {
+  const buffer = new DataView(new ArrayBuffer(56))
+  const bytes = new Uint8Array(buffer.buffer)
+  let a = 1, b = 0
+  for (const row of rows) {
+    const fields = [Date.parse(row.datetime), row.open_price, row.high_price, row.low_price, row.close_price, row.volume, row.turnover]
+    fields.forEach((v, i) => buffer.setFloat64(i * 8, v))
+    for (const byte of bytes) { a += byte; b += a }
+    a %= 65521
+    b %= 65521
+  }
+  return b * 65536 + a
 }

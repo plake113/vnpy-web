@@ -1,48 +1,29 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { getDirectory, getRawBars } from '@/api/market'
+import { getDirectory } from '@/api/market'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Instrument, Period } from '@/types/market'
 import { sessionDate, timestamp } from '@/utils/backtests'
 import { emptyFilter, matching, periodLabel, selectRows } from '@/utils/market'
 import { Facts, Figure, QueryState } from './BacktestShared'
+import { CheckResult, Pager, RawBars } from './Inspection'
 import { coverageQuery } from './DataCheck'
 import { Modal } from './ResearchActions'
-
-function Pager({ page, pages, change }: { page: number; pages: number; change: (page: number) => void }) {
-  return <div className="bt-actions">
-    <button className="bt-button" disabled={page <= 1} onClick={() => change(page - 1)}>上一页</button>
-    第 {page} / {pages} 页
-    <button className="bt-button" disabled={page >= pages} onClick={() => change(page + 1)}>下一页</button>
-  </div>
-}
-
-function RawBars({ query }: { query: string }) {
-  const [page, change] = useState(1)
-  const { data, ...state } = useBacktestQuery(getRawBars, query + '&page_size=20&page=' + page)
-  if (!data) return <QueryState name="原始数据" {...state} />
-  if (!data.total) return <p>该周期暂无行情</p>
-  return <>
-    <div className="bt-heading"><small>共 {data.total} 根 · 北京时间升序</small>
-      <Pager page={page} pages={data.pages} change={change} /></div>
-    <div className="bt-scroll raw-bars">
-      <table><thead><tr>{['收盘时刻', '开', '高', '低', '收', '成交量', '成交额'].map(h => <th key={h}>{h}</th>)}</tr></thead>
-        <tbody>{data.items.map(row => <tr key={row.datetime}>
-          <td>{timestamp(row.datetime)}</td>
-          {(['open_price', 'high_price', 'low_price', 'close_price'] as const).map(key =>
-            <td key={key}><Figure value={row[key]} format="price" /></td>)}
-          <td><Figure value={row.volume} format="volume" /></td><td><Figure value={row.turnover} format="amount" /></td>
-        </tr>)}</tbody>
-      </table>
-    </div>
-  </>
-}
 
 function Detail({ item, close }: { item: Instrument; close: () => void }) {
   const [period, set] = useState<Period>(item.coverage.some(c => c.interval === 'd') ? 'd' : '1m')
   const coverage = item.coverage.find(c => c.interval === period)
-  const query = coverage && coverageQuery({ instrument_key: item.instrument_key, interval: period,
-    start_date: sessionDate(coverage.first_ts), end_date: sessionDate(coverage.last_ts) })
+  const [selectedYear, changeYear] = useState('')
+  const first = coverage ? sessionDate(coverage.first_ts) : ''
+  const last = coverage ? sessionDate(coverage.last_ts) : ''
+  const year = selectedYear || last.slice(0, 4)
+  const years = coverage ? Array.from({ length: Number(last.slice(0, 4)) - Number(first.slice(0, 4)) + 1 },
+    (_, i) => String(Number(last.slice(0, 4)) - i)) : []
+  const selection = {
+    instrument_key: item.instrument_key, interval: period,
+    start_date: first > year + '-01-01' ? first : year + '-01-01', end_date: last < year + '-12-31' ? last : year + '-12-31'
+  }
+  const query = coverage && coverageQuery(selection)
   return <Modal title="标的详情" close={close} drawer>
     <div className="bt-heading"><h2>{item.instrument_key}</h2><button className="bt-button" onClick={close}>关闭</button></div>
     <h3>基本信息</h3>
@@ -54,16 +35,37 @@ function Detail({ item, close }: { item: Instrument; close: () => void }) {
     <h3>数据覆盖</h3>
     {item.coverage.map(c => <p key={c.interval}>{periodLabel[c.interval]} · {c.rows} 根<br />
       {timestamp(c.first_ts)} 至 {timestamp(c.last_ts)}（北京）</p>)}
-    <h3>来源追踪</h3>
-    <p>主数据来源　{item.source || '待核实'}<br />行情来源、批次与复权证据待核实。</p>
-    <div className="bt-heading"><h3>原始数据</h3>
+    <p>主数据来源　{item.source || '待核实'}</p>
+    <div className="bt-heading"><h3>核查周期</h3>
       <div className="bt-actions">{(['d', '1m'] as const).map(p => <button key={p}
         className={'bt-button' + (period === p ? ' primary' : '')} aria-pressed={period === p}
-        onClick={() => set(p)}>{periodLabel[p]}</button>)}
+        onClick={() => { set(p); changeYear('') }}>{periodLabel[p]}</button>)}
+        {coverage && <select aria-label="核查年份" value={year} onChange={e => changeYear(e.target.value)}>
+          {years.map(y => <option key={y}>{y}</option>)}</select>}
         <Link className="bt-link" to={'/market?' + new URLSearchParams({ instrument_key: item.instrument_key, interval: period })}>查看行情</Link>
       </div>
     </div>
-    {query ? <RawBars key={query} query={query} /> : <p>该周期暂无行情</p>}
+    {query && <CheckResult key={'inspection:' + query} selection={selection} />}
+    <h3>所选年份原始数据</h3>
+    {query ? <RawBars key={'raw:' + query} query={query} /> : <p>该周期暂无行情</p>}
+  </Modal>
+}
+
+function BatchCheck({ keys, close }: { keys: string[]; close: () => void }) {
+  const [period, set] = useState('d')
+  const [start, from] = useState('')
+  const [end, to] = useState('')
+  const [attempt, run] = useState(0)
+  const dates = { interval: period, start_date: start, end_date: end }
+  return <Modal title="批量检查" close={close} wide>
+    <div className="bt-heading"><h2>检查 {keys.length} 个标的</h2><button className="bt-button" onClick={close}>返回列表</button></div>
+    <div className="bt-actions range-form">
+      <label>周期<select value={period} onChange={e => { set(e.target.value); run(0) }}><option value="d">日线</option><option value="1m">1 分钟</option></select></label>
+      <label>开始日期<input type="date" value={start} onChange={e => { from(e.target.value); run(0) }} /></label>
+      <label>结束日期<input type="date" value={end} onChange={e => { to(e.target.value); run(0) }} /></label>
+      <button className="bt-button primary" disabled={!coverageQuery({ ...dates, instrument_key: keys[0] })} onClick={() => run(attempt + 1)}>开始检查</button>
+    </div>
+    {attempt > 0 && keys.map(instrument_key => <CheckResult key={instrument_key + ':' + attempt} selection={{ ...dates, instrument_key }} />)}
   </Modal>
 }
 
@@ -73,6 +75,7 @@ export default function InstrumentCatalog() {
   const [filter, update] = useState(emptyFilter)
   const [selected, select] = useState(new Set<string>())
   const [page, change] = useState(1)
+  const [checking, check] = useState(false)
   const [detail, show] = useState<Instrument>()
   const [order, sort] = useState('asc')
   function filterBy(field: keyof typeof filter, value: string) {
@@ -114,6 +117,7 @@ export default function InstrumentCatalog() {
         onChange={e => select(selectRows(selected, current, e.target.checked))} /> 选中本页</label>
       <button className="bt-link" disabled={!rows.length} onClick={() => select(selectRows(selected, rows, true))}>跨页选中全部 {rows.length} 项</button>
       <span>已选 {selected.size} 项</span>
+      <button className="bt-button" disabled={!selected.size} onClick={() => check(true)}>检查所选</button>
       <button className="bt-link" disabled={!selected.size} onClick={() => select(new Set())}>清空选择</button>
       <button className="bt-link" onClick={() => { sort(order === 'asc' ? 'desc' : 'asc'); change(1) }}>
         全部匹配按标的键 {order === 'asc' ? '↑' : '↓'}</button>
@@ -127,7 +131,7 @@ export default function InstrumentCatalog() {
           onChange={e => select(selectRows(selected, [row], e.target.checked))} /></td>
         <td><button className="bt-link" onClick={() => show(row)}>{row.instrument_key}</button></td>
         <td>{row.name || '待核实'}</td><td>{row.exchange}</td><td>{row.instrument_type || '待核实'}</td>
-        {['d','1m'].map(p => {
+        {['d', '1m'].map(p => {
           const count = row.coverage.find(c => c.interval === p)?.rows
           return <td key={p}><span className="coverage-mark" aria-hidden>{count == null ? '○' : '●'}</span>
             <Figure value={count} format="count" /></td>
@@ -137,6 +141,7 @@ export default function InstrumentCatalog() {
       <div className="bt-footer"><span>匹配 {rows.length} 个标的</span>
         <Pager page={page} pages={Math.ceil(rows.length / pageSize)} change={change} /></div>
     </> : <p className="bt-empty">{items.length ? '没有匹配的标的' : '暂无已发布行情'}</p>}
+    {checking && <BatchCheck keys={[...selected]} close={() => check(false)} />}
     {detail && <Detail item={detail} close={() => show(undefined)} />}
   </section>
 }
