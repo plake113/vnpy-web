@@ -14,7 +14,7 @@ const load = path => vite.ssrLoadModule('/src/' + path)
 const { http } = await load('api/client.ts')
 const { coverageQuery } = await load('components/DataCheck.tsx')
 const { getBars, getDirectory, getRawBars } = await load('api/market.ts')
-const { matching, emptyFilter, selectRows, verifyBars } = await load('utils/market.ts')
+const { matching, emptyFilter, selectRows, verifyBars, movingAverages } = await load('utils/market.ts')
 const { clampSize, readPreference, remember } = await load('hooks/useLayout.ts')
 const { default: App } = await load('App.tsx')
 const signal = new AbortController().signal
@@ -39,6 +39,14 @@ test('上海自然日与 240 根分钟线跨页，午休不补柱，末日 15 �
   }
   const result = await getBars(query, signal)
   assert.deepEqual(result, rows)
+  const series = movingAverages(result.map((row, i) => ({ ...row, close_price: i + 1 })))
+  assert.deepEqual(series.map(s => s.period), [5, 10, 20, 60])
+  for (const { period, values } of series) {
+    assert.ok(values.slice(0, period - 1).every(v => v === null))
+    for (const i of [period - 1, 99, 100, 120, 200, 239]) {
+      assert.equal(values[i], i + 1 - (period - 1) / 2)
+    }
+  }
   assert.equal(result[119].datetime, '2024-01-02T03:30:00.000Z')
   assert.equal(result[120].datetime, '2024-01-02T05:01:00.000Z')
   assert.equal(result.at(-1).datetime, '2024-01-02T07:00:00.000Z')
@@ -76,7 +84,7 @@ test('布局偏好与运行地址分离，收窄不覆盖之前的大小', () =>
     initialEntries: ['/backtests/compare?base_run_id=z&candidate_run_id=a'],
   }, createElement(App)))
   assert.match(html, /报告对比 · A z \/ B a/)
-  for (const label of ['折叠侧栏','快捷命令','系统状态','任务','通知','切换到深色']) {
+  for (const label of ['折叠侧栏','显示设置','快捷命令','系统状态','任务','通知','切换到深色']) {
     assert.ok(html.includes('aria-label="' + label + '"'))
   }
   assert.doesNotMatch(html, /Idempotency-Key|watchWidth/)

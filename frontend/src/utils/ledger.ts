@@ -1,4 +1,5 @@
 import type { Daily, Execution, Trade } from '@/types/backtest'
+import type { Format } from './financial'
 import { sessionDate } from './backtests'
 
 export function equityRows(a: Daily[], b?: Daily[]) {
@@ -22,8 +23,14 @@ export function closingEvents(trades: Trade[], events: Execution[]) {
   return trades.map(t => matches.get(JSON.stringify([t.exit_time, t.lot_id, t.exit_price, t.qty]))?.shift())
 }
 
-export function formatPercent(raw: string) {
-  const [whole, fraction = ''] = raw.replace(/^-/, '').split('.')
-  const integer = (whole + fraction.padEnd(2, '0').slice(0, 2)).replace(/^0+(?=\d)/, '')
-  return (raw.startsWith('-') ? '-' : '') + integer + '.' + fraction.slice(2).padEnd(2, '0') + '%'
+export function ledgerFormat(field: string): Format | undefined {
+  if (field === 'daily_return') return 'percent'
+  if (['nav', 'realized_equity', 'available_funds', 'daily_pnl', 'realized_pnl', 'unrealized_pnl',
+    'fee', 'allocated_open_fee', 'close_fee'].includes(field)) return 'amount'
+  if (field.endsWith('price') || field.endsWith('_stop')) return 'price'
+  if (field.endsWith('qty') || field === 'holding_sessions') return 'count'
+}
+
+export function isProfit(field: string) {
+  return field.endsWith('_pnl') || field === 'daily_return'
 }

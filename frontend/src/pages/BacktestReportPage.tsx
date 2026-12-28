@@ -1,11 +1,11 @@
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 
 import { getReport } from '@/api/backtests'
-import { Facts, QueryState, ReturnLink } from '@/components/BacktestShared'
+import { Facts, Figure, QueryState, ReturnLink } from '@/components/BacktestShared'
 import { OpenConfig, CopyButton } from '@/components/ResearchActions'
 import { ReportEquity, RunLedger } from '@/components/RunLedger'
 import { fromReport } from '@/utils/configuration'
-import { formatPercent } from '@/utils/ledger'
+import { metricFormat, trend } from '@/utils/financial'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Report } from '@/types/backtest'
 import { sessionDate, timestamp } from '@/utils/backtests'
@@ -32,31 +32,62 @@ function Overview({ report }: { report: Report }) {
           const value = values[key]
           const recorded = typeof value === 'string' || typeof value === 'number'
           const hasUnit = metric_units?.[key] === unit
-          const percent = ['nav_total_return', 'max_asset_drawdown_pct', 'win_rate'].includes(key)
           const reason = unavailable[key] ?? (recorded ? '单位未记录或不匹配，显示原值' : '未记录')
           return (
             <div key={key}>
               <dt>{label}</dt>
-              <dd>{!recorded ? '—' : !hasUnit ? value : percent ? formatPercent(String(value))
-                : unit === 'count' ? value + ' 笔' : value}</dd>
-              {(!recorded || !hasUnit) && <small>{reason}</small>}
+              <dd>{recorded ? hasUnit
+                ? <Figure value={value} format={metricFormat(key)} signed={unit === 'return'} unit={unit === 'count' ? ' 笔' : ''} />
+                : value : '—'}</dd>
+              {(!recorded || !hasUnit) && <small>{unavailable[key] ? '无定义 · ' : ''}{reason}</small>}
             </div>
           )
         })}
       </dl>
       {short_sample?.is_short_sample && <p className="bt-notice">短样本 · {short_sample.reason}</p>}
       {!short_sample && <p className="bt-notice">未记录短样本标记。</p>}
-      <ReportEquity id={report.run_id} />
+      <ReportEquity id={report.run_id} currency={report.currency} />
       <h2>运行摘要</h2>
       <Facts rows={[
         ['运行创建时间（北京）', timestamp(report.created_at)],
         ['申请区间', report.requested_date_range.start_date + ' 至 ' + report.requested_date_range.end_date],
-        ['初始资金', report.initial_capital], ['币种', report.currency],
+        ['初始资金', <Figure value={report.initial_capital} format="amount" />], ['币种', report.currency],
         ['结果包版本', 'v' + report.schema_version], ['指标公式版本', report.formula_version],
       ]} />
       <p className="bt-muted">总收益率与最大资产回撤率按盯市净值统计。胜率、盈亏比和平仓交易数仅使用已平仓交易。指标取自已发布结果包。</p>
     </>
   )
+}
+
+function MonthlyReturns({ report }: { report: Report }) {
+  const { monthly_returns: months, monthly_return_units: units } = report.metrics
+  if (!months?.length) return <p className="bt-empty">结果包未记录可展示的月度收益。</p>
+  const byMonth = new Map(months.map(row => [row.month, row]))
+  const years = [...new Set(months.map(row => row.month.slice(0, 4)))]
+  const columns = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0'))
+  const percent = units?.month_return === 'return'
+  return <>
+    <h2>月度收益</h2>
+    <p className="bt-muted">按结果包记录的交易所本地月份展示。空格表示没有观测，零值按原值展示。</p>
+    {!percent && <p className="bt-notice">月收益单位未记录或不匹配，仅显示原值。</p>}
+    <div className="bt-scroll monthly">
+      <table aria-label="月度收益">
+        <thead><tr><th>年</th>{columns.map(m => <th key={m}>{Number(m)} 月</th>)}</tr></thead>
+        <tbody>{years.map(y => <tr key={y}><th scope="row">{y}</th>{columns.map(m => {
+          const row = byMonth.get(y + '-' + m)
+          if (!row) return <td key={m} aria-label="未观测" title="未观测" />
+          const value = row.month_return
+          return <td key={m} data-trend={percent ? trend(value) : undefined}>
+            {value == null ? <span title={row.unavailable.month_return}>— 无定义</span>
+              : percent ? <Figure value={value} format="percent" signed /> : value}
+          </td>
+        })}</tr>)}</tbody>
+      </table>
+    </div>
+    {months.map(row => row.month_return == null &&
+      <p key={row.month} className="bt-muted">{row.month} · {row.unavailable.month_return || '未记录原因'}</p>)}
+    <p className="bt-muted">仅展示已发布的月收益。交易质量、利润来源和按月下钻尚未接入。</p>
+  </>
 }
 
 function Configuration({ report }: { report: Report }) {
@@ -71,7 +102,7 @@ function Configuration({ report }: { report: Report }) {
         ['实际区间', sessionDate(report.actual_sessions.first_session) + ' 至 ' + sessionDate(report.actual_sessions.last_session)],
         ['直接复跑来源', '结果包未记录'],
         ['策略标识', strategy.id], ['版本', strategy.version], ['生效参数', params],
-        ['回看窗口', report.lookback_bars], ['初始资金', report.initial_capital], ['币种', report.currency],
+        ['回看窗口', report.lookback_bars], ['初始资金', <Figure value={report.initial_capital} format="amount" />], ['币种', report.currency],
         ['年化无风险利率（小数）', report.risk_free_rate_annual],
         ['引擎', report.engine.id + ' · ' + report.engine.version],
       ]} />
@@ -121,8 +152,8 @@ export function ReportContent({ report }: { report: Report }) {
       </header>
       <section className="bt-section">
         {section === 'configuration' ? <Configuration report={report} />
-          : section === 'trades' ? <RunLedger id={report.run_id} />
-          : section === 'performance' ? <p>月度收益与分项绩效分析尚未接入。核心指标可在总览查看。</p>
+          : section === 'trades' ? <RunLedger id={report.run_id} currency={report.currency} />
+          : section === 'performance' ? <MonthlyReturns report={report} />
           : <Overview report={report} />}
       </section>
     </>

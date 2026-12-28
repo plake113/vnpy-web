@@ -87,14 +87,21 @@
 .bt-link:hover { text-decoration: underline; }
 .bt-button:enabled:hover, a.bt-button:hover, .bt-tabs a:hover { color: var(--accent); background: var(--surface-hover); }
 .bt-button.primary { color: var(--text-on-accent); background: var(--accent); border-color: transparent; }
-.bt-button.primary:hover { color: var(--text-on-accent); background: var(--illustration-line); }
-.bt :disabled { opacity: .55; cursor: default; }
+.bt-button.primary:enabled:hover, a.bt-button.primary:hover {
+  color: var(--text-on-accent);
+  background: color-mix(in srgb, var(--accent) 88%, var(--text-primary));
+}
+.bt :disabled { cursor: default; color: var(--text-muted); opacity: .85; }
+.bt :is(.bt-button, input, select):disabled {
+  background: var(--surface-raised-2);
+  border-color: var(--border-workspace);
+}
 .bt input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
 .bt [role=alert]:not(.bt-empty) { color: var(--status-danger); flex-basis: 100%; }
 .bt-compare, .bt-footer { padding: 10px 18px; }
 
 .bt-scroll { overflow-x: auto; max-width: 100%; min-width: 0; }
-.bt table {
+.bt-scroll table {
   width: 100%;
   text-align: left;
   border-collapse: collapse;
@@ -102,14 +109,15 @@
   white-space: nowrap;
 }
 
-.bt :is(th, td) {
-  padding: 11px 10px;
+.bt-scroll :is(th, td) {
+  padding: 0 10px;
+  height: var(--row-height);
   border-bottom: 1px solid var(--border-workspace);
 }
 
-.bt :is(th, td):first-child { padding-left: 18px; }
-.bt :is(th, td):last-child { padding-right: 18px; }
-.bt th {
+.bt-scroll :is(th, td):first-child { padding-left: 18px; }
+.bt-scroll :is(th, td):last-child { padding-right: 18px; }
+.bt-scroll th {
   font-size: 12px;
   font-weight: 500;
   background: var(--illustration-wash);
@@ -117,27 +125,35 @@
   border-top: 1px solid var(--border-workspace);
 }
 
-.bt tr:hover td { background: var(--surface-hover); }
-.bt tr:has(:checked) td { background: var(--illustration-wash); }
-.bt td small, .bt-metrics small { display: block; margin-top: 4px; font-size: 12px; }
-.bt-number { text-align: right; }
+.bt-scroll tr:hover td { background: var(--surface-hover); }
+.bt-scroll tr:has(:checked) td { background: var(--accent-soft); }
+.bt-scroll td small { margin-left: 8px; font-size: 12px; }
+.bt-scroll .bt-link, .bt-scroll .bt-button { min-height: 0; height: calc(var(--row-height) - 4px); }
+.bt-scroll :focus-visible { outline-offset: -2px; }
+.bt-metrics small { display: block; margin-top: 4px; font-size: 12px; }
+.bt-number, .comparison-values :is(th, td):not(:first-child), .monthly :is(th, td) { text-align: right; }
+.figure { white-space: nowrap; }
+.figure[title] { cursor: help; }
+.absent { color: var(--text-secondary); font-size: 13px; font-weight: 400; }
+.monthly td[data-trend=up] { background: var(--price-up-soft); }
+.monthly td[data-trend=down] { background: var(--price-down-soft); }
+.monthly td[data-trend=flat] { background: var(--surface-sunken); }
+.monthly td { min-width: 64px; border-left: 1px solid var(--border-workspace); }
 .bt code, .bt pre { font: 12px/1.55 var(--font-mono); }
 .bt .bt-id {
-  display: block;
-  width: 16ch;
-  white-space: normal;
-  font: 11px/1.45 var(--font-mono);
-}
-
-.bt small.bt-id {
-  text-overflow: ellipsis;
+  display: inline-block;
+  max-width: 18ch;
   overflow: hidden;
   white-space: nowrap;
-  margin-top: 0;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  font: 12px/1.55 var(--font-mono);
+  color: var(--text-secondary);
+  margin-left: 8px;
 }
-
-.bt-time { white-space: normal; width: 12ch; min-width: 106px; }
-.bt td .bt-actions { flex-wrap: nowrap; }
+.bt .bt-id:is(:hover,:focus-visible) { color: var(--accent); text-decoration: underline; }
+.bt-time { white-space: nowrap; }
+.bt-scroll td .bt-actions { flex-wrap: nowrap; }
 .bt-empty {
   padding: 54px 16px;
   text-align: center;
@@ -170,6 +186,7 @@
   max-height: 100%;
   padding: 0 24px 24px;
   border: 0;
+  border-left: 1px solid var(--border-workspace);
   background: var(--surface-raised);
   color: var(--text-primary);
   box-shadow: var(--elev-drawer);
@@ -235,7 +252,8 @@
 .bt-metrics > div { padding-inline: 16px; border-left: 1px solid var(--border-workspace); }
 .bt-metrics > div:first-child { border: none; }
 .bt dd { margin-top: 5px; }
-.bt-metrics dd { font-size: 20px; font-weight: 650; }
+.bt-metrics .figure { white-space: normal; overflow-wrap: anywhere; }
+.bt-metrics dd { font-size: clamp(16px, 1.4vw, 20px); font-weight: 650; }
 .bt .bt-muted { margin-top: 16px; }
 
 @media (max-width: 1100px) {

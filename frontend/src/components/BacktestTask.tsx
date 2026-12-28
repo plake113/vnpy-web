@@ -4,7 +4,7 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { getTask } from '@/api/backtests'
 import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import { OpenConfig, PendingSubmission } from '@/components/ResearchActions'
+import { CopyButton, OpenConfig, PendingSubmission } from '@/components/ResearchActions'
 import { fromTask } from '@/utils/configuration'
 import type { TaskDetail, TaskSummary } from '@/types/backtest'
 import { requestNumber, stageText, statusLabels, taskReportPath, timestamp } from '@/utils/backtests'
@@ -26,7 +26,7 @@ export function TaskTable({ items }: { items: TaskSummary[] }) {
       <table>
         <thead><tr>
           <th>任务标识</th><th>策略 / 版本</th><th>标的</th><th>状态</th>
-          <th>阶段 / 进度</th><th aria-sort="descending">创建时间 ↓</th><th>操作</th>
+          <th>阶段 / 进度</th><th aria-sort="descending">创建时间（北京）↓</th><th>操作</th>
         </tr></thead>
         <tbody>
           {items.map(task => {
@@ -34,7 +34,7 @@ export function TaskTable({ items }: { items: TaskSummary[] }) {
             target.set('task_id', task.task_id)
             return (
               <tr key={task.task_id}>
-                <td><code className="bt-id">{task.task_id}</code></td>
+                <td><CopyButton label={task.task_id} id={task.task_id} text={() => task.task_id} /></td>
                 <td><strong>{task.strategy_id}</strong><small>版本 {task.strategy_version}</small></td>
                 <td>{task.instrument_key}</td>
                 <td><TaskStatus task={task} /></td>

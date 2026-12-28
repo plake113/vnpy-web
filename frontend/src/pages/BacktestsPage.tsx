@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import { getReports, getTasks } from '@/api/backtests'
-import { QueryState } from '@/components/BacktestShared'
+import { Figure, QueryState } from '@/components/BacktestShared'
 import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
-import { OpenConfig } from '@/components/ResearchActions'
+import { CopyButton, OpenConfig } from '@/components/ResearchActions'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { backtestRoutes } from '@/routes/navigation'
 import type { Page } from '@/types/api'
@@ -128,9 +128,9 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
       <div className="bt-scroll">
         <table>
           <thead><tr>
-            <th>对比</th><th>策略 / 版本</th><th>标的</th><th>申请区间</th><th>实际会话</th>
-            <th className="bt-number">期末净值</th><th className="bt-number">平仓 / 成交</th>
-            <th aria-sort="descending">创建时间 ↓</th><th>操作</th>
+            <th>对比 / 报告</th><th>策略 / 版本</th><th>标的</th><th>申请区间</th><th>实际会话</th>
+            <th className="bt-number">期末净值（金额）</th><th className="bt-number">平仓 / 成交（笔）</th>
+            <th aria-sort="descending">创建时间（北京）↓</th><th>操作</th>
           </tr></thead>
           <tbody>
             {items.map(({ run_id, strategy, instrument_key, requested_date_range: dates,
@@ -138,18 +138,20 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
               const picked = selected.includes(run_id)
               return (
                 <tr key={run_id}>
-                  <td><input type="checkbox" aria-label={'选择运行 ' + run_id} checked={picked}
+                  <td><div className="bt-actions"><input type="checkbox" aria-label={'选择运行 ' + run_id} checked={picked}
                     disabled={!picked && selected.length === 2}
-                    onChange={() => changeSelection(picked ? selected.filter(id => id !== run_id) : [...selected, run_id])} /></td>
+                    onChange={() => changeSelection(picked ? selected.filter(id => id !== run_id) : [...selected, run_id])} />
+                    <Link className="bt-link" to={reportPath(run_id)} state={{ listSearch: search }}
+                      title={run_id}>查看报告</Link>
+                  </div></td>
                   <td><strong>{strategy.id}</strong><small>版本 {strategy.version} · 包 v{schema_version}</small></td>
                   <td>{instrument_key}</td>
                   <td>{dates.start_date}<small>至 {dates.end_date}</small></td>
                   <td>{sessionDate(sessions.first_session)}<small>至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日</small></td>
-                  <td className="bt-number">{summary.final_nav}</td>
+                  <td className="bt-number"><Figure value={summary.final_nav} format="amount" /></td>
                   <td className="bt-number">{summary.closed_trade_count} / {summary.fill_count}</td>
                   <td className="bt-time">{timestamp(created_at)}</td>
-                  <td><Link className="bt-link" to={reportPath(run_id)} state={{ listSearch: search }}
-                    title={run_id}>查看报告</Link> <Link className="bt-link" target="_blank" rel="noopener" to={reportPath(run_id)}>新标签打开 ↗</Link><small className="bt-id" title={run_id}>{run_id}</small></td>
+                  <td><Link className="bt-link" target="_blank" rel="noopener" to={reportPath(run_id)}>新标签打开 ↗</Link> <CopyButton id={run_id} label={run_id} text={() => run_id} /></td>
                 </tr>
               )
             })}

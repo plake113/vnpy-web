@@ -8,6 +8,7 @@ import { sections } from '@/routes/navigation'
 import { useAppStore, type Toast } from '@/stores/appStore'
 import { usePreferencesStore } from '@/stores/preferencesStore'
 import { stageText, statusLabels, timestamp } from '@/utils/backtests'
+import AppearanceSettings from './AppearanceSettings'
 import { TaskDrawer } from './BacktestTask'
 import { QueryState } from './BacktestShared'
 import { CopyButton, Modal } from './ResearchActions'
@@ -67,29 +68,31 @@ function Health() {
   const health = useBacktestQuery(fetchHealth, '')
   const ready = useBacktestQuery(fetchReadiness, '')
   return <>
-    <p>服务连接　{health.data ? '正常 · ' + health.data.version : health.error ? '不可用' : '正在检查'}</p>
+    <p className="connection-state" data-state={health.data ? 'ok' : health.error ? 'error' : 'pending'}>
+      服务连接　{health.data ? '正常 · ' + health.data.version : health.error ? '不可用' : '正在检查'}</p>
     <p>数据库　{ready.data ? (ready.data.database === 'ok' ? '就绪' : '不可用') : ready.error ? '未就绪，无法确认连接' : '正在检查'}</p>
     <button className="bt-button" onClick={() => { health.retry(); ready.retry() }}>重新检查</button>
   </>
 }
 
-type Tool = '快捷命令' | '系统状态' | '任务' | '通知'
+type Tool = '显示设置' | '快捷命令' | '系统状态' | '任务' | '通知'
 const paths: Record<Tool, string> = {
   快捷命令: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
   系统状态: 'M2 12h5l3-8 4 16 3-8h5',
   任务: 'M9 6h12M9 12h12M9 18h12M2 5l2 2 2-3M2 11l2 2 2-3M2 17l2 2 2-3',
+  显示设置: 'M3 6h3m4 0h11M3 12h11m4 0h3M3 18h3m4 0h11M6 4h4v4H6zM14 10h4v4h-4zM6 16h4v4H6z',
   通知: 'M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20a2 2 0 0 0 4 0',
 }
 function Icon({ path }: { path: string }) {
   return <svg className="icon" aria-hidden="true" viewBox="0 0 24 24"><path d={path} /></svg>
 }
 
-export default function Toolbar({ narrow, expanded, toggle }: { narrow: boolean; expanded: boolean; toggle: () => void }) {
+export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: string; narrow: boolean; expanded: boolean; toggle: () => void }) {
   const { pathname, search } = useLocation()
   const [tool, show] = useState<Tool>()
   const [task, open] = useState('')
   const [history, update] = useState<Toast[]>([])
-  const { theme, setTheme } = usePreferencesStore()
+  const { setTheme } = usePreferencesStore()
   const label = narrow ? '打开菜单' : expanded ? '折叠侧栏' : '展开侧栏'
   const mode = theme === 'dark' ? '切换到浅色' : '切换到深色'
   function close() { show(undefined); open('') }
@@ -115,6 +118,7 @@ export default function Toolbar({ narrow, expanded, toggle }: { narrow: boolean;
     {tool && <Modal title={tool} close={close}>
       <div className="bt-heading"><h2>{tool}</h2><button className="bt-button" onClick={close}>关闭</button></div>
       {tool === '快捷命令' && <Commands close={close} />}
+      {tool === '显示设置' && <AppearanceSettings />}
       {tool === '系统状态' && <Health />}
       {tool === '任务' && <RecentTasks open={open} />}
       {tool === '通知' && (history.length ? history.map(t => <p key={t.id}>{t.message}</p>) : <p>本次会话暂无通知</p>)}

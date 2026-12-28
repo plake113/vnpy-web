@@ -2,8 +2,18 @@ import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 
 import { useAppStore } from '@/stores/appStore'
+import { formatValue, trend, type Format } from '@/utils/financial'
 import { diagnostic, requestNumber } from '@/utils/backtests'
 import type { ApiError } from '@/utils/errors'
+
+export function Figure({ value, format, signed = false, directional = signed, unit = '', reason }: {
+  value?: string | number | null; format: Format; signed?: boolean; directional?: boolean; unit?: string; reason?: string | null
+}) {
+  if (value == null) return <span className="absent">— {reason ? '无定义 · ' + reason : '未记录'}</span>
+  return <span className="figure" data-trend={directional ? trend(value) : undefined} title={'原值 ' + value}>
+    {formatValue(value, format, signed) + unit}
+  </span>
+}
 
 export function CopyDiagnostic({ code, queryId, originalId }: {
   code: string; queryId?: string | null; originalId?: string
@@ -43,7 +53,7 @@ export function QueryState({ name, error, retry }: {
     : error.status ? '服务暂时无法完成查询。' : '无法连接到服务，请检查网络或后端状态。'
   return (
     <section className="bt-empty" role="alert">
-      <h2>{name}查询失败</h2>
+      <h2><span className="error-icon" aria-hidden="true">!</span>{name}查询失败</h2>
       <p>{page ? '第 ' + page.page + ' 页未读取完整，已取得 ' + page.loaded + ' / ' + (page.total ?? '未知') + ' 条，已暂停展示。'
         : errors[error.code] ?? fallback}</p>
       <p>{error.code} · 本次查询请求编号 {requestNumber(error.requestId)}</p>

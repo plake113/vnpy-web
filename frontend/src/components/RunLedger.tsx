@@ -5,8 +5,9 @@ import { getDaily, getExecutions, getPositions, getTrades } from '@/api/backtest
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { LedgerRow } from '@/types/backtest'
 import { sessionDate } from '@/utils/backtests'
-import { closingEvents } from '@/utils/ledger'
-import { QueryState } from './BacktestShared'
+import { compareValues } from '@/utils/financial'
+import { closingEvents, isProfit, ledgerFormat } from '@/utils/ledger'
+import { Figure, QueryState } from './BacktestShared'
 import EquityChart from './EquityChart'
 
 const tabs = { trades: '平仓交易', executions: '执行事件', daily: '每日账户', positions: '每日持仓' }
@@ -17,7 +18,7 @@ const columns: Record<Kind, Record<string, string>> = {
   executions: { seq: '执行序号', session_ts: '交易日', kind: '事件', lot_id: '批次', price: '价格',
     qty: '数量', fee: '费用', realized_pnl: '盈亏', reason: '原因' },
   daily: { as_of: '交易日', nav: '盯市净值', realized_equity: '已实现权益', daily_pnl: '当日损益',
-    unrealized_pnl: '浮动盈亏', position_qty: '持仓数量', available_funds: '可用资金', daily_return: '日收益（小数）' },
+    unrealized_pnl: '浮动盈亏', position_qty: '持仓数量', available_funds: '可用资金', daily_return: '日收益率' },
   positions: { as_of: '交易日', lot_id: '批次', direction: '方向', entry_time: '开仓日', remaining_qty: '剩余数量',
     entry_price: '开仓价', initial_stop: '初始止损', current_stop: '当前止损', mark_price: '盯市价', unrealized_pnl: '浮动盈亏' },
 }
@@ -70,8 +71,7 @@ function RecordTable({ rows, kind, seqs }: {
       const a = x.row[sort.key]
       const b = y.row[sort.key]
       if (a == null || b == null) return a === b ? 0 : a == null ? 1 : -1
-      const diff = Number(a) - Number(b)
-      return sort.direction * (Number.isNaN(diff) ? String(a).localeCompare(String(b)) : diff)
+      return sort.direction * compareValues(a, b)
     })
     return results
   }, [rows, kind, filter, sort, date, lot, seq])
@@ -98,7 +98,7 @@ function RecordTable({ rows, kind, seqs }: {
       : <div className="bt-scroll">
         <table>
           <thead><tr><th>关联</th>{fields.map(key =>
-            <th key={key} style={{ minWidth: width }}>
+            <th key={key} className={ledgerFormat(key) || key === 'seq' ? 'bt-number' : ''} style={{ minWidth: width }}>
               <button onClick={() => { order({ key, direction: sort.key === key ? -sort.direction : 1 }); go(0) }}>
                 {columns[kind][key]}{sort.key === key && (sort.direction === 1 ? ' ↑' : ' ↓')}
               </button>
@@ -117,7 +117,14 @@ function RecordTable({ rows, kind, seqs }: {
                 {kind !== 'trades' && kind !== 'executions' &&
                   <button className="bt-link" onClick={() => locate('executions', day, batch)}>执行</button>}
               </div></td>
-              {fields.map(key => <td key={key}>{display(row, key)}</td>)}
+              {fields.map(key => {
+                const format = ledgerFormat(key)
+                const reason = row[key + '_unavailable_reason']
+                return <td key={key} className={format || key === 'seq' ? 'bt-number' : ''}>
+                  {format ? <Figure value={row[key]} format={format} signed={isProfit(key)}
+                    reason={typeof reason === 'string' ? reason : null} /> : display(row, key)}
+                </td>
+              })}
             </tr>
           })}</tbody>
         </table>
@@ -130,7 +137,7 @@ function RecordTable({ rows, kind, seqs }: {
   </>
 }
 
-export function RunLedger({ id }: { id: string }) {
+export function RunLedger({ id, currency }: { id: string; currency?: string | null }) {
   const { state } = useLocation()
   const [params, setParams] = useSearchParams()
   const requested = params.get('ledger') as Kind
@@ -157,9 +164,10 @@ export function RunLedger({ id }: { id: string }) {
   }
   return (
     <section className="research">
-      {daily.data ? <EquityChart a={daily.data} /> : kind !== 'daily' && <QueryState name="逐日权益" {...daily} />}
+      {daily.data ? <EquityChart a={daily.data} currency={currency} /> : kind !== 'daily' && <QueryState name="逐日权益" {...daily} />}
       <section ref={table}>
         <h2>交易复盘</h2>
+        <small>北京时间 · 金额{currency ? '（' + currency + '）' : '（币种未记录）'} · 持仓跨度按交易会话计 · 悬停查看原值</small>
         <nav className="bt-tabs">
           {Object.entries(tabs).map(([key, label]) =>
             <button key={key} aria-pressed={kind === key} onClick={() => switchTo(key)}>{label}</button>)}
@@ -172,7 +180,7 @@ export function RunLedger({ id }: { id: string }) {
   )
 }
 
-export function ReportEquity({ id }: { id: string }) {
+export function ReportEquity({ id, currency }: { id: string; currency?: string | null }) {
   const query = useBacktestQuery(getDaily, id)
-  return query.data ? <EquityChart a={query.data} /> : <QueryState name="逐日权益" {...query} />
+  return query.data ? <EquityChart a={query.data} currency={currency} /> : <QueryState name="逐日权益" {...query} />
 }

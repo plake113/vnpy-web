@@ -1,3 +1,4 @@
+import { compareDecimal as compare, decimal } from './financial'
 import type { Report, TaskDetail } from '@/types/backtest'
 import type { Configuration, RunRequest, Strategy } from '@/types/workflow'
 import type { ApiError } from '@/utils/errors'
@@ -47,19 +48,6 @@ export function fromReport(report: Report): Configuration {
 
 export type Issues = Record<string, string>
 const integer = /^[+-]?\d+$/
-const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,3})?$/
-
-// 只比较声明边界，不用浮点数改写十进制输入。
-function compare(a: string, b: string) {
-  const parts = (v: string) => {
-    const [main, exp] = v.toLowerCase().split('e')
-    return { digits: BigInt(main.replace('.', '')), scale: (main.split('.')[1]?.length ?? 0) - Number(exp ?? 0) }
-  }
-  const x = parts(a)
-  const y = parts(b)
-  const scale = Math.max(x.scale, y.scale)
-  return x.digits * 10n ** BigInt(scale - x.scale) - y.digits * 10n ** BigInt(scale - y.scale)
-}
 
 export function parameterIssues(strategy: Strategy, values: Record<string, string>) {
   const issues: Issues = {}

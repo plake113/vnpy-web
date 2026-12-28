@@ -27,6 +27,7 @@ body {
   background: var(--surface-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
   font-size: 14px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
@@ -57,6 +58,10 @@ a {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+[data-trend=up] { color: var(--price-up); }
+[data-trend=down] { color: var(--price-down); }
+[data-trend=flat] { color: var(--price-flat); }
 
 #root {
   height: 100%;

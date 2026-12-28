@@ -101,7 +101,7 @@
   --border-workspace: #dfe4f0;
   --text-primary: #131d36;
   --text-secondary: #5c6982;
-  --text-muted: var(--n-600);
+  --text-muted: #647088;
   --text-faint: var(--n-400);
   --accent: #2946d8;
   --accent-soft: #e2e9ff;
@@ -109,28 +109,36 @@
   --illustration-fill: #c4d2ff;
   --illustration-shade: #849df4;
   --illustration-wash: #f6f8ff;
-  --r-panel: 8px;
+  --r-panel: 6px;
+  --row-height: var(--h-m);
+  --chart-label: #35477c;
+  --chart-secondary: #965700;
+  --ma-5: #ae5a00;
+  --ma-10: #2b52cf;
+  --ma-20: #8537b1;
+  --ma-60: #087685;
+  --price-flat: var(--text-secondary);
   --r-control: 6px;
   --text-on-accent: var(--n-00);
   --control-track: var(--n-300);
   --control-thumb: var(--n-00);
   --elev-thumb: 0 1px 2px rgb(0 0 0 / 18%);
-  --grid-line: rgb(15 17 21 / 5%);
+  --grid-line: #e9edf6;
   --elev-card: 0 1px 2px rgb(0 0 0 / 3%);
-  --elev-sheet: 0 -8px 40px rgb(0 0 0 / 12%);
-  --elev-drawer: 8px 0 32px rgb(16 24 40 / 14%);
-  --status-success: var(--green-600);
+  --elev-sheet: 0 5px 22px rgb(0 0 0 / 12%);
+  --elev-drawer: 4px 0 16px rgb(16 24 40 / 14%);
+  --status-success: #006b75;
   --status-success-soft: rgb(18 161 80 / 12%);
-  --status-warning: var(--amber-600);
+  --status-warning: #915400;
   --status-warning-soft: rgb(221 134 41 / 14%);
-  --status-danger: var(--red-600);
+  --status-danger: #ac2456;
   --status-danger-soft: rgb(214 69 69 / 12%);
   --status-info: var(--blue-500);
   --status-info-soft: rgb(57 100 254 / 8%);
 
   /* ---------------------------------------------------------- 交易语义 · 默认红涨绿跌 */
-  --price-up: var(--red-600);
-  --price-down: var(--green-600);
+  --price-up: #c12f3f;
+  --price-down: #05744b;
   --price-up-soft: rgb(214 69 69 / 10%);
   --price-down-soft: rgb(18 161 80 / 10%);
   --depth-up: rgb(214 69 69 / 7%);
@@ -145,10 +153,21 @@
 /* ------------------------------------------------------------ 语义层 · 深色 */
 [data-theme='dark'] {
   color-scheme: dark;
-  --surface-canvas: var(--n-950);
-  --surface-sunken: var(--n-900);
-  --surface-raised: var(--n-850);
-  --surface-raised-2: var(--n-800);
+  --surface-canvas: #101727;
+  --surface-rail: #121c30;
+  --border-workspace: #34435e;
+  --illustration-wash: #1e2c46;
+  --illustration-fill: var(--accent-soft);
+  --illustration-line: var(--accent);
+  --chart-label: #455596;
+  --chart-secondary: #f8c078;
+  --ma-5: #ffbf69;
+  --ma-10: #9cacff;
+  --ma-20: #dca7ff;
+  --ma-60: #64d4ed;
+  --surface-sunken: #0e1626;
+  --surface-raised: #172238;
+  --surface-raised-2: #23314a;
   --surface-hover: rgb(255 255 255 / 8%);
   --surface-active: rgb(255 255 255 / 11%);
   --surface-scrim: rgb(0 0 0 / 60%);
@@ -161,21 +180,21 @@
   --text-secondary: var(--n-300);
   --text-muted: var(--n-400);
   --text-faint: var(--n-600);
-  --accent: var(--blue-450);
-  --accent-soft: rgb(86 134 254 / 16%);
-  --text-on-accent: var(--n-00);
-  --control-track: var(--n-750);
+  --accent: #9cacff;
+  --accent-soft: #293963;
+  --text-on-accent: #101727;
+  --control-track: #53627d;
   --control-thumb: var(--n-00);
   --elev-thumb: 0 1px 2px rgb(0 0 0 / 40%);
-  --grid-line: rgb(255 255 255 / 5%);
+  --grid-line: #28364f;
   --elev-card: none;
-  --elev-sheet: 0 -8px 40px rgb(0 0 0 / 40%);
-  --elev-drawer: 8px 0 32px rgb(0 0 0 / 50%);
-  --status-success: var(--green-400);
+  --elev-sheet: 0 5px 22px rgb(0 0 0 / 40%);
+  --elev-drawer: 4px 0 16px rgb(0 0 0 / 50%);
+  --status-success: #6bdbec;
   --status-success-soft: rgb(61 220 151 / 14%);
   --status-warning: var(--amber-400);
   --status-warning-soft: rgb(251 191 36 / 16%);
-  --status-danger: var(--red-400);
+  --status-danger: #ff94be;
   --status-danger-soft: rgb(242 90 90 / 16%);
   --status-info: var(--blue-300);
   --status-info-soft: rgb(183 200 254 / 14%);
@@ -183,8 +202,8 @@
 
 /* ------------------------------------------------------------ 交易语义 · 涨跌配色 */
 [data-price-scheme='intl'] {
-  --price-up: var(--green-600);
-  --price-down: var(--red-600);
+  --price-up: #05744b;
+  --price-down: #c12f3f;
   --price-up-soft: rgb(18 161 80 / 10%);
   --price-down-soft: rgb(214 69 69 / 10%);
   --depth-up: rgb(18 161 80 / 7%);
@@ -220,6 +239,9 @@
   --volume-up: rgb(61 220 151 / 46%);
   --volume-down: rgb(255 107 107 / 46%);
 }
+
+[data-density='compact'] { --row-height: var(--h-xs); }
+[data-density='relaxed'] { --row-height: var(--h-xl); }
 
 /* 安全区只在类原生显示模式生效：普通标签页里浏览器已经让出了工具栏。 */
 @media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {

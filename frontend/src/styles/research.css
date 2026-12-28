@@ -62,9 +62,11 @@
 }
 .chart-host { height: 100%; isolation: isolate; }
 .chart-pin { position: absolute; inset-block: 0 25px; border-left: 2px solid var(--accent); pointer-events: none; z-index: 1; }
-.equity p.bt-actions { column-gap: 28px; }
-.equity p.bt-actions span:first-child { border-left: 3px solid var(--accent); padding-left: 8px; }
-.equity p.bt-actions span + span { border-left: 3px dashed var(--status-warning); padding-left: 8px; }
+.chart-legend { font-size: 13px; gap: 6px 18px; }
+.chart-legend > span { white-space: nowrap; }
+.equity .chart-legend { margin-block: 12px; }
+.chart-legend .line-label { white-space: normal; border-left: 3px solid var(--accent); padding-left: 8px; }
+.chart-legend .line-label + .line-label { border-left: 3px dashed var(--chart-secondary); }
 .equity a { color: var(--accent); font-size: 13px; }
 .equity p, .compare-events p { margin-block: 12px; }
 .bt .equity label, .bt .ledger-tools label { display: inline-flex; align-items: center; gap: 6px; }

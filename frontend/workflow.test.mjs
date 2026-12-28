@@ -20,7 +20,7 @@ const { useWorkflow, draftEditor } = await load('stores/workflowStore.ts')
 const { useAppStore } = await load('stores/appStore.ts')
 const { validateRun, getStrategies } = await load('api/workflow.ts')
 const { getDaily } = await load('api/backtests.ts')
-const { closingEvents, equityRows, formatPercent } = await load('utils/ledger.ts')
+const { closingEvents, equityRows } = await load('utils/ledger.ts')
 const { ComparisonDetails } = await load('pages/BacktestComparePage.tsx')
 const { TaskContent } = await load('components/BacktestTask.tsx')
 const { PendingNotice } = await load('components/ResearchActions.tsx')
@@ -235,7 +235,6 @@ test('按实际日期对齐，缺日保持空白，平仓按批次和同日同�
   assert.deepEqual(rows.map(r => [r.date, !!r.a, !!r.b]), [
     ['2024-01-01', true, false], ['2024-01-02', false, true], ['2024-01-03', true, true],
   ])
-  assert.equal(formatPercent('-0.01234567890123456789'), '-1.234567890123456789%')
   const close = { exit_time: day(2).as_of, lot_id: 1, exit_price: '13.1', qty: 50 }
   const event = { session_ts: close.exit_time, lot_id: 1, price: '13.1', qty: 50, kind: 'close' }
   const events = [{ ...event, seq: 1, kind: 'skipped' }, { ...event, seq: 2, lot_id: 2 },
@@ -256,7 +255,7 @@ test('可比且定义时采用服务端百分点差，单侧缺记录只提供�
     executions: { status: 'different', first_difference: { session_ts: event.session_ts, difference_kind: 'b_missing',
       a_event: event, b_event: null, field_differences: [] } } }
   const html = render(ComparisonDetails, { data })
-  assert.match(html, /5.00%.*7.00%.*2 个百分点/)
+  assert.match(html, /\+5\.00%.*\+7\.00%.*\+2\.00 个百分点/)
   assert.match(html, /run-a\?section=trades&amp;ledger=executions&amp;date=2024-01-22&amp;seq=101/)
   assert.doesNotMatch(html, /定位 B/)
   for (const status of ['conditions_differ', 'insufficient_information']) {

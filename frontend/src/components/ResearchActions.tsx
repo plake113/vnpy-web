@@ -77,9 +77,10 @@ export function OpenConfig({ origin, values, draft, note, children, className = 
   </>
 }
 
-export function CopyButton({ text, label }: { text: () => string; label: string }) {
+export function CopyButton({ text, label, id }: { text: () => string; label: string; id?: string }) {
   const push = useAppStore(s => s.pushToast)
-  return <button className="bt-link" onClick={async () => {
+  return <button className={id ? 'bt-id' : 'bt-link'} title={id && '复制 ' + id}
+    aria-label={id && '复制标识 ' + id} onClick={async () => {
     try {
       await navigator.clipboard.writeText(text())
       push('已复制到剪贴板', 'success')

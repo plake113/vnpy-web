@@ -316,6 +316,8 @@ async def test_detail_returns_published_fields_without_recomputing_or_modifying(
 
     assert body["metrics"]["formula_version"] == "1"
     assert body["metrics"]["values"] == metrics["metrics"]
+    assert body["metrics"]["monthly_returns"] == metrics["monthly_returns"]
+    assert body["metrics"]["monthly_return_units"] == metrics["monthly_return_units"]
     assert body["metrics"]["unavailable"] == metrics["unavailable"]
     assert body["metrics"]["inapplicable"] == metrics["inapplicable"]
     assert body["metrics"]["units"] == metrics["units"]
@@ -443,7 +445,10 @@ async def test_detail_missing_optional_blocks_stay_null_and_listed_unrecorded(
 
     metrics_path = directory / METRICS_FILENAME
     metrics = _read_json(metrics_path)
-    for key in ("units", "metric_units", "notes", "rounding", "short_sample"):
+    for key in (
+        "units", "metric_units", "notes", "rounding", "short_sample",
+        "monthly_returns", "monthly_return_units",
+    ):
         metrics.pop(key, None)
     _write_json(metrics_path, metrics)
 
@@ -466,6 +471,8 @@ async def test_detail_missing_optional_blocks_stay_null_and_listed_unrecorded(
     assert body["metrics"]["notes"] is None
     assert body["metrics"]["rounding"] is None
     assert body["metrics"]["short_sample"] is None
+    assert body["metrics"]["monthly_returns"] is None
+    assert body["metrics"]["monthly_return_units"] is None
     for field in (
         "lookback_bars",
         "risk_free_rate_annual",
@@ -481,6 +488,8 @@ async def test_detail_missing_optional_blocks_stay_null_and_listed_unrecorded(
         "metrics.notes",
         "metrics.rounding",
         "metrics.short_sample",
+        "metrics.monthly_returns",
+        "metrics.monthly_return_units",
     ):
         assert field in body["unrecorded_fields"]
     assert "strategy.parameters" not in body["unrecorded_fields"]
@@ -488,6 +497,28 @@ async def test_detail_missing_optional_blocks_stay_null_and_listed_unrecorded(
     # 原有数值指标与无定义原因仍保留，不因缺少辅助说明而丢失。
     assert body["metrics"]["values"] == metrics["metrics"]
     assert body["metrics"]["unavailable"] == metrics["unavailable"]
+
+
+async def test_monthly_values_keep_zero_undefined_and_missing_months(
+    published_result: tuple[Path, Path, str], tmp_path: Path
+) -> None:
+    _, source, run_id = published_result
+    root, directory = _isolated_root_with_copy(tmp_path, source, "monthly-results")
+    path = directory / METRICS_FILENAME
+    metrics = _read_json(path)
+    entry = metrics["monthly_returns"][0]
+    metrics["monthly_returns"] = [
+        {**entry, "month": "2024-01", "month_return": "0", "unavailable": {}},
+        {**entry, "month": "2024-03", "month_return": None,
+         "unavailable": {"month_return": "前值净值非正"}},
+    ]
+    _write_json(path, metrics)
+    before = path.read_bytes()
+    async with _api_client(root) as client:
+        response = await client.get(f"/api/v1/backtests/{run_id}")
+    assert response.status_code == 200
+    assert response.json()["metrics"]["monthly_returns"] == metrics["monthly_returns"]
+    assert path.read_bytes() == before
 
 
 # ------------------------------------------------------------------ 根目录与错误语义

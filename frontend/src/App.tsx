@@ -5,7 +5,7 @@ import { useLocation } from 'react-router-dom'
 import Sidebar from '@/components/Sidebar'
 import ConfigDrawer from '@/components/ConfigDrawer'
 import Toolbar from '@/components/Toolbar'
-import { usePreferencesStore } from '@/stores/preferencesStore'
+import { readAppearance, usePreferencesStore } from '@/stores/preferencesStore'
 import { useNarrow, useTheme } from '@/hooks/useLayout'
 import { ResearchStatus } from '@/components/ResearchActions'
 import { useWorkflow } from '@/stores/workflowStore'
@@ -27,7 +27,8 @@ function ToastRegion() {
   if (!toast) return null
   // 原生模态框以外的内容不可交互，提示也要进入当前打开的对话框。
   return createPortal(
-    <div className="workspace-toast" role="status">
+    <div className="workspace-toast" data-tone={toast.tone} role={toast.tone === 'error' ? 'alert' : 'status'}>
+      <span aria-hidden="true">{toast.tone === 'success' ? '✓' : toast.tone === 'error' ? '!' : 'i'}</span>
       {toast.message}
       <button aria-label="关闭提示" onClick={() => dismiss(toast.id)}>×</button>
     </div>,
@@ -39,22 +40,28 @@ export default function App() {
   const { pathname, key } = useLocation()
   const narrow = useNarrow()
   const [menu, setMenu] = useState(false)
-  const { railCollapsed, setRailCollapsed, theme } = usePreferencesStore()
-  useTheme(theme)
+  const { railCollapsed, setRailCollapsed, theme, priceScheme, density } = usePreferencesStore()
+  const resolved = useTheme(theme, priceScheme, density)
   useEffect(() => setMenu(false), [key, narrow])
   const editor = useWorkflow(s => s.editor)
   const sync = useWorkflow(s => s.sync)
   useEffect(() => {
     sync()
-    window.addEventListener('storage', sync)
-    return () => window.removeEventListener('storage', sync)
+    function onStorage(event: StorageEvent) {
+      if (!event.key || /^newone\.layout\.(theme|priceScheme|density)$/.test(event.key)) {
+        usePreferencesStore.setState(readAppearance())
+      }
+      if (!event.key?.startsWith('newone.layout.')) sync()
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
   }, [sync])
   return (
     <div className={'workspace' + (!narrow && railCollapsed ? ' compact' : '')}>
       {(!narrow || menu) && <Sidebar menu={narrow} close={() => setMenu(false)} />}
       <ToastRegion />
       <div className="workspace-body">
-        <Toolbar narrow={narrow} expanded={narrow ? menu : !railCollapsed}
+        <Toolbar theme={resolved} narrow={narrow} expanded={narrow ? menu : !railCollapsed}
           toggle={() => narrow ? setMenu(!menu) : setRailCollapsed(!railCollapsed)} />
         <main key={pathname}>
           <div className="workspace-content">

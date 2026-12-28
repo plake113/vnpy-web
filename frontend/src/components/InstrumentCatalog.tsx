@@ -5,7 +5,7 @@ import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Instrument, Period } from '@/types/market'
 import { sessionDate, timestamp } from '@/utils/backtests'
 import { emptyFilter, matching, periodLabel, selectRows } from '@/utils/market'
-import { Facts, QueryState } from './BacktestShared'
+import { Facts, Figure, QueryState } from './BacktestShared'
 import { coverageQuery } from './DataCheck'
 import { Modal } from './ResearchActions'
 
@@ -28,8 +28,10 @@ function RawBars({ query }: { query: string }) {
     <div className="bt-scroll raw-bars">
       <table><thead><tr>{['收盘时刻', '开', '高', '低', '收', '成交量', '成交额'].map(h => <th key={h}>{h}</th>)}</tr></thead>
         <tbody>{data.items.map(row => <tr key={row.datetime}>
-          <td>{timestamp(row.datetime)}</td><td>{row.open_price}</td><td>{row.high_price}</td>
-          <td>{row.low_price}</td><td>{row.close_price}</td><td>{row.volume}</td><td>{row.turnover}</td>
+          <td>{timestamp(row.datetime)}</td>
+          {(['open_price', 'high_price', 'low_price', 'close_price'] as const).map(key =>
+            <td key={key}><Figure value={row[key]} format="price" /></td>)}
+          <td><Figure value={row.volume} format="volume" /></td><td><Figure value={row.turnover} format="amount" /></td>
         </tr>)}</tbody>
       </table>
     </div>
@@ -117,14 +119,19 @@ export default function InstrumentCatalog() {
         全部匹配按标的键 {order === 'asc' ? '↑' : '↓'}</button>
     </div>
     {current.length ? <>
-      <div className="bt-scroll"><table><thead><tr>
+      <p className="coverage-key"><span>● 已发布根数</span><span>○ 未记录该周期覆盖</span> 覆盖不代表逐日完整。</p>
+      <div className="bt-scroll"><table className="catalog-table"><thead><tr>
         {['选择', '标的键', '名称', '市场', '品种', '日线（根）', '1 分钟（根）', '操作'].map(h => <th key={h}>{h}</th>)}
       </tr></thead><tbody>{current.map(row => <tr key={row.instrument_key}>
         <td><input type="checkbox" aria-label={'选择 ' + row.instrument_key} checked={selected.has(row.instrument_key)}
           onChange={e => select(selectRows(selected, [row], e.target.checked))} /></td>
         <td><button className="bt-link" onClick={() => show(row)}>{row.instrument_key}</button></td>
         <td>{row.name || '待核实'}</td><td>{row.exchange}</td><td>{row.instrument_type || '待核实'}</td>
-        {['d','1m'].map(p => <td key={p}>{row.coverage.find(c => c.interval === p)?.rows ?? '—'}</td>)}
+        {['d','1m'].map(p => {
+          const count = row.coverage.find(c => c.interval === p)?.rows
+          return <td key={p}><span className="coverage-mark" aria-hidden>{count == null ? '○' : '●'}</span>
+            <Figure value={count} format="count" /></td>
+        })}
         <td><button className="bt-link" onClick={() => show(row)}>详情</button></td>
       </tr>)}</tbody></table></div>
       <div className="bt-footer"><span>匹配 {rows.length} 个标的</span>

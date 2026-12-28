@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { useFocusChart, useSplit } from '@/hooks/useLayout'
-import { usePreferencesStore } from '@/stores/preferencesStore'
+import type { Token } from '@/utils/chart'
+import { Figure } from './BacktestShared'
 import type { IChartApi } from 'lightweight-charts'
 import type { Daily } from '@/types/backtest'
-import { equityRows, formatPercent } from '@/utils/ledger'
+import { equityRows } from '@/utils/ledger'
 
-const pct = (value?: string | null) => value == null ? '—' : formatPercent(value)
-
-export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
+export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[]; currency?: string | null }) {
   const { focused, toggle, button } = useFocusChart()
   const split = useSplit('equityHeight', '调整权益图高度', 'top', 334)
-  const theme = usePreferencesStore(s => s.theme)
   const [params, setParams] = useSearchParams()
   const { state } = useLocation()
   const rows = useMemo(() => equityRows(a, b), [a, b])
@@ -29,7 +27,7 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
     lockDate.current = locked
     pin.current()
   }, [locked])
-  const current = rows.find(r => r.date === (locked || hover)) ?? rows.at(-1)
+  const current = locked || hover ? rows.find(r => r.date === (locked || hover)) : rows.at(-1)
   const canNormalize = [a, ...(b ? [b] : [])].every(list => Number(list[0]?.initial_capital) > 0)
   const names = b ? ['A 盯市净值', 'B 盯市净值'] : ['盯市净值', '已实现权益']
   function lock(date: string) {
@@ -46,27 +44,23 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
     const el = element.current
     if (!el || !rows.length) return
     let disposed = false
-    import('lightweight-charts').then(({ createChart, LineSeries, ColorType, LineStyle, CrosshairMode }) => {
+    let unwatch: (() => void) | undefined
+    Promise.all([import('lightweight-charts'), import('@/utils/chart')]).then(([lib, helpers]) => {
+      const { bindPin, createResearchChart, watchPalette } = helpers
       if (disposed) return
-      const css = getComputedStyle(el)
-      const token = (key: string) => css.getPropertyValue('--' + key).trim()
-      const grid = { color: token('grid-line') }
-      const graph = createChart(el, {
-        autoSize: true, grid: { vertLines: grid, horzLines: grid },
-        layout: { background: { type: ColorType.Solid, color: token('surface-canvas') }, textColor: token('text-secondary') },
-        crosshair: { mode: CrosshairMode.Normal }, timeScale: { borderVisible: false, lockVisibleTimeRangeOnResize: true },
-        rightPriceScale: { borderVisible: false }, localization: { locale: 'zh-CN' },
-      })
+      const { LineSeries, LineStyle } = lib
+      const graph = createResearchChart(lib, el)
+      const paint: ((token: Token) => void)[] = []
       chart.current = graph
       for (const i of [0, 1]) {
         const equity = i === 1 && !b ? 'realized_equity' : 'nav'
-        const color = token(i ? 'status-warning' : 'accent')
         for (const pane of [0, 1]) {
           const series = graph.addSeries(LineSeries, {
-            color, lineWidth: pane ? 1 : 2, lineStyle: i ? LineStyle.Dashed : LineStyle.Solid,
+            lineWidth: pane ? 1 : 2, lineStyle: i ? LineStyle.Dashed : LineStyle.Solid,
             lastValueVisible: false, priceLineVisible: false, visible: visible[i],
             priceFormat: pane ? { type: 'percent' } : { type: 'price', precision: normalized ? 5 : 2, minMove: normalized ? 0.00001 : 0.01 },
           }, pane)
+          paint.push(token => series.applyOptions({ color: token(i ? 'chart-secondary' : 'accent') }))
           series.setData(rows.map((row, index) => {
             const day = i && b ? row.b : row.a
             const time = row.date
@@ -77,10 +71,11 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
             // 空白点保留共同时间轴，前一点的出线设为透明，避免跨缺口连线。
             const next = i && b ? rows[index + 1]?.b : rows[index + 1]?.a
             const gap = index < rows.length - 1 && (!next || (pane && next[equity + '_drawdown_pct'] == null))
-            return Number.isFinite(value) ? { time, value, color: gap ? 'transparent' : color } : { time }
+            return Number.isFinite(value) ? { time, value, ...(gap && { color: 'transparent' }) } : { time }
           }))
         }
       }
+      unwatch = watchPalette(graph, el, token => paint.forEach(apply => apply(token)))
       graph.panes()[1]?.setHeight(86)
       const dateAt = (x: number) => rows[Math.round(graph.timeScale().coordinateToLogical(x) ?? -1)]?.date
       graph.subscribeCrosshairMove(e => setHover(e.point ? dateAt(e.point.x) ?? '' : ''))
@@ -88,33 +83,27 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
         const date = e.point && dateAt(e.point.x)
         if (date) lockRef.current(date)
       })
-      pin.current = () => {
-        if (!marker.current) return
-        const scale = graph.timeScale()
-        const x = lockDate.current ? scale.timeToCoordinate(lockDate.current) : null
-        marker.current.hidden = x == null || x < 0 || x > scale.width()
-        if (x != null) marker.current.style.left = x + 'px'
-      }
-      graph.timeScale().subscribeVisibleLogicalRangeChange(pin.current)
-      graph.timeScale().subscribeSizeChange(pin.current)
       graph.timeScale().fitContent()
-      pin.current()
+      pin.current = bindPin(graph, marker.current!, () => lockDate.current)
       setFailed(false)
     }).catch(() => { if (!disposed) setFailed(true) })
     return () => {
       disposed = true
+      unwatch?.()
       pin.current = () => {}
       chart.current?.remove()
       chart.current = null
     }
-  }, [rows, visible, normalized, b, theme])
+  }, [rows, visible, normalized, b])
 
-  if (!current) return <p>未记录逐日权益。</p>
-  const session = current.a
+  if (!rows.length) return <p>未记录逐日权益。</p>
+  const session = current?.a
+  const date = current?.date ?? locked ?? hover
+  const unit = currency ?? (b ? '各自原币' : '币种未记录')
   const next = new URLSearchParams(params)
   next.set('section', 'trades')
   next.set('ledger', 'daily')
-  next.set('date', current.date)
+  next.set('date', date)
   next.delete('seq')
   next.delete('lot')
   return (
@@ -133,7 +122,7 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
           <button className="bt-button" onClick={() => { chart.current?.timeScale().fitContent(); lock(''); setHover('') }}>复位</button>
         </div>
       </div>
-      <p className="bt-muted">{rows[0].date} 至 {rows.at(-1)?.date} · {rows.length} 个日期 · 上图{normalized ? '以初始资金为 1' : '金额'}，下图各自回撤率</p>
+      <p className="bt-muted">{rows[0].date} 至 {rows.at(-1)?.date} · {rows.length} 个日期 · 上图{normalized ? '以初始资金为 1' : '金额（' + unit + '）'}，下图各自回撤率（%）</p>
       {failed && <p role="alert">图表加载失败，可通过下方日期选择器逐日核对。</p>}
       <div ref={split.host} className="chart-frame" style={focused ? undefined : { height: split.size }}>
         <div className="chart-host" ref={element} />
@@ -143,18 +132,31 @@ export default function EquityChart({ a, b }: { a: Daily[]; b?: Daily[] }) {
       <div className="bt-actions">
         <label>锁定日期 <select value={locked ?? ''} onChange={e => lock(e.target.value)}>
           <option value="">跟随光标</option>
+          {locked && !current && <option value={locked}>{locked} · 未观测</option>}
           {rows.map(r => <option key={r.date}>{r.date}</option>)}
         </select></label>
-        <strong>{current.date}</strong>
-        {!b && params.get('section') !== 'trades' &&
+        <strong>{date}</strong>
+        {!b && session && params.get('section') !== 'trades' &&
           <Link replace state={state} className="bt-link" to={'?' + next}>查看当日账本 →</Link>}
       </div>
-      <p className="bt-actions">
-        <span>{names[0]} {session?.nav ?? '—'} · 回撤 {pct(session?.nav_drawdown_pct)}</span>
-        <span>{names[1]} {(b ? current.b?.nav : session?.realized_equity) ?? '—'} · 回撤 {pct(b ? current.b?.nav_drawdown_pct : session?.realized_equity_drawdown_pct)}</span>
-      </p>
-      {!b && session && <p>当日损益 {session.daily_pnl}　浮动盈亏 {session.unrealized_pnl}　持仓 {session.position_qty}</p>}
-      <div className="bt-heading"><small>滚轮缩放 · 拖动平移 · 点击锁定日期，读数保留原值</small>
+      <div className="bt-actions chart-legend">
+        {names.map((name, i) => {
+          const day = i && b ? current?.b : session
+          const key = i && !b ? 'realized_equity' : 'nav'
+          const reason = day?.[key + '_drawdown_pct_unavailable_reason']
+          return <span className="line-label" key={name}>
+            {name} {day ? <>
+              <Figure value={normalized ? Number(day[key]) / Number(day.initial_capital) : day[key]}
+                format={normalized ? 'normalized' : 'amount'} />
+              {' · 回撤 '}<Figure value={day[key + '_drawdown_pct']} format="percent"
+                reason={typeof reason === 'string' ? reason : null} />
+            </> : '— 未观测'}
+          </span>
+        })}
+      </div>
+      {!b && session && <p>当日损益 <Figure value={session.daily_pnl} format="amount" signed />　浮动盈亏 <Figure
+        value={session.unrealized_pnl} format="amount" signed />（{unit}）　持仓 <Figure value={session.position_qty} format="count" /></p>}
+      <div className="bt-heading"><small>滚轮缩放 · 拖动平移 · 点击锁定日期，悬停读数查看原值</small>
         <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charts by TradingView</a>
       </div>
     </section>

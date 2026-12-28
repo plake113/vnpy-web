@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from 'react'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
+import AppearanceSettings from './AppearanceSettings'
 import { backtestRoutes, sections, type ResearchPageInfo } from '@/routes/navigation'
 
 type PagePath = '/' | ResearchPageInfo['path']
@@ -75,7 +76,7 @@ export default function Sidebar({ menu, close }: { menu: boolean; close: () => v
           <dt>语言</dt><dd>简体中文</dd>
           <dt>时区</dt><dd>北京时间（UTC+8）</dd>
         </dl>
-        <p>通过顶栏切换明暗和侧栏。布局偏好仅保存在本机。</p>
+        <AppearanceSettings />
       </dialog>
     </aside>
   )

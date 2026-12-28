@@ -21,6 +21,17 @@ export interface ReportSummary extends RunIdentity {
   }
 }
 
+export interface MonthlyReturn {
+  month: string
+  month_start_nav: string | null
+  month_end_nav: string | null
+  previous_nav: string | null
+  month_return: string | null
+  closed_net_pnl: string | null
+  trade_count: number | null
+  unavailable: Record<string, string>
+}
+
 export interface Report extends RunIdentity {
   strategy: ReportSummary['strategy'] & {
     parameters: Parameters | null
@@ -43,6 +54,8 @@ export interface Report extends RunIdentity {
   unrecorded_fields: string[]
   metrics: {
     values: Record<string, unknown>
+    monthly_returns: MonthlyReturn[] | null
+    monthly_return_units: Record<string, string> | null
     unavailable: Record<string, string>
     metric_units: Record<string, string> | null
     short_sample: { is_short_sample: boolean; reason: string } | null

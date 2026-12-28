@@ -2,12 +2,12 @@ import { useEffect, useRef } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
 import { getComparison, getDaily } from '@/api/backtests'
-import { QueryState, ReturnLink } from '@/components/BacktestShared'
+import { Figure, QueryState, ReturnLink } from '@/components/BacktestShared'
 import EquityChart from '@/components/EquityChart'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Comparison } from '@/types/backtest'
 import { reportPath, sessionDate } from '@/utils/backtests'
-import { formatPercent } from '@/utils/ledger'
+import { metricFormat } from '@/utils/financial'
 
 const labels = {
   comparable: '运行条件可比',
@@ -26,11 +26,11 @@ function raw(value: unknown) {
 type Item = Comparison['metrics']['items'][number]
 
 function original(metric: string, side: Item['a']) {
-  if (side.status !== 'defined' || side.value == null) return '— ' + (side.reason || '未记录')
-  if (['nav_total_return', 'max_asset_drawdown_pct', 'win_rate'].includes(metric)) {
-    return formatPercent(String(side.value))
+  if (side.status !== 'defined' || side.value == null) {
+    return <span className="absent">— {side.status === 'undefined' ? '无定义 · ' : ''}{side.reason || '未记录'}</span>
   }
-  return side.value + (metric === 'trade_count' ? ' 笔' : '')
+  return <Figure value={side.value} format={metricFormat(metric)} signed={metric === 'nav_total_return'}
+    unit={metric === 'trade_count' ? ' 笔' : ''} />
 }
 
 function delta(status: Comparison['status'], item: Item) {
@@ -38,8 +38,9 @@ function delta(status: Comparison['status'], item: Item) {
     || item.a.status !== 'defined' || item.b.status !== 'defined') {
     return '— ' + (item.difference_reason || item.a.reason || item.b.reason || labels[status])
   }
-  return item.difference + (item.difference_unit === 'percentage_point' ? ' 个百分点'
-    : item.metric === 'trade_count' ? ' 笔' : '')
+  return <Figure value={item.difference} signed directional={item.metric === 'nav_total_return'}
+    format={item.difference_unit === 'percentage_point' ? 'points' : metricFormat(item.metric)}
+    unit={item.metric === 'trade_count' ? ' 笔' : ''} />
 }
 
 export function ComparisonDetails({ data }: { data: Comparison }) {
@@ -113,7 +114,7 @@ export function ComparisonDetails({ data }: { data: Comparison }) {
           {i ? 'B' : 'A'} · {sample.is_short_sample ? '短样本' : '未记录短样本标记'}
         </p>)}
       <div className="bt-scroll">
-        <table>
+        <table className="comparison-values">
           <thead><tr><th>指标</th><th>A · 基准</th><th>B · 候选</th><th>B − A</th></tr></thead>
           <tbody>{metrics.items.map(item => <tr key={item.metric}>
             <td>{item.label}</td><td>{original(item.metric, item.a)}</td>

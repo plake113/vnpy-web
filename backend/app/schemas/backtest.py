@@ -424,11 +424,30 @@ class BacktestShortSampleRead(BaseModel):
     reason: str
 
 
+class BacktestMonthRead(BaseModel):
+    """月度条目只透传结果包已记录的数值与原因。"""
+
+    month: str
+    month_start_nav: str | None
+    month_end_nav: str | None
+    previous_nav: str | None
+    month_return: str | None
+    trade_count: int | None = Field(strict=True)
+    closed_net_pnl: str | None
+    unavailable: dict[str, str]
+
+
 class BacktestMetricsRead(BaseModel):
     """指标值、单位、无定义原因、不适用项与短样本标记。"""
 
     formula_version: str
     values: dict[str, Any] = Field(description="指标原值；无定义值为 null")
+    monthly_returns: list[BacktestMonthRead] | None = Field(
+        default=None, description="实际观测月序列，旧包未记录时为 null"
+    )
+    monthly_return_units: dict[str, str] | None = Field(
+        default=None, description="逐月指标的原始单位类别"
+    )
     unavailable: dict[str, str] = Field(
         description="无定义指标及其具体原因"
     )

@@ -47,3 +47,18 @@ export function selectRows(selected: Set<string>, rows: Instrument[], value: boo
   }
   return next
 }
+
+export const maWindows = [5, 10, 20, 60] as const
+
+/** 只在完整分页核验后计算，以实际观测根数预热，不补午休、周末或缺失的 K 线。 */
+export function movingAverages(rows: Bar[]) {
+  return maWindows.map(period => {
+    let sum = 0
+    const values = rows.map((row, index) => {
+      sum += row.close_price
+      if (index >= period) sum -= rows[index - period].close_price
+      return index + 1 < period ? null : sum / period
+    })
+    return { period, values }
+  })
+}

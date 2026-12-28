@@ -101,7 +101,11 @@ from app.services.backtest.compare import (
     ShortSampleInfo,
     compare_result_views,
 )
-from app.services.backtest.metrics import SHORT_SAMPLE_KEY
+from app.services.backtest.metrics import (
+    MONTHLY_RETURN_UNITS_KEY,
+    MONTHLY_RETURNS_KEY,
+    SHORT_SAMPLE_KEY,
+)
 from app.services.backtest.package import (
     ARTIFACT_FILENAMES,
     DAILY_FILENAME,
@@ -787,6 +791,10 @@ def _build_metrics(
     return BacktestMetricsRead(
         formula_version=formula_version,
         values=dict(values),
+        monthly_returns=metrics.get(MONTHLY_RETURNS_KEY),
+        monthly_return_units=_optional_str_mapping(
+            metrics, MONTHLY_RETURN_UNITS_KEY, name=name
+        ),
         unavailable=dict(unavailable),
         inapplicable=list(inapplicable),
         units=_optional_str_mapping(metrics, "units", name=name),
@@ -835,6 +843,8 @@ def _collect_unrecorded_fields(
         ("metric_units", result.metrics.metric_units),
         ("notes", result.metrics.notes),
         ("rounding", result.metrics.rounding),
+        (MONTHLY_RETURNS_KEY, result.metrics.monthly_returns),
+        (MONTHLY_RETURN_UNITS_KEY, result.metrics.monthly_return_units),
         (SHORT_SAMPLE_KEY, result.metrics.short_sample),
     ):
         if built is None:

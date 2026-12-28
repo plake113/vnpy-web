@@ -1,11 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type HTMLAttributes } from 'react'
 
 export function readPreference(key: string) {
   try { return localStorage.getItem('newone.layout.' + key) } catch { return null }
 }
 
 export function remember(key: string, value: string) {
-  try { localStorage.setItem('newone.layout.' + key, value) } catch { /* 禁用存储时保留当前窗口状态 */ }
+  try {
+    localStorage.setItem('newone.layout.' + key, value)
+    return true
+  } catch { return false }
 }
 
 export function useCollapsed(key: string) {
@@ -104,19 +107,27 @@ export function useFocusChart() {
   return { focused, toggle, button }
 }
 
-export function useTheme(theme: string) {
+const darkQuery = '(prefers-color-scheme: dark)'
+function subscribeSystem(update: () => void) {
+  const media = matchMedia(darkQuery)
+  media.addEventListener('change', update)
+  return () => media.removeEventListener('change', update)
+}
+
+export function resolveTheme(theme: string, dark: boolean) {
+  return theme === 'system' ? (dark ? 'dark' : 'light') : theme
+}
+
+export function useTheme(theme: string, priceScheme: string, density: string) {
+  const systemDark = useSyncExternalStore(subscribeSystem, () => matchMedia(darkQuery).matches, () => false)
+  const resolved = resolveTheme(theme, systemDark)
   useLayoutEffect(() => {
-    const media = matchMedia('(prefers-color-scheme: dark)')
-    function apply() {
-      const root = document.documentElement
-      root.dataset.theme = theme === 'system' ? (media.matches ? 'dark' : 'light') : theme
-      root.dataset.priceScheme = 'cn'
-      root.style.colorScheme = root.dataset.theme
-    }
-    apply()
-    media.addEventListener('change', apply)
-    return () => media.removeEventListener('change', apply)
-  }, [theme])
+    const root = document.documentElement
+    if (root.dataset.theme !== resolved) root.dataset.theme = resolved
+    if (root.dataset.priceScheme !== priceScheme) root.dataset.priceScheme = priceScheme
+    root.dataset.density = density
+  }, [resolved, priceScheme, density])
+  return resolved
 }
 
 export function useShortcut(open: () => void) {
