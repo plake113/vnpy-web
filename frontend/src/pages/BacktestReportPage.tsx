@@ -133,6 +133,9 @@ export function ReportContent({ report }: { report: Report }) {
         <div className="bt-heading">
           <ReturnLink />
           <div className="bt-actions">
+            <Link className="bt-link" to={'/strategies?' + new URLSearchParams({
+              strategy_id: strategy.id, strategy_version: strategy.version, tab: 'history',
+            })}>此版本历史</Link>
             <Favorite id={report.run_id} />
             <CopyButton text={() => report.run_id} label="复制运行标识" />
             <OpenConfig origin="报告复跑" values={fromReport(report)}

@@ -71,9 +71,10 @@ export function ReturnLink() {
   if (state?.workbench) return <Link className="bt-link" to="/">← 返回工作台</Link>
   if (typeof state?.comparison === 'string') return (
     <Link className="bt-link" to={{ pathname: '/backtests/compare', search: state.comparison }}
-      state={{ listSearch: state.listSearch }}>← 返回对比</Link>
+      state={{ listSearch: state.listSearch, fromStrategies: state.fromStrategies }}>← 返回对比</Link>
   )
   const search = typeof state?.listSearch === 'string' ? state.listSearch : ''
+  if (state?.fromStrategies) return <Link className="bt-link" to={{ pathname: '/strategies', search }}>← 返回策略历史</Link>
   const params = new URLSearchParams(search)
   return <Link className="bt-link" to={{ pathname: '/backtests', search }}>
     ← {params.has('task_id') ? '返回任务详情' : params.get('tab') === 'tasks' ? '返回任务记录' : '返回回测中心'}

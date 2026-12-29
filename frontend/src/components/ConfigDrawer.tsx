@@ -118,7 +118,8 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
                   update(selectVersion(catalog?.find(s => strategyKey(s) === event.target.value)))
                   setShowAll(false)
                 }}>
-                  <option value="">{f.strategy_id ? f.strategy_id + ' · ' + f.strategy_version + '（未登记）' : '请选择策略版本'}</option>
+                  <option value="" disabled={!strategy}>{!catalog ? '正在核对版本' : f.strategy_id && !strategy
+                    ? f.strategy_id + ' · ' + f.strategy_version + '（未登记）' : '请选择策略版本'}</option>
                   {catalog?.map(s => <option key={strategyKey(s)} value={strategyKey(s)}>
                     {s.strategy_id} · {s.strategy_version}{s.purpose.includes('链路验证') && '（链路验证）'}
                   </option>)}
@@ -144,7 +145,11 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
           <fieldset disabled={!!pending}>
             <legend>03　策略参数</legend>
             {strategy ? <StrategyInputs strategy={strategy} values={f.strategy_parameters}
-              update={strategy_parameters => update({ strategy_parameters })} errors={issues} /> : <p>选择版本后填写参数。</p>}
+              update={strategy_parameters => update({ strategy_parameters })} errors={issues} />
+              : catalog && f.strategy_id ? <div className="bt-notice">
+                <p>来源版本未登记，仅供查阅。请在「策略与版本」重选，原参数和观察窗口将清空，其余输入保留。</p>
+                <pre>{Object.keys(f.strategy_parameters).length ? JSON.stringify(f.strategy_parameters, null, 2) : '无可带入的参数'}</pre>
+              </div> : <p>选择版本后填写参数。</p>}
           </fieldset>
           <fieldset disabled={!!pending}>
             <legend>04　账户设置</legend>

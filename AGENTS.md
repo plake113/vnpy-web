@@ -52,6 +52,9 @@
   #156 已接入最近导入与实际范围、维护建议及返回重查、按区间检查状态筛选、配置与失败 /
   中断任务的只读核查。#227 发布待核对时阻止新提交，仅凭同一任务的服务端终态解除。
   验收见 `docs/design/2026-12-29-newone-data.md`。
+  #157 已接入按版本核对的策略说明、本机参数方案、最近五份与分页历史、跨页有序对比和
+  下架版本只读追溯。载入方案时重查声明，窗口单独填写。版本下架后复跑须明确重选并重新预检。
+  验收见 `docs/design/2026-12-29-newone-strategies.md`。
   后续范围见 `docs/design/newone-v1-tickets.md`；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
@@ -252,13 +255,13 @@ backend/app/
 frontend/src/      # newone 研究工作区
 ├── main.tsx / App.tsx   createBrowserRouter 与应用外壳
 ├── routes/      index.tsx（路由注册）、navigation.ts（侧栏与工作台共用入口清单）
-├── components/  侧栏与顶栏、显示设置、行情图、标的目录、配置抽屉、策略参数、数据检查、任务、草稿、权益图与账本
+├── components/  侧栏与顶栏、显示设置、行情图、标的目录、配置抽屉、策略说明与参数方案、版本历史、报告选择、数据检查、任务、草稿、权益图与账本
 ├── pages/       WorkbenchPage、MarketPage、ResearchPage、StrategiesPage、BacktestsPage、BacktestReportPage、BacktestComparePage
 ├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts、market.ts
 ├── hooks/       useApiHealth.ts、useBacktestQuery.ts、useWorkflow.ts、useLayout.ts、useWorkbench.ts、useMarketPreference.ts
 ├── stores/      appStore（toast / 连接状态）、preferencesStore、workflowStore、workbenchStore
 ├── types/       api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts、market.ts
-├── utils/       errors.ts、backtests.ts、configuration.ts、researchStorage.ts、ledger.ts、market.ts、financial.ts、chart.ts、workbench.ts、indicators.ts、drawings.ts、watch.ts
+├── utils/       errors.ts、backtests.ts、configuration.ts、researchStorage.ts、strategyPlans.ts、ledger.ts、market.ts、financial.ts、chart.ts、workbench.ts、indicators.ts、drawings.ts、watch.ts
 ├── styles/      tokens.css、base.css、workspace.css、backtests.css、research.css、market.css、workbench.css
 └── vite-env.d.ts
 ```

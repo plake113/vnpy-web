@@ -49,11 +49,31 @@
 .strategy-option:hover { background: var(--surface-hover); }
 .strategy-option[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
 .strategy-info { flex: 1; min-width: 0; }
-.strategy-info .bt-heading { padding: 18px 20px 8px; }
+.strategy-info > .bt-heading { padding: 18px 20px 8px; }
 .bt-tabs button { padding: 12px 2px; border-bottom: 2px solid transparent; }
 .bt-tabs button[aria-pressed=true] { border-color: currentColor; color: var(--accent); font-weight: 650; }
-.strategy-body { display: grid; gap: 16px; padding: 22px; line-height: 1.7; }
+.strategy-body { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; padding: 22px; line-height: 1.7; overflow-wrap: anywhere; }
 .strategy-body > .bt-link, .strategy-body > label { justify-self: start; }
+.signal-guide { margin: 0; padding: 16px; background: var(--accent-soft); border-radius: var(--r-panel); }
+.signal-guide figcaption { color: var(--accent); font-weight: 600; }
+.signal-guide ol { display: flex; gap: 28px; list-style: none; margin: 12px 0 0; padding: 0; }
+.signal-guide li { position: relative; flex: 1; padding: 12px; border-radius: var(--r-control); background: var(--surface-raised); }
+.signal-guide strong { display: block; }
+.signal-guide li + li::before { content: '→'; position: absolute; inset: calc(50% - .9em) auto auto -22px; color: var(--accent); }
+.rule-notes { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px 24px; margin: 0; }
+.rule-notes dt { font-weight: 600; }
+.rule-notes dd { margin: 0; color: var(--text-secondary); }
+.strategy-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 312px), 1fr)); gap: 12px; }
+.strategy-card { display: grid; gap: 8px; align-content: start; border: 1px solid var(--border-workspace); border-radius: var(--r-panel); padding: 16px; }
+.strategy-card :is(h3, p, .bt-heading, .preview-figures), .strategy-list .bt-heading { margin: 0; }
+.strategy-card input[type=checkbox] { accent-color: var(--accent); min-height: auto; }
+.strategy-body .research-dialog { overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .signal-guide ol { flex-direction: column; }
+  .signal-guide li + li::before { content: '↓'; inset: -26px auto auto 50%; }
+  .rule-notes { grid-template-columns: 1fr; gap: 6px; }
+  .strategy-body { padding: 14px; }
+}
 .bt summary { cursor: pointer; }
 .bt .equity, .compare-events { padding: 18px; margin-block: 20px; min-width: 0; }
 .chart-frame {

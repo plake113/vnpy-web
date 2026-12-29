@@ -7,7 +7,7 @@ import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
 import { CopyButton, OpenConfig } from '@/components/ResearchActions'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import { backtestRoutes } from '@/routes/navigation'
+import { useReportPicker } from '@/components/ReportPicker'
 import type { Page } from '@/types/api'
 import type { ReportSummary } from '@/types/backtest'
 import { listFilters, reportPath, sessionDate, statusLabels, timestamp } from '@/utils/backtests'
@@ -102,30 +102,11 @@ function ListResults<T>({ page, filtered, children }: {
 
 export function ReportTable({ items }: { items: ReportSummary[] }) {
   const { search } = useLocation()
-  const [params, setParams] = useSearchParams()
+  const { controls, checkbox } = useReportPicker()
   const [preview, showPreview] = useState('')
-  const selected = [...new Set(params.getAll('pick').filter(Boolean))].slice(0, 2)
-  function changeSelection(ids: string[]) {
-    const next = new URLSearchParams(params)
-    next.delete('pick')
-    for (const id of ids) next.append('pick', id)
-    setParams(next, { replace: true })
-  }
-  const comparison = selected.length === 2
-    ? new URLSearchParams({ base_run_id: selected[0], candidate_run_id: selected[1] }) : null
   return (
     <>
-      <div className="bt-heading bt-compare">
-        <span>{selected.length ? selected.map((id, i) => (i ? 'B · ' : 'A · ') + id).join('　') : '按顺序选择两份报告进行对比'}</span>
-        <div className="bt-actions">
-          {selected.length > 0 && <button className="bt-link" onClick={() => changeSelection([])}>清空</button>}
-          {comparison && <button className="bt-link" onClick={() => changeSelection([selected[1], selected[0]])}>交换 A/B</button>}
-          {comparison
-            ? <><Link className="bt-button" to={backtestRoutes.compare + '?' + comparison} state={{ listSearch: search }}>对比报告</Link>
-              <Link className="bt-link" target="_blank" rel="noopener" to={backtestRoutes.compare + '?' + comparison}>新标签对比 ↗</Link></>
-            : <button className="bt-button" disabled>对比报告</button>}
-        </div>
-      </div>
+      {controls}
       {preview && items.some(item => item.run_id === preview) && <RunPreview key={preview} id={preview} search={search} />}
       <div className="bt-scroll">
         <table>
@@ -137,12 +118,9 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
           <tbody>
             {items.map(({ run_id, strategy, instrument_key, requested_date_range: dates,
               actual_sessions: sessions, summary, created_at, schema_version }) => {
-              const picked = selected.includes(run_id)
               return (
                 <tr key={run_id}>
-                  <td><div className="bt-actions"><input type="checkbox" aria-label={'选择运行 ' + run_id} checked={picked}
-                    disabled={!picked && selected.length === 2}
-                    onChange={() => changeSelection(picked ? selected.filter(id => id !== run_id) : [...selected, run_id])} />
+                  <td><div className="bt-actions">{checkbox(run_id)}
                     <Link className="bt-link" to={reportPath(run_id)} state={{ listSearch: search }}
                       title={run_id}>查看报告</Link>
                     <button className="bt-link" aria-expanded={preview === run_id}

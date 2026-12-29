@@ -74,7 +74,7 @@ export function ComparisonDetails({ data }: { data: Comparison }) {
       <div className="bt-notice">
         <div className="bt-heading">
           <h2>{labels[data.status]}{strategy.single_parameter_control && ' · 单参数变化'}</h2>
-          <Link className="bt-button" to={'?' + swapped} state={{ listSearch: '?' + list }}>交换 A/B</Link>
+          <Link className="bt-button" to={'?' + swapped} state={{ ...state, listSearch: '?' + list }}>交换 A/B</Link>
         </div>
         {data.reasons.map(reason => <p key={reason}>{reason}</p>)}
         {strategy.parameter_changes.map(change => <p key={change.name}>

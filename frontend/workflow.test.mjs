@@ -41,6 +41,7 @@ const form = {
 const request = () => buildRequest(form, strategy)
 const editor = { id: 'e1', config: form, origin: '策略', name: '部分填写' }
 const store = useWorkflow.getState
+
 const signal = new AbortController().signal
 const response = (config, data, status = 200) => ({ config, data, headers: {}, status })
 const storage = new Map()
@@ -52,6 +53,111 @@ beforeEach(() => {
   useWorkflow.setState(useWorkflow.getInitialState(), true)
   useAppStore.setState(useAppStore.getInitialState(), true)
   http.defaults.adapter = () => { throw new Error('意外请求') }
+})
+
+test('目录只剩同名新版本，旧版本地址仍显示原身份并阻止直接配置', async () => {
+  const { Catalog } = await load('pages/StrategiesPage.tsx')
+  await load('components/StrategyHistory.tsx')
+  const main = { ...strategy, purpose: '双均线多头', interval: 'd', strategy_version: '2' }
+  const search = '?strategy_id=dual-ma-long&strategy_version=1&tab=history&q=双均线&all=1&page=2&pick=A'
+  const html = renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: ['/strategies' + search] },
+    createElement(Catalog, { items: [main], retry() {} })))
+  assert.match(html, /版本 1（未登记）/)
+  assert.match(html, /dual-ma-long · 2/)
+  assert.doesNotMatch(html, /配置回测|载入示例/)
+})
+
+test('版本历史按精确标识和版本查询，保留原顺序，拒绝串页与串版', async () => {
+  const { readHistory } = await load('components/StrategyHistory.tsx')
+  const items = Array.from({ length: 10 }, (_, i) => ({ run_id: 'r' + i, strategy: { id: 'dual-ma-long', version: '1' } }))
+  const page = { page: 1, pages: 2, page_size: 10, total: 11, items }
+  const calls = []
+  http.defaults.adapter = async config => {
+    calls.push([config.url, Object.fromEntries(config.params)])
+    return response(config, page)
+  }
+  const key = 'strategy_id=dual-ma-long&strategy_version=1&page=1'
+  assert.deepEqual((await readHistory(key, signal)).items, items)
+  assert.deepEqual(calls, [['/backtests', { strategy_id: 'dual-ma-long', strategy_version: '1', page: '1', page_size: '10' }]])
+  await assert.rejects(readHistory(key.slice(0, -1) + '2', signal), { code: 'IDENTITY_MISMATCH' })
+  items[8].strategy.version = '2'
+  await assert.rejects(readHistory(key, signal), { code: 'IDENTITY_MISMATCH' })
+})
+
+test('从版本历史对比后返回时保留策略、翻页、筛选与 A/B 顺序', async () => {
+  const { ReturnLink } = await load('components/BacktestShared.tsx')
+  const listSearch = '?strategy_id=dual-ma-long&strategy_version=1&tab=history&all=1&page=2&pick=b&pick=a'
+  const link = renderToStaticMarkup(createElement(MemoryRouter, {
+    initialEntries: [{ pathname: '/backtests/compare', state: { fromStrategies: true, listSearch } }],
+  }, createElement(ReturnLink)))
+  assert.match(link, /返回策略历史/)
+  assert.ok(link.replaceAll('&amp;', '&').includes('/strategies' + listSearch))
+})
+
+test('禁用存储时仅在本会话保留方案，十进制值原样载入', async () => {
+  const { readPlans, savePlan, loadPlan, removePlan } = await load('utils/strategyPlans.ts')
+  const target = { ...strategy, strategy_id: 'decimal', constraints: [],
+    parameters: [{ name: 'rate', value_type: 'decimal', required: true, minimum: '0.1' }] }
+  globalThis.localStorage.setItem = () => { throw new Error('disabled') }
+  const parameters = { rate: '0.10000000000000000100' }
+  assert.equal(savePlan(target, { name: '精度', note: '', parameters }).temporary, true)
+  const plan = readPlans(target).items[0]
+  assert.deepEqual(loadPlan(target, plan), parameters)
+  assert.equal(removePlan(target, plan).items.length, 0)
+  assert.equal(storage.size, 0)
+})
+
+test('参数方案同版本唯一，载入重新校验声明并复制，修改删除不影响草稿或提交意图', async () => {
+  const { readPlans, savePlan, loadPlan, removePlan } = await load('utils/strategyPlans.ts')
+  const next = { ...strategy, strategy_version: '2' }
+  const original = { name: ' 慢线20 ', note: '原始备注', parameters: form.strategy_parameters, task_id: 'discard' }
+  assert.throws(() => savePlan(strategy, { ...original, name: '　' }), /名称/)
+  savePlan(strategy, original)
+  const plan = readPlans(strategy).items[0]
+  assert.equal(plan.name, '慢线20')
+  assert.equal(plan.note, '原始备注')
+  assert.ok(!('task_id' in plan))
+  assert.throws(() => savePlan(strategy, { ...original, name: plan.name }), /同名/)
+  assert.throws(() => loadPlan(next, plan), /版本/)
+  assert.throws(() => loadPlan({ ...strategy, parameters: [] }, plan), /声明/)
+  savePlan(next, original)
+  savePlan(strategy, { name: '慢线30', note: '', parameters: { fast_period: '10', slow_period: '30' } })
+  assert.equal(readPlans(strategy).items.length, 2)
+  const loaded = loadPlan(strategy, plan)
+  saveDraft({ ...editor, config: { ...form, strategy_parameters: loaded } })
+  loaded.fast_period = '8'
+  assert.equal(readPlans(strategy).items[1].parameters.fast_period, '5')
+  savePlan(strategy, { ...original, parameters: { ...loaded, fast_period: '7' } }, plan)
+  assert.throws(() => removePlan(strategy, plan), /变化/)
+  removePlan(strategy, readPlans(strategy).items[0])
+  assert.equal(loaded.fast_period, '8')
+  assert.equal(readDrafts()[0].config.strategy_parameters.fast_period, '5')
+  assert.equal(readPlans(next).items.length, 1)
+  assert.equal(readIntent(), null)
+})
+
+test('版本规则只显示核对过的决策顺序，示意不混入其他版本', async () => {
+  const { default: Guide } = await load('components/StrategyGuide.tsx')
+  const dual = render(Guide, { strategy })
+  for (const term of ['上穿', '下穿', 'ATR14', '收盘决策', '最早下一根', '示意']) assert.ok(dual.includes(term))
+  const smoke = render(Guide, { strategy: { ...strategy, strategy_id: 'smoke-long' } })
+  assert.match(smoke, /仅用于链路验证/)
+  assert.doesNotMatch(smoke, /上穿/)
+  const future = render(Guide, { strategy: { ...strategy, strategy_version: '2' } })
+  assert.match(future, /尚无已核对/)
+  assert.doesNotMatch(future, /上穿|ATR14/)
+})
+
+test('损坏的本机方案不被覆盖，新方案仅在本次会话使用', async () => {
+  const { readPlans, savePlan, loadPlan } = await load('utils/strategyPlans.ts')
+  const target = { ...strategy, strategy_version: 'broken' }
+  const key = 'newone.strategy-plans.v1.' + JSON.stringify([target.strategy_id, target.strategy_version])
+  storage.set(key, '{')
+  assert.deepEqual(readPlans(target), { items: [], temporary: true })
+  const result = savePlan(target, { name: '临时', note: '', parameters: form.strategy_parameters })
+  assert.equal(result.temporary, true)
+  assert.deepEqual(loadPlan(target, result.items[0]), form.strategy_parameters)
+  assert.equal(storage.get(key), '{')
 })
 
 test('参数声明约束两个关联字段，切换版本清空参数与窗口，不允许混入未知项', () => {
