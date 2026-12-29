@@ -36,10 +36,18 @@ export function Inventory({ daily, bars }: { daily: InventoryRow | null; bars: I
 
 function Overview() {
   const { data, ...state } = useBacktestQuery(getInventory, '')
-  return data ? <Inventory {...data} /> : <QueryState name="行情概览" {...state} />
+  return <>
+    {data ? <Inventory {...data} /> : <QueryState name="行情概览" {...state} />}
+    <div className="inventory"><Suspense fallback={<p>正在读取批次…</p>}><Maintenance recent /></Suspense></div>
+  </>
 }
 
 export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo, { path: '/data' }> }) {
+  const { search } = useLocation()
+  return <DataWorkspace key={search} name={page.name} />
+}
+
+function DataWorkspace({ name }: { name: string }) {
   const [params] = useSearchParams()
   const { state } = useLocation()
   const tab = params.get('tab') ?? (params.has('instrument_key') ? 'quality' : 'overview')
@@ -48,17 +56,23 @@ export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo,
     end_date: params.get('end_date') ?? '', interval: params.get('interval') === '1m' ? '1m' : 'd',
   })
   const { interval, ...dates } = selection
-  const [query, check] = useState(params.has('source') || state?.market ? coverageQuery(selection) : '')
+  const [query, check] = useState(coverageQuery(selection))
+  const [expired, expire] = useState('')
   const [attempt, retry] = useState(0)
   function update(field: string, value: string) {
-    setSelection({ ...selection, [field]: value, ...(field === 'instrument_key' && { start_date: '', end_date: '' }) })
+    if (query) expire(selection.instrument_key + ' · ' + interval + ' · ' + dates.start_date + ' 至 ' + dates.end_date)
+    setSelection({ ...selection, [field]: value })
     check('')
   }
+  const scope = coverageQuery(selection) ? new URLSearchParams(selection).toString() : ''
+  const returnPath = '?tab=quality&' + scope
   return <div className="bt research">
-    <title>{page.name + ' · newone'}</title><h1>{page.name}</h1>
+    <title>{name + ' · newone'}</title><h1>{name}</h1>
     <nav className="bt-tabs" aria-label="数据页">
       {Object.entries(tabs).map(([key, label]) => {
-        const next = new URLSearchParams(params)
+        const next = new URLSearchParams(scope)
+        if (!expired && !attempt && params.has('source')) next.set('source', '1')
+        if (!expired && !attempt && params.has('day')) next.set('day', params.get('day')!)
         next.set('tab', key)
         return <Link key={key} to={'?' + next} state={state} aria-current={tab === key ? 'location' : undefined}>{label}</Link>
       })}
@@ -75,21 +89,29 @@ export default function ResearchPage({ page }: { page: Extract<ResearchPageInfo,
           <label>结束日期<input type="date" value={selection.end_date} onChange={e => update('end_date', e.target.value)} /></label>
         </div>
         <div className="bt-actions">
-          <button className="bt-button" disabled={!coverageQuery(selection)} onClick={() => { check(coverageQuery(selection)); retry(attempt + 1) }}>检查数据</button>
+          <button className="bt-button" disabled={!scope} onClick={() => { check(coverageQuery(selection)); expire(''); retry(attempt + 1) }}>检查数据</button>
           <Link className="bt-link" to={'/market?' + (state?.market || new URLSearchParams(selection))}>
             返回行情
           </Link>
-          <OpenConfig origin={page.name} values={dates}
+          <OpenConfig origin={name} values={dates}
             note={interval === '1m' ? '仅带入标的和交易日期，回测使用日线。' : undefined}>配置日线回测</OpenConfig>
         </div>
         {selection.start_date > selection.end_date && selection.end_date && <p role="alert">结束日期不能早于开始日期。</p>}
-        {query && <Suspense fallback={<p>正在打开核查…</p>}><CheckResult key={query + ':' + attempt} selection={selection} source={params.has('source')} initialDay={!attempt ? params.get('day') ?? undefined : undefined} /></Suspense>}
+        {expired && <p role="status">原检查已过期 · {expired}，请重新检查。</p>}
+        {query && <>
+          <Link className="bt-link" state={state} to={'?tab=maintenance&' + scope}>查看维护记录与处理建议 →</Link>
+          <Suspense fallback={<p>正在打开核查…</p>}>
+            <CheckResult key={query} revision={attempt} selection={selection} source={params.has('source')} initialDay={!attempt ? params.get('day') ?? undefined : undefined} />
+          </Suspense>
+        </>}
       </div>
     </details> : tab === 'instruments' ? <Suspense fallback={<p>正在打开标的目录…</p>}><InstrumentCatalog /></Suspense> : tab === 'maintenance'
       ? <section className="inventory"><h2>数据维护</h2>
-        <p>这里只读展示已提交的导入批次，补采、导入与合并仍通过命令行完成。</p>
+        {scope && <Link className="bt-link" state={state} to={returnPath}>
+          返回并重查 {selection.instrument_key} · {interval === 'd' ? '日线' : '1 分钟'} · {dates.start_date} 至 {dates.end_date} →
+        </Link>}
         <Suspense fallback={<p>正在读取批次…</p>}><Maintenance /></Suspense>
-        <Link className="bt-link" to="?tab=overview">返回全库概览</Link></section>
+        <Link className="bt-link" state={state} to={'?tab=overview&' + scope}>返回全库概览</Link></section>
       : <Overview />}
   </div>
 }

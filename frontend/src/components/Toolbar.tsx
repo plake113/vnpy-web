@@ -122,7 +122,7 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
   const { active } = monitor
   const system = useHealth()
   const unread = useWorkbench(s => s.events.filter(e => !e.read).length)
-  const progress = monitor.error ? '查询失败' : active ? stageText(active) : ''
+  const progress = monitor.unconfirmed ? '发布待核对' : monitor.error ? '查询失败' : active ? stageText(active) : ''
   const [task, open] = useState('')
   const [history, update] = useState<Toast[]>([])
   const { setTheme } = usePreferencesStore()

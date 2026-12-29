@@ -33,6 +33,7 @@ const rejected: Record<string, string> = {
 export default function ConfigDrawer({ editor }: { editor: Editor }) {
   const { config: f } = editor
   const { dirty, storageError, change, save, finish, pending, sending, submissionError } = useWorkflow()
+  const unconfirmed = useWorkflow(s => s.unconfirmedTask)
   const navigate = useNavigate()
   const submit = useSubmit()
   const [leaving, setLeaving] = useState(false)
@@ -43,7 +44,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
   const body = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (body.current) body.current.scrollTop = submissionError && !pending ? body.current.scrollHeight : 0
-  }, [pending, inspecting, submissionError, storageError])
+  }, [pending, submissionError, storageError])
   const { data: catalog, ...query } = useBacktestQuery(getStrategies, 'catalog')
   const strategy = catalog?.find(item => strategyKey(item) === strategyKey(f))
   const check = usePreflight(f, strategy, inspecting || !!pending)
@@ -107,12 +108,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
           直接来源 · {f.source_task_id ? '任务 ' + f.source_task_id : '运行 ' + f.source_run_id}
         </p>}
         <PendingSubmission />
-        {inspecting ? <>
-          <h2>数据检查 · {f.instrument_key}</h2>
-          <p>{f.start_date} 至 {f.end_date} · 日线</p>
-          <DataCheck query={coverage} />
-          <button className="bt-button" onClick={() => { check.refresh(); inspect(false) }}>返回配置</button>
-        </> : <>
+        {inspecting && <DataCheck request={f} back="返回配置" close={() => { check.refresh(); inspect(false) }} />}
           <fieldset disabled={!!pending}>
             <legend>01　回测对象</legend>
             {!catalog && <QueryState name="策略目录" {...query} />}
@@ -184,9 +180,9 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
             <p>{submissionError.code}</p>
             <CopyDiagnostic code={submissionError.code} queryId={submissionError.requestId} />
           </div>}
-        </>}
       </div>
-      {!inspecting && !pending && <footer>
+      {!pending && <footer>
+        {unconfirmed && <p role="alert">任务 {unconfirmed} 发布待核对。可保存草稿，服务端确认终态前暂停新提交。</p>}
         <div className="bt-actions">
           <input aria-label="草稿名称" placeholder="草稿名称（可选）" value={editor.name} maxLength={128}
             onChange={e => change({ name: e.target.value })} />
@@ -194,7 +190,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
         </div>
         <div className="bt-actions">
           <button className="bt-button" onClick={() => { setShowAll(true); check.refresh() }}>预检配置</button>
-          <button className="bt-button primary" disabled={!verified}
+          <button className="bt-button primary" disabled={!verified || !!unconfirmed}
             onClick={() => setReview(true)}>核对并运行</button>
         </div>
         <small role="status">{verified ? '已通过预检，请核对上方规范化配置后确认。'
@@ -202,13 +198,14 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
       </footer>}
       {review && verified && !blocked && <Modal title="提交前核对" close={() => setReview(false)}>
         <h2>提交前核对 · 单标的日线</h2>
+        {unconfirmed && <p role="alert">发布待核对，请先返回修改，等待服务端确认。</p>}
         <p>已通过预检 · 最小观察窗口 {verified.required_lookback_bars} 根</p>
         <pre>{JSON.stringify(verified.normalized_request, null, 2)}</pre>
         {f.automatic_tick && <p>价格变动将在运行时按元数据解析。</p>}
         <p>待运行时核验　{verified.runtime_checks_required.map(k => checks[k] ?? k).join('、')}</p>
         <div className="bt-actions">
           <button className="bt-button" onClick={() => setReview(false)}>返回修改</button>
-          <button className="bt-button primary" onClick={() => {
+          <button className="bt-button primary" disabled={!!unconfirmed} onClick={() => {
             setReview(false)
             if (check.request) void submit(check.request)
           }}>确认运行</button>

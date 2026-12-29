@@ -47,11 +47,3 @@ export async function submitIntent(intent: Intent) {
   if (![200, 202].includes(status) || !data?.task_id) throw new Error('无法确认受理')
   return data
 }
-
-export async function checkCoverage(query: string, signal: AbortSignal) {
-  const params = new URLSearchParams(query)
-  params.set('page_size', '1')
-  const { data } = await http.get<Page<{ datetime: string }>>('/market/bars', { params, signal })
-  if (!Number.isSafeInteger(data?.total)) throw new Error('查询响应无效')
-  return data
-}

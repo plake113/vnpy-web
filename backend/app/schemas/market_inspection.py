@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+BatchOperation = Literal["import_csv", "sync", "ingest", "unknown"]
+
 
 class BatchRead(BaseModel):
     batch_id: str
@@ -12,6 +14,9 @@ class BatchRead(BaseModel):
     interval: str
     source: str
     recorded_at: datetime
+    operation: BatchOperation
+    actual_start: datetime
+    actual_end: datetime
     evidence_type: str
     adjustment_mode: str
     written_rows: int

@@ -1,11 +1,13 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
 import { useWorkbench } from '@/stores/workbenchStore'
+import { useWorkflow } from '@/stores/workflowStore'
 import { getTask } from '@/api/backtests'
 import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { CopyButton, OpenConfig, PendingSubmission } from '@/components/ResearchActions'
+import { DataCheck } from './DataCheck'
 import { fromTask } from '@/utils/configuration'
 import type { TaskDetail, TaskSummary } from '@/types/backtest'
 import { requestNumber, stageText, statusLabels, taskReportPath, timestamp } from '@/utils/backtests'
@@ -56,6 +58,7 @@ export function TaskTable({ items }: { items: TaskSummary[] }) {
 
 export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: string }) {
   const request = task.request
+  const [inspecting, inspect] = useState(false)
   return (
     <>
       <div className="bt-heading">
@@ -63,8 +66,14 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
         <TaskStatus task={task} />
       </div>
       <p>{stageText(task)}</p>
-      {['succeeded', 'failed', 'cancelled', 'interrupted'].includes(task.status) && !task.recovery_required &&
-        <OpenConfig origin="任务复跑" values={fromTask(task)}>修改并复跑</OpenConfig>}
+      {!task.recovery_required && <div className="bt-actions">
+        {['failed', 'interrupted'].includes(task.status) && <>
+          <button className="bt-button" onClick={() => inspect(true)}>核查原区间</button>
+          {inspecting && <DataCheck request={request} back="返回原任务" close={() => inspect(false)} />}
+        </>}
+        {['succeeded', 'failed', 'cancelled', 'interrupted'].includes(task.status) &&
+          <OpenConfig origin="任务复跑" values={fromTask(task)}>修改并复跑</OpenConfig>}
+      </div>}
       {task.recovery_required && <p role="alert">发布待核对，请等待服务端确认结果。</p>}
       {task.error && (
         <div className="bt-notice">
@@ -96,11 +105,14 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
   const { data, ...state } = useBacktestQuery(getTask, id)
   const viewed = data?.task.task_id
   useEffect(() => {
+    if (data) useWorkflow.getState().observePublication(data.task)
+  }, [data])
+  useEffect(() => {
     if (viewed) useWorkbench.getState().visit({ kind: 'task', id: viewed })
   }, [viewed])
   const retry = state.retry
   useEffect(() => {
-    if (!data || data.task.finished_at || data.task.recovery_required) return
+    if (!data || data.task.finished_at) return
     const timer = window.setTimeout(retry, 1500)
     return () => window.clearTimeout(timer)
   }, [data, retry])
@@ -127,7 +139,7 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
       </div>
       <p>任务标识 <code>{id}</code></p>
       <PendingSubmission />
-      {data ? <TaskContent {...data} /> : <QueryState name="任务详情" {...state} />}
+      {data ? <TaskContent key={id} {...data} /> : <QueryState name="任务详情" {...state} />}
     </dialog>
   )
 }

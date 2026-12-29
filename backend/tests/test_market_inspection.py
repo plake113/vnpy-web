@@ -115,7 +115,15 @@ async def test_mixed_batches_and_maintenance(client: AsyncClient, market_root: P
     history = await client.get("/api/v1/market/maintenance?page_size=1")
     assert history.status_code == 200 and history.json()["total"] == 2
     assert history.json()["items"][0]["batch_id"] == b.batch_id
-    for token in ("secret-token", "private.csv", "parameters", "source_label"):
+    batch = history.json()["items"][0]
+    assert batch["operation"] == "unknown"
+    assert batch["actual_start"] == batch["actual_end"] == "2024-01-03T07:00:00Z"
+    assert batch["written_rows"] == 1 and batch["matched_rows"] is None
+    assert next(item for item in result["batches"] if item["batch_id"] == b.batch_id) == {
+        **batch,
+        "matched_rows": 1,
+    }
+    for token in ("secret-token", "private.csv", "parameters", "source_label", "tests.market_seed"):
         assert token not in response.text + history.text
     assert snapshot() == old
     write_daily(

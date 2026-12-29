@@ -41,6 +41,9 @@ export interface Batch {
   interval: Period
   source: string
   recorded_at: string
+  operation: 'import_csv' | 'sync' | 'ingest' | 'unknown'
+  actual_start: string
+  actual_end: string
   evidence_type: 'provider_parameter' | 'operator_assertion'
   adjustment_mode: string
   written_rows: number

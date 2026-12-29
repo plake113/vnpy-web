@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { getInspection, getMaintenance, getRawBars } from '@/api/market'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Bar, Batch, Inspection, InspectionDay } from '@/types/market'
-import { timestamp } from '@/utils/backtests'
-import { barsChecksum, periodLabel } from '@/utils/market'
+import { sessionDate, timestamp } from '@/utils/backtests'
+import { barsChecksum, periodLabel, type CatalogCheck } from '@/utils/market'
 import { Figure, QueryState } from './BacktestShared'
 import { coverageQuery, type Selection } from './DataCheck'
 
@@ -43,20 +43,63 @@ const evidence = { verified: '不复权证据齐全', unknown: '不复权证据�
 const quality = { passed: '通过', unknown: '待核实', abnormal: '异常' }
 const usable = { available: '可用', unavailable: '不可用', unknown: '待核实', not_applicable: '需另查日线' }
 
-function BatchList({ items }: { items: Batch[] }) {
-  return <div className="batch-list">{items.map((b, i) => <div key={i}>
-    <strong>{b.instrument_key} · {periodLabel[b.interval]} · {b.source}</strong>
-    <p>{timestamp(b.recorded_at)}（北京）　{b.evidence_type === 'operator_assertion' ? '操作人声明' : '供应商参数'} · {b.adjustment_mode === 'none' ? '不复权' : '口径待核实'}</p>
-    <code>{b.batch_id}</code>　{b.matched_rows != null && '命中 ' + b.matched_rows + ' 根 / '}写入 {b.written_rows} 根
-  </div>)}</div>
+const operations = { import_csv: 'CSV 导入', sync: '历史同步', ingest: '行情写入', unknown: '操作待核实' }
+
+export function BatchList({ items, history = false }: { items: Batch[]; history?: boolean }) {
+  const { state } = useLocation()
+  return <div className="batch-list">{items.map((b, i) => {
+    const scope = b.actual_start && b.actual_end && inspectionQuery({
+      instrument_key: b.instrument_key, interval: b.interval,
+      start_date: sessionDate(b.actual_start), end_date: sessionDate(b.actual_end),
+    })
+    return <div key={i}>
+      <div className="bt-heading"><strong>{b.instrument_key} · {periodLabel[b.interval]} · {b.source}</strong>
+        <small>{timestamp(b.recorded_at)} 记账（北京）</small></div>
+      <p>{operations[b.operation] ?? operations.unknown} · 已提交 {b.written_rows} 根
+        {b.matched_rows != null && ' · 当前区间命中 ' + b.matched_rows + ' 根'}</p>
+      <p>{scope ? '实际收盘范围（北京）' + timestamp(b.actual_start) + ' 至 ' + timestamp(b.actual_end) : '实际范围待核实'}</p>
+      <p>{b.evidence_type === 'operator_assertion' ? '操作人声明' : b.evidence_type === 'provider_parameter' ? '供应商参数' : '依据待核实'} · {b.adjustment_mode === 'none' ? '不复权' : '口径待核实'}</p>
+      <div className="bt-heading"><code>{b.batch_id}</code>
+        {history && scope && <Link className="bt-link" state={state} to={'/data?tab=quality&' + scope}>检查该范围 →</Link>}</div>
+    </div>
+  })}</div>
 }
 
-export function Maintenance() {
+export function Maintenance({ recent = false }: { recent?: boolean }) {
   const [page, change] = useState(1)
   const { data, ...state } = useBacktestQuery(getMaintenance, String(page))
-  if (!data) return <QueryState name="导入批次" {...state} />
-  return data.total ? <><h3>已提交导入批次 · 按记账时间倒序</h3>
-    <BatchList items={data.items} /><Pager page={page} pages={data.pages} change={change} /></> : <p>暂无已提交导入批次，其他维护历史待核实。</p>
+  return <section className="inspection">
+    {!recent && <Guidance />}
+    <h3>{recent ? '最近导入 · 最多三条' : '已提交导入批次 · 按记账时间倒序'}</h3>
+    <p>仅证明当时写入的范围与数量。当前覆盖需另查，合并及其他操作历史待核实。</p>
+    {!data ? <QueryState name="导入批次" {...state} /> : !data.total ? <p>暂无已提交导入批次。</p> : <>
+      <BatchList history items={recent ? data.items.slice(0, 3) : data.items} />
+      {!recent && <Pager page={page} pages={data.pages} change={change} />}
+    </>}
+  </section>
+}
+
+export function Guidance({ data }: { data?: Inspection }) {
+  const has = (status: InspectionDay['status']) => data?.days.some(day => day.status === status)
+  return <div className="maintenance-advice">
+    <strong>由操作人核对并通过命令行处理</strong>
+    <ul>
+      {(!data || (data.interval === 'd' && has('missing'))) &&
+        <li>日线缺失时，核实参考交易日与供应商原始日线，确认漏采后按缺失日期补采，勿推断停牌。</li>}
+      {(!data || (data.interval === '1m' && (has('missing') || has('incomplete')))) &&
+        <li>分钟不完整时，逐根比对交易时段和收盘时刻，排除午休。将 YYYY-MM 换成增量所属月份，
+          合并前用 <code>python -m app.cli.market_store merge --month YYYY-MM --dry-run</code> 预览。</li>}
+      {(!data || (data.rows > 0 && data.evidence !== 'verified')) &&
+        <li>不复权证据不足时，核对原始供应商参数或 CSV 声明与行级批次归属。不能凭最近一次导入认定旧记录通过。</li>}
+      {data?.evidence === 'error' && <li>先检查批次账本可读性，再重试来源查询。</li>}
+      {has('unknown') && <li>先核对 000300.XSHG 参考日历与对应时段。依据不足时无法推算缺口。</li>}
+      {has('uncovered') && <li>首段未覆盖，请核对首个有效会话和申请起点。</li>}
+      {data && !data.rows && <li>区间无记录，请核对标的键、周期和首尾日期。</li>}
+      {data?.quality === 'abnormal' && <li>对照异常日原始记录检查重复、量价和收盘时间，保留原始证据。</li>}
+    </ul>
+    <p>补采或导入请在 backend 下查看 <code>python -m app.cli.market_history sync --help</code> 或
+      <code> python -m app.cli.market_history import-csv --help</code>。处理后重新检查原区间，页面不会改写行情或补跑任务。</p>
+  </div>
 }
 
 const describe = (d: InspectionDay) => d.day + ' · ' + labels[d.status] + ' · 预期 ' + (d.expected ?? '未知') + ' / 实际 ' + d.actual +
@@ -82,7 +125,7 @@ function Calendar({ data, initialDay }: { data: Inspection; initialDay?: string 
           onClick={() => open(d.day)}>{d.day.slice(-2)}</button>)}</div>
     </div>)}
     <details><summary>查看逐日问题和处理建议</summary>
-      <p>按原始收盘核对时段与批次。缺失原因待查，补采、导入与合并请通过 CLI 完成，随后重新检查。</p>
+      <Guidance data={data} />
       <div className="problem-days">{visible.filter(d => d.problems.length || ['missing', 'incomplete'].includes(d.status)).map(d =>
         <button key={d.day} className="bt-link" onClick={() => open(d.day)}>{describe(d)}</button>)}</div>
     </details>
@@ -107,12 +150,24 @@ export function inspectionQuery({ instrument_key, interval, start_date, end_date
   return new URLSearchParams({ instrument_key, interval, start_date, end_date }).toString()
 }
 
-export function CheckResult({ selection, source = false, initialDay }: { selection: Selection; source?: boolean; initialDay?: string }) {
+export type ReportCheck = (key: string, check: CatalogCheck) => void
+
+export function CheckResult({ selection, source = false, initialDay, report, revision = 0 }: {
+  selection: Selection; source?: boolean; initialDay?: string; report?: ReportCheck; revision?: number
+}) {
   const key = inspectionQuery(selection)
+  const { instrument_key, interval, start_date, end_date } = selection
   const { data, retry, error } = useBacktestQuery(getInspection, key)
   const previous = useRef<string | undefined>(undefined)
   const [changed, flag] = useState(false)
   const [pending, wait] = useState(false)
+  const lastRevision = useRef(revision)
+  useEffect(() => {
+    if (lastRevision.current === revision) return
+    lastRevision.current = revision
+    wait(true)
+    retry()
+  }, [revision, retry])
   useEffect(() => {
     const refresh = () => { wait(true); retry() }
     window.addEventListener('focus', refresh)
@@ -126,6 +181,11 @@ export function CheckResult({ selection, source = false, initialDay }: { selecti
       previous.current = data.version ?? undefined
     }
   }, [data, error])
+  useEffect(() => {
+    if (!report || (interval !== 'd' && interval !== '1m')) return
+    const status = pending ? 'expired' : error ? 'failed' : data?.quality
+    if (status) report(instrument_key, { interval, start_date, end_date, status })
+  }, [report, instrument_key, interval, start_date, end_date, pending, error, data])
   return <section className="inspection">
     <div className="bt-heading"><strong>{selection.instrument_key} · {selection.interval === 'd' ? '日线' : '1 分钟'}</strong>
       <button className="bt-link" disabled={pending} onClick={() => { wait(true); retry() }}>{error ? '单独重试' : '重新检查'}</button></div>
@@ -136,6 +196,7 @@ export function CheckResult({ selection, source = false, initialDay }: { selecti
       <div className="check-result"><strong>数据质量 · {quality[data.quality]}</strong>
         <strong>日线回测条件 · {usable[data.backtest]}</strong></div>
       <p>{data.reason}</p>
+      {!data.rows && <p>该区间暂无行情记录。</p>}
       {source && <Sources data={data} retry={retry} />}
       <Calendar key={key} data={data} initialDay={initialDay} />
       {!source && <Sources data={data} retry={retry} />}

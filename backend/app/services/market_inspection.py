@@ -16,7 +16,13 @@ from app.domain.enums import Interval
 from app.domain.market import validate_ohlc_prices
 from app.domain.symbols import parse_instrument_key
 from app.schemas.common import Page
-from app.schemas.market_inspection import BatchRead, DayRead, DayStatus, InspectionRead
+from app.schemas.market_inspection import (
+    BatchOperation,
+    BatchRead,
+    DayRead,
+    DayStatus,
+    InspectionRead,
+)
 from app.services.backtest.attribution import validate_candidate_attribution
 from app.services.backtest.daily import (
     REFERENCE_CALENDAR_INSTRUMENT_KEY,
@@ -36,6 +42,12 @@ ZONE = ZoneInfo("Asia/Shanghai")
 REFERENCE = REFERENCE_CALENDAR_INSTRUMENT_KEY
 # 仅用于核对图上实际分页读取的量价序列与来源查询是否相同。
 _BAR = Struct(">7d")
+# 账本入口允许自由文本，只输出已知操作，不能按供应商推测入口或暴露原文。
+_OPERATIONS: dict[str, BatchOperation] = {
+    "cli.market_history.import_csv": "import_csv",
+    "history.sync_bars": "sync",
+    "history.ingest_bars": "ingest",
+}
 
 
 def batch_summary(record: IngestBatchRecord, count: int | None) -> BatchRead:
@@ -49,6 +61,9 @@ def batch_summary(record: IngestBatchRecord, count: int | None) -> BatchRead:
         evidence_type=record.evidence_type.value,
         adjustment_mode=record.adjustment_mode.value,
         recorded_at=record.recorded_at,
+        operation=_OPERATIONS.get(record.entry_point, "unknown"),
+        actual_start=record.actual_start,
+        actual_end=record.actual_end,
         written_rows=record.written_rows,
         matched_rows=count,
     )

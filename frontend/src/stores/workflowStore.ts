@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 
 import { submitIntent } from '@/api/workflow'
+import type { TaskDetail } from '@/types/backtest'
 import type { Draft, Editor, Intent, RunRequest } from '@/types/workflow'
 import { toApiError, type ApiError } from '@/utils/errors'
 import {
@@ -20,6 +21,8 @@ interface Workflow {
   sending: boolean
   submissionError?: ApiError
   lastTask: string | null
+  unconfirmedTask: string | null
+  observePublication: (task: TaskDetail) => void
   sync: () => void
   begin: (editor: Editor, restored?: boolean) => void
   change: (update: Partial<Pick<Editor, 'name' | 'config'>>) => void
@@ -39,6 +42,15 @@ export function draftEditor(draft: Draft): Editor {
 export const useWorkflow = create<Workflow>((set, get) => ({
   editor: null, recovery: null, dirty: false, draftVersion: 0, storageError: '',
   pending: null, sending: false, lastTask: null,
+  unconfirmedTask: null,
+  observePublication(task) {
+    if (task.recovery_required) set({ unconfirmedTask: task.task_id })
+    else if (task.recovery_required === false && get().unconfirmedTask === task.task_id &&
+      ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(task.status)) {
+      set({ unconfirmedTask: null, ...(get().submissionError?.code === 'BACKTEST_TASK_RECOVERY_REQUIRED'
+        ? { submissionError: undefined } : {}) })
+    }
+  },
   sync() {
     let storageError = ''
     try {
@@ -92,7 +104,7 @@ export const useWorkflow = create<Workflow>((set, get) => ({
   },
   async submit(request) {
     const { editor, pending, sending } = get()
-    if (sending || (request && (!editor || pending))) return
+    if (sending || (request && (!editor || pending || get().unconfirmedTask))) return
     let intent: Intent
     try {
       if (request && editor) {
@@ -123,6 +135,10 @@ export const useWorkflow = create<Workflow>((set, get) => ({
       return task.task_id
     } catch (cause) {
       const error = toApiError(cause)
+      if (error.code === 'BACKTEST_TASK_RECOVERY_REQUIRED' && error.details && typeof error.details === 'object'
+        && 'active_task_id' in error.details && typeof error.details.active_task_id === 'string') {
+        set({ unconfirmedTask: error.details.active_task_id })
+      }
       // 重放时得到拒绝也不能推翻首次请求可能已受理的事实。
       const rejected = !!request && error.code !== 'BACKTEST_IDEMPOTENCY_CONFLICT'
         && (error.status === 422 || (error.code.startsWith('BACKTEST_') && [404, 409, 503].includes(error.status ?? 0)))

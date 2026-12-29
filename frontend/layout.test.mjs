@@ -26,6 +26,33 @@ function bar(i) {
 }
 const response = (config, data) => ({ config, status: 200, headers: {}, data })
 
+test('按实际缺口、未知日历和无批次证据分别解释人工处理步骤', async () => {
+  const { Guidance } = await load('components/Inspection.tsx')
+  const advice = (interval, status, evidence = 'verified') => renderToStaticMarkup(createElement(Guidance, {
+    data: { interval, days: [{ status }], evidence, rows: 2 },
+  }))
+  assert.match(advice('d', 'missing'), /日线缺失/)
+  assert.match(advice('1m', 'incomplete'), /分钟不完整.*午休/)
+  assert.match(advice('d', 'complete', 'unknown'), /不复权证据.*原始/)
+  assert.doesNotMatch(advice('d', 'unknown'), /日线缺失/)
+  assert.match(advice('d', 'unknown'), /参考日历/)
+})
+
+test('维护记录只展示可核实操作与北京时间实际写入范围，重查沿用周期及首尾日', async () => {
+  const { BatchList } = await load('components/Inspection.tsx')
+  const batch = { instrument_key, interval: '1m', source: 'XT', batch_id: 'ib-a', written_rows: 2,
+    recorded_at: '2024-02-02T03:00:00Z', actual_start: '2024-01-31T07:00:00Z',
+    actual_end: '2024-02-01T01:31:00Z', operation: 'sync', evidence_type: 'provider_parameter', adjustment_mode: 'none' }
+  const html = renderToStaticMarkup(createElement(MemoryRouter, null,
+    createElement(BatchList, { history: true, items: [batch, { ...batch, batch_id: 'ib-b', operation: 'unknown' }] })))
+  assert.match(html, /历史同步/)
+  assert.match(html, /操作待核实/)
+  assert.match(html, /2024-01-31 15:00/)
+  assert.match(html, /2024-02-01 09:31/)
+  assert.match(html, /tab=quality.*instrument_key=600000.XSHG.*interval=1m.*start_date=2024-01-31.*end_date=2024-02-01/)
+  assert.doesNotMatch(html, /已合并|修复成功/)
+})
+
 test('上海自然日与 240 根分钟线跨页，午休不补柱，末日 15 点保留', async () => {
   const params = new URLSearchParams(query)
   assert.equal(params.get('start'), '2024-01-01T16:00:00.000Z')
@@ -67,6 +94,11 @@ test('目录拒绝跨页重复，筛选按完整标的，选中本页不覆盖�
     items: [row], scope: 'published_ts_major', metadata_available: false })
   await assert.rejects(getDirectory('', signal))
   assert.deepEqual(matching([row, other], { ...emptyFilter, search: '甲', market: 'XSHG', period: 'd' }), [row])
+  const checks = { [row.instrument_key]: { interval: '1m', status: 'passed' } }
+  assert.deepEqual(matching([row, other], { ...emptyFilter, status: 'passed' }, checks), [row])
+  assert.deepEqual(matching([row, other], { ...emptyFilter, status: 'unchecked' }, checks), [other])
+  assert.deepEqual(matching([row], { ...emptyFilter, period: 'd', status: 'passed' }, checks), [])
+  assert.deepEqual(matching([row], { ...emptyFilter, period: 'd', status: 'expired' }, checks), [row])
   const both = selectRows(new Set(), [row, other], true)
   assert.deepEqual([...selectRows(both, [row], false)], [other.instrument_key])
   assert.equal(both.size, 2)

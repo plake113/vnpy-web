@@ -190,6 +190,27 @@ test('拒绝和冲突分别处理，冲突不允许另起意图，错误消息�
   assert.doesNotMatch(html, /private/)
 })
 
+test('发布待核对时编辑后仍禁止新提交，只有同一任务的服务端终态能解除', async () => {
+  store().begin(editor)
+  let sends = 0
+  http.defaults.adapter = async config => {
+    if (++sends === 1) throw new ApiError({ status: 503, code: 'BACKTEST_TASK_RECOVERY_REQUIRED',
+      message: '发布待核对', details: { active_task_id: 'blocked' } })
+    return response(config, { task_id: 'next' }, 202)
+  }
+  await store().submit(request())
+  store().change({ name: '继续编辑' })
+  await store().submit(request())
+  assert.equal(sends, 1)
+  assert.equal(readIntent(), null)
+  store().observePublication({ task_id: 'other', status: 'succeeded', recovery_required: false })
+  assert.equal(store().unconfirmedTask, 'blocked')
+  store().observePublication({ task_id: 'blocked', status: 'publishing', recovery_required: false })
+  assert.equal(store().unconfirmedTask, 'blocked')
+  store().observePublication({ task_id: 'blocked', status: 'interrupted', recovery_required: false })
+  assert.equal(await store().submit(request()), 'next')
+})
+
 test('仅终态任务开放复跑，来源仅保留直接任务或历史运行，旧包不补猜缺失字段', () => {
   const source = { task_id: 'source', request: { ...request(), source_run_id: 'older' }, progress: {},
     stage: null, created_at: '2024-01-01', updated_at: '2024-01-01' }
@@ -199,6 +220,9 @@ test('仅终态任务开放复跑，来源仅保留直接任务或历史运行�
   for (const status of ['cancelled', 'failed', 'interrupted', 'succeeded', 'accepted', 'running', 'cancel_requested', 'publishing']) {
     const html = render(TaskContent, { task: { ...source, status, recovery_required: status === 'publishing' } })
     assert.equal(html.includes('修改并复跑'), ['cancelled', 'failed', 'interrupted', 'succeeded'].includes(status))
+    assert.equal(html.includes('核查原区间'), ['failed', 'interrupted'].includes(status))
+    if (status === 'publishing') assert.match(html, /发布待核对/)
+    assert.doesNotMatch(html, /查看报告/)
   }
   const legacy = fromReport({ run_id: 'cli-old', strategy: { id: 'dual-ma-long', version: '0', parameters: null },
     initial_capital: '1000', requested_date_range: form, instrument_key: form.instrument_key })

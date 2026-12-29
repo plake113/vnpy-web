@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { useEffect, useRef } from 'react'
-import { allReports, allTasks, getTasks } from '@/api/backtests'
+import { allReports, allTasks, getTask, getTasks } from '@/api/backtests'
 import { useWorkflow } from '@/stores/workflowStore'
 import { useWorkbench } from '@/stores/workbenchStore'
 import type { TaskSummary } from '@/types/backtest'
@@ -30,6 +30,7 @@ export function useHistorySources() {
 // 仅在跟踪非终态时轮询。跨页常驻，进入终态或查询失败即停止，恢复时只重查。
 export function useTaskMonitor() {
   const lastTask = useWorkflow(s => s.lastTask)
+  const unconfirmed = useWorkflow(s => s.unconfirmedTask)
   const { data, error, retry } = useBacktestQuery(getTasks, '')
   const checked = useLatestTasks(s => s.checked)
   useEffect(() => {
@@ -47,10 +48,20 @@ export function useTaskMonitor() {
     if (!data) return
     useLatestTasks.setState({ checked: { items: data.items, at: new Date().toISOString() } })
     useWorkbench.getState().notify(taskEvents(data.items))
-    if (!data.items.some(t => !t.finished_at)) return
+    if (!unconfirmed && !data.items.some(t => !t.finished_at)) return
     const timer = window.setTimeout(retry, 2200)
     return () => window.clearTimeout(timer)
-  }, [data, retry])
+  }, [data, retry, unconfirmed])
   const active = checked?.items.find(t => !t.finished_at)
-  return { checked, active, error, retry }
+  // 列表没有恢复标记。即使任务从最近一页消失，也只凭同一标识的详情解除阻塞。
+  const publishing = unconfirmed || (active?.status === 'publishing' ? active.task_id : null)
+  useEffect(() => {
+    if (!publishing) return
+    const controller = new AbortController()
+    getTask(publishing, controller.signal).then(({ task }) => {
+      if (!controller.signal.aborted) useWorkflow.getState().observePublication(task)
+    }).catch(() => { /* 查询异常时保留最后一次已确认的阻塞状态。 */ })
+    return () => controller.abort()
+  }, [publishing, checked])
+  return { checked, active, unconfirmed, error, retry }
 }

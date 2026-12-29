@@ -1,7 +1,8 @@
-import { checkCoverage } from '@/api/workflow'
-import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import { listFilters, timestamp } from '@/utils/backtests'
-import { QueryState } from './BacktestShared'
+import { lazy, Suspense } from 'react'
+import { listFilters } from '@/utils/backtests'
+import { Modal } from './ResearchActions'
+
+const CheckResult = lazy(() => import('./Inspection').then(m => ({ default: m.CheckResult })))
 
 export interface Selection {
   instrument_key: string
@@ -19,12 +20,21 @@ export function coverageQuery(s: Selection) {
     start: dates.get('created_from')!, end: dates.get('created_to')! }).toString()
 }
 
-export function DataCheck({ query }: { query: string }) {
-  const { data, ...state } = useBacktestQuery(checkCoverage, query)
-  if (!data) return <QueryState name="区间数据" {...state} />
-  return <div className="bt-notice">
-    <h2>{data.total ? '区间内有 ' + data.total + ' 根 K 线' : '所选区间暂无行情'}</h2>
-    {data.items[0] && <p>首根收盘时间（北京）{timestamp(data.items[0].datetime)}</p>}
-    <p>数量仅供核查。实际交易日历、行级归属和行情完整性仍需在运行时验证。</p>
-  </div>
+export function DataCheck({ request, close, back }: {
+  request: Omit<Selection, 'interval'>; close: () => void; back: string
+}) {
+  const { instrument_key, start_date, end_date } = request
+  const selection = { instrument_key, start_date, end_date, interval: 'd' }
+  return <Modal title="日线数据检查" wide close={close}>
+    <div className="bt-heading">
+      <h2>日线数据检查</h2>
+      <button className="bt-button" onClick={close}>{back}</button>
+    </div>
+    <div className="editor-body">
+      <p>{instrument_key} · {start_date} 至 {end_date} · 只读检查，不执行回测</p>
+      <Suspense fallback={<p>正在打开核查…</p>}>
+        <CheckResult key={coverageQuery(selection)} selection={selection} />
+      </Suspense>
+    </div>
+  </Modal>
 }

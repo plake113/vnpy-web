@@ -13,8 +13,9 @@ const vite = await createServer({
 after(() => vite.close())
 const { default: App } = await vite.ssrLoadModule('/src/App.tsx')
 
-// 同步静态渲染前预载懒加载的右栏，避免测试结束时仍有模块请求。
+// 同步静态渲染前预载行情右栏和概览批次，避免测试结束时仍有模块请求。
 await vite.ssrLoadModule('/src/components/Watchlist.tsx')
+await vite.ssrLoadModule('/src/components/Inspection.tsx')
 
 const pages = [
   ['/', '工作台'],

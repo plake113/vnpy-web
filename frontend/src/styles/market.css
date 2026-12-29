@@ -74,6 +74,14 @@ details > summary.catalog-tools { cursor: pointer; font-weight: 600; }
 .inspection { border-top: 1px solid var(--border-workspace); padding-block: 16px; font-size: 13px; }
 .inspection h3, .inspection p { margin: 0; }
 .inspection summary { cursor: pointer; color: var(--accent); }
+.maintenance-advice { padding: 14px; margin: 10px 0; border-left: 3px solid var(--accent); background: var(--surface-canvas); line-height: 1.7; overflow-wrap: anywhere; }
+.maintenance-advice ul { margin: 6px 0; padding-inline-start: 20px; }
+.maintenance-advice p, .batch-list small { color: var(--text-secondary); }
+.batch-list > div { display: grid; gap: 6px; }
+.batch-list code { font-size: 12px; }
+.bt-drawer .inspection .bt-heading { position: static; border: 0; padding: 0; }
+.inventory .batch-list p { margin: 0; }
+.research-editor .editor-body > p:first-child { margin-block: 12px; }
 .inspection .problem-days button { text-align: start; }
 .coverage-legend { font-size: 12px; }
 .coverage-legend i { width: 12px; height: 12px; display: inline-block; margin-right: 4px; }

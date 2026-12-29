@@ -1,17 +1,19 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { getDirectory } from '@/api/market'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Instrument, Period } from '@/types/market'
 import { sessionDate, timestamp } from '@/utils/backtests'
-import { emptyFilter, matching, periodLabel, selectRows } from '@/utils/market'
+import { checkLabels, checkStatus, emptyFilter, matching, periodLabel, selectRows, type CatalogCheck } from '@/utils/market'
 import { Facts, Figure, QueryState } from './BacktestShared'
-import { CheckResult, Pager, RawBars } from './Inspection'
+import { CheckResult, Pager, RawBars, type ReportCheck } from './Inspection'
 import { coverageQuery } from './DataCheck'
 import { Modal } from './ResearchActions'
 
-function Detail({ item, close }: { item: Instrument; close: () => void }) {
-  const [period, set] = useState<Period>(item.coverage.some(c => c.interval === 'd') ? 'd' : '1m')
+function Detail({ item, close, report, periodFilter }: {
+  item: Instrument; close: () => void; report: ReportCheck; periodFilter: string
+}) {
+  const [period, set] = useState<Period>(periodFilter === '1m' || !item.coverage.some(c => c.interval === 'd') ? '1m' : 'd')
   const coverage = item.coverage.find(c => c.interval === period)
   const [selectedYear, changeYear] = useState('')
   const first = coverage ? sessionDate(coverage.first_ts) : ''
@@ -45,27 +47,38 @@ function Detail({ item, close }: { item: Instrument; close: () => void }) {
         <Link className="bt-link" to={'/market?' + new URLSearchParams({ instrument_key: item.instrument_key, interval: period })}>查看行情</Link>
       </div>
     </div>
-    {query && <CheckResult key={'inspection:' + query} selection={selection} />}
+    {query && <CheckResult key={'inspection:' + query} selection={selection} report={report} />}
     <h3>所选年份原始数据</h3>
     {query ? <RawBars key={'raw:' + query} query={query} /> : <p>该周期暂无行情</p>}
   </Modal>
 }
 
-function BatchCheck({ keys, close }: { keys: string[]; close: () => void }) {
-  const [period, set] = useState('d')
+function BatchCheck({ keys, close, report, periodFilter, expire }: {
+  keys: string[]; close: () => void; report: ReportCheck; periodFilter: string; expire: () => void
+}) {
+  const [period, set] = useState(periodFilter || 'd')
   const [start, from] = useState('')
   const [end, to] = useState('')
   const [attempt, run] = useState(0)
+  const [stale, mark] = useState(false)
   const dates = { interval: period, start_date: start, end_date: end }
+  function reset() {
+    if (attempt) { expire(); mark(true); run(0) }
+  }
   return <Modal title="批量检查" close={close} wide>
     <div className="bt-heading"><h2>检查 {keys.length} 个标的</h2><button className="bt-button" onClick={close}>返回列表</button></div>
-    <div className="bt-actions range-form">
-      <label>周期<select value={period} onChange={e => { set(e.target.value); run(0) }}><option value="d">日线</option><option value="1m">1 分钟</option></select></label>
-      <label>开始日期<input type="date" value={start} onChange={e => { from(e.target.value); run(0) }} /></label>
-      <label>结束日期<input type="date" value={end} onChange={e => { to(e.target.value); run(0) }} /></label>
-      <button className="bt-button primary" disabled={!coverageQuery({ ...dates, instrument_key: keys[0] })} onClick={() => run(attempt + 1)}>开始检查</button>
+    <div className="editor-body">
+      <div className="bt-actions range-form">
+        <label>周期<select value={period} onChange={e => { set(e.target.value); reset() }}><option value="d">日线</option><option value="1m">1 分钟</option></select></label>
+        <label>开始日期<input type="date" value={start} onChange={e => { from(e.target.value); reset() }} /></label>
+        <label>结束日期<input type="date" value={end} onChange={e => { to(e.target.value); reset() }} /></label>
+        <button className="bt-button primary" disabled={!coverageQuery({ ...dates, instrument_key: keys[0] })}
+          onClick={() => { expire(); mark(false); run(attempt + 1) }}>开始检查</button>
+      </div>
+      {stale && <p role="status">原检查已过期，请按新区间重新检查。</p>}
+      {attempt > 0 && keys.map(instrument_key => <CheckResult key={instrument_key} revision={attempt}
+        selection={{ ...dates, instrument_key }} report={report} />)}
     </div>
-    {attempt > 0 && keys.map(instrument_key => <CheckResult key={instrument_key + ':' + attempt} selection={{ ...dates, instrument_key }} />)}
   </Modal>
 }
 
@@ -75,7 +88,23 @@ export default function InstrumentCatalog() {
   const [filter, update] = useState(emptyFilter)
   const [selected, select] = useState(new Set<string>())
   const [page, change] = useState(1)
-  const [checking, check] = useState(false)
+  const [checking, check] = useState<string[]>()
+  const [checks, setChecks] = useState<Record<string, CatalogCheck>>({})
+  const report = useCallback<ReportCheck>((key, result) => {
+    setChecks(old => ({ ...old, [key]: result }))
+  }, [])
+  const expire = useCallback((keys?: string[]) => setChecks(old => {
+    const next = { ...old }
+    for (const key of keys ?? Object.keys(old)) {
+      if (old[key]) next[key] = { ...old[key], status: 'expired' }
+    }
+    return next
+  }), [])
+  useEffect(() => {
+    const invalidate = () => expire()
+    window.addEventListener('focus', invalidate)
+    return () => window.removeEventListener('focus', invalidate)
+  }, [expire])
   const [detail, show] = useState<Instrument>()
   const [order, sort] = useState('asc')
   function filterBy(field: keyof typeof filter, value: string) {
@@ -83,8 +112,9 @@ export default function InstrumentCatalog() {
     change(1)
     select(new Set())
   }
-  const rows = useMemo(() => matching(data?.items ?? [], filter).sort((a, b) =>
-    a.instrument_key.localeCompare(b.instrument_key) * (order === 'asc' ? 1 : -1)), [data, filter, order])
+  const rows = useMemo(() => matching(data?.items ?? [], filter, checks).sort((a, b) =>
+    a.instrument_key.localeCompare(b.instrument_key) * (order === 'asc' ? 1 : -1)), [data, filter, order, checks])
+  const visibleKeys = rows.filter(r => selected.has(r.instrument_key)).map(r => r.instrument_key)
   if (!data) return <QueryState name="标的目录" {...state} />
   const { items } = data
   const products = new Map<string, number>()
@@ -92,7 +122,8 @@ export default function InstrumentCatalog() {
     const product = row.instrument_type || '待核实'
     products.set(product, (products.get(product) ?? 0) + 1)
   }
-  const current = rows.slice((page - 1) * pageSize, page * pageSize)
+  const currentPage = Math.min(page, Math.ceil(rows.length / pageSize) || 1)
+  const current = rows.slice((currentPage - 1) * pageSize, currentPage * pageSize)
   const allPage = !!current.length && current.every(r => selected.has(r.instrument_key))
   return <section className="bt-panel instrument-catalog">
     <div className="catalog-tools">
@@ -111,21 +142,25 @@ export default function InstrumentCatalog() {
       <label>周期<select value={filter.period} onChange={e => filterBy('period', e.target.value)}>
         <option value="">全部周期</option><option value="d">日线</option><option value="1m">1 分钟</option>
       </select></label>
+      <label>检查状态<select value={filter.status} onChange={e => filterBy('status', e.target.value)}>
+        <option value="">全部状态</option>
+        {Object.entries(checkLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+      </select></label>
     </div>
     <div className="bt-actions catalog-tools">
       <label><input type="checkbox" checked={allPage} disabled={!current.length}
         onChange={e => select(selectRows(selected, current, e.target.checked))} /> 选中本页</label>
       <button className="bt-link" disabled={!rows.length} onClick={() => select(selectRows(selected, rows, true))}>跨页选中全部 {rows.length} 项</button>
-      <span>已选 {selected.size} 项</span>
-      <button className="bt-button" disabled={!selected.size} onClick={() => check(true)}>检查所选</button>
+      <span>已选 {visibleKeys.length} 项</span>
+      <button className="bt-button" disabled={!visibleKeys.length} onClick={() => check(visibleKeys)}>检查所选</button>
       <button className="bt-link" disabled={!selected.size} onClick={() => select(new Set())}>清空选择</button>
       <button className="bt-link" onClick={() => { sort(order === 'asc' ? 'desc' : 'asc'); change(1) }}>
         全部匹配按标的键 {order === 'asc' ? '↑' : '↓'}</button>
     </div>
     {current.length ? <>
-      <p className="coverage-key"><span>● 已发布根数</span><span>○ 未记录该周期覆盖</span> 覆盖不代表逐日完整。</p>
+      <p className="coverage-key"><span>● 已发布根数</span><span>○ 未记录该周期覆盖</span> 检查状态仅指本页会话中各标的最近核查区间，切回窗口后需重查。</p>
       <div className="bt-scroll"><table className="catalog-table"><thead><tr>
-        {['选择', '标的键', '名称', '市场', '品种', '日线（根）', '1 分钟（根）', '操作'].map(h => <th key={h}>{h}</th>)}
+        {['选择', '标的键', '名称', '市场', '品种', '日线（根）', '1 分钟（根）', '检查状态', '操作'].map(h => <th key={h}>{h}</th>)}
       </tr></thead><tbody>{current.map(row => <tr key={row.instrument_key}>
         <td><input type="checkbox" aria-label={'选择 ' + row.instrument_key} checked={selected.has(row.instrument_key)}
           onChange={e => select(selectRows(selected, [row], e.target.checked))} /></td>
@@ -136,12 +171,15 @@ export default function InstrumentCatalog() {
           return <td key={p}><span className="coverage-mark" aria-hidden>{count == null ? '○' : '●'}</span>
             <Figure value={count} format="count" /></td>
         })}
+        <td>{checkLabels[checkStatus(checks[row.instrument_key], filter.period)]}
+          {checks[row.instrument_key] && <small>{periodLabel[checks[row.instrument_key].interval]} · {checks[row.instrument_key].start_date} 至 {checks[row.instrument_key].end_date}</small>}</td>
         <td><button className="bt-link" onClick={() => show(row)}>详情</button></td>
       </tr>)}</tbody></table></div>
       <div className="bt-footer"><span>匹配 {rows.length} 个标的</span>
-        <Pager page={page} pages={Math.ceil(rows.length / pageSize)} change={change} /></div>
+        <Pager page={currentPage} pages={Math.ceil(rows.length / pageSize)} change={change} /></div>
     </> : <p className="bt-empty">{items.length ? '没有匹配的标的' : '暂无已发布行情'}</p>}
-    {checking && <BatchCheck keys={[...selected]} close={() => check(false)} />}
-    {detail && <Detail item={detail} close={() => show(undefined)} />}
+    {checking && <BatchCheck keys={checking} close={() => check(undefined)} report={report}
+      expire={() => expire(checking)} periodFilter={filter.period} />}
+    {detail && <Detail item={detail} close={() => show(undefined)} report={report} periodFilter={filter.period} />}
   </section>
 }

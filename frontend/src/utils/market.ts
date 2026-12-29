@@ -1,4 +1,4 @@
-import type { Bar, Coverage, Instrument, Period } from '@/types/market'
+import type { Bar, Coverage, Inspection, Instrument, Period } from '@/types/market'
 import { ApiError } from './errors'
 import { sessionDate } from './backtests'
 
@@ -29,12 +29,23 @@ export function verifyBars(rows: Bar[], query: string, allowDuplicates = false) 
   return rows
 }
 
-export const emptyFilter = { search: '', market: '', product: '', period: '' }
-export function matching(items: Instrument[], filter: typeof emptyFilter) {
+export const checkLabels = {
+  unchecked: '未检查', passed: '通过', abnormal: '异常', unknown: '待核实', failed: '请求失败', expired: '已过期',
+}
+export type CatalogCheck = Pick<Inspection, 'interval' | 'start_date' | 'end_date'> & {
+  status: keyof typeof checkLabels
+}
+export function checkStatus(check: CatalogCheck | undefined, period: string) {
+  if (!check) return 'unchecked'
+  return period && period !== check.interval ? 'expired' : check.status
+}
+export const emptyFilter = { search: '', market: '', product: '', period: '', status: '' }
+export function matching(items: Instrument[], filter: typeof emptyFilter, checks: Record<string, CatalogCheck> = {}) {
   const term = filter.search.trim().toLowerCase()
   return items.filter(row => (!filter.market || row.exchange === filter.market)
     && (!filter.product || (row.instrument_type || '待核实') === filter.product)
     && (!filter.period || row.coverage.some(c => c.interval === filter.period))
+    && (!filter.status || checkStatus(checks[row.instrument_key], filter.period) === filter.status)
     && (term.includes('.') ? row.instrument_key.toLowerCase() === term
       : row.instrument_key.toLowerCase().includes(term) || row.name?.toLowerCase().includes(term)))
 }
