@@ -40,6 +40,21 @@ export async function getTask(taskId: string, signal: AbortSignal) {
   return { task: data, queryId: headers['x-request-id'] as string | undefined }
 }
 
+export function canCancel(task: TaskDetail) {
+  return task.can_cancel === true && !task.recovery_required && (task.status === 'accepted' || task.status === 'running')
+}
+
+export async function cancelTask(task: TaskDetail) {
+  if (!canCancel(task)) throw new Error('当前任务不能取消')
+  const { data, headers, status } = await http.post<TaskDetail>('/backtest-tasks/' + pathId(task.task_id) + '/cancel')
+  checkIdentity(data?.task_id === task.task_id)
+  if (data.run_id != null || data.can_cancel !== false
+    || !(status === 200 && data.status === 'cancelled' || status === 202 && data.status === 'cancel_requested')) {
+    throw new Error('无法确认取消结果')
+  }
+  return { task: data, cancelId: headers['x-request-id'] as string | undefined }
+}
+
 export async function getReport(runId: string, signal: AbortSignal) {
   const { data } = await http.get<Report>('/backtests/' + pathId(runId), { signal })
   checkIdentity(data?.run_id === runId)

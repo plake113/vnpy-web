@@ -4,9 +4,9 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { validateRun } from '@/api/workflow'
 import { useWorkflow } from '@/stores/workflowStore'
 import type { Configuration, Editor, Preflight, Strategy } from '@/types/workflow'
-import { buildRequest, configIssues, emptyConfig, serverIssues } from '@/utils/configuration'
+import { buildRequest, configIssues, serverIssues } from '@/utils/configuration'
 import { toApiError, type ApiError } from '@/utils/errors'
-import { localId } from '@/utils/researchStorage'
+import { freshEditor } from '@/utils/submissionMemory'
 
 export function useOpenEditor() {
   const navigate = useNavigate()
@@ -22,7 +22,7 @@ export function useOpenEditor() {
     setChoice(undefined)
   }
   function start(origin: string, values: Partial<Configuration> = {}, note?: string) {
-    open({ origin, config: { ...emptyConfig, ...values }, name: '', id: localId(), note })
+    open(freshEditor(origin, values, note))
   }
   return { start, open, choice, setChoice }
 }

@@ -88,6 +88,7 @@ interface TaskStrategy {
 export type TaskSummary = TaskIdentity & TaskStrategy
 
 export interface TaskDetail extends TaskIdentity {
+  can_cancel: boolean
   request: TaskStrategy & {
     strategy_parameters: Parameters
     start_date: string

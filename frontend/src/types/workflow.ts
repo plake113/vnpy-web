@@ -57,6 +57,7 @@ export type Draft = {
 export type Editor = {
   id: string
   origin: string
+  origins?: Partial<Record<keyof Configuration, string>>
   savedAt?: string
   name: string
   config: Configuration

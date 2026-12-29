@@ -14,6 +14,8 @@ const load = path => vite.ssrLoadModule('/src/' + path)
 const { TaskTable, TaskContent } = await load('components/BacktestTask.tsx')
 const { ReportContent } = await load('pages/BacktestReportPage.tsx')
 const { ReportTable } = await load('pages/BacktestsPage.tsx')
+// 静态渲染遇到 Suspense 不会等待模块加载，确保 Vite 关闭前模块已就绪。
+await load('components/RunPreview.tsx')
 const { default: LocalDrafts } = await load('components/LocalDrafts.tsx')
 const { QueryState } = await load('components/BacktestShared.tsx')
 const { listFilters, diagnostic, statusLabels, timestamp } = await load('utils/backtests.ts')
@@ -109,6 +111,10 @@ test('报告摘要区分申请区间与实际会话，保留零值及 A/B 选择
   assert.match(html, /2024-01-01.*2024-01-28.*2024-01-02.*2024-01-26.*19 日/)
   assert.match(html, /199.1.*0 \/ 1.*\/backtests\/reports\/cli-1/)
   assert.doesNotMatch(html, /任务详情|收益率|回撤|99.1%/)
+  assert.match(html, /收起/)
+  const hidden = render(ReportTable, { items: [{ ...identity, summary }] }, '/backtests?preview=')
+  assert.doesNotMatch(hidden, /收起/)
+  assert.match(hidden, /预览/)
 })
 
 test('命令行旧包不补参数；零收益、未定义胜率、零平仓、未记录单位分别呈现', () => {

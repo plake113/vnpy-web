@@ -73,6 +73,7 @@ function ListResults<T>({ page, filtered, children }: {
   function go(number: number) {
     const next = new URLSearchParams(params)
     next.set('page', String(number))
+    next.delete('preview')
     setParams(next)
   }
   if (!page.items.length) {
@@ -103,7 +104,13 @@ function ListResults<T>({ page, filtered, children }: {
 export function ReportTable({ items }: { items: ReportSummary[] }) {
   const { search } = useLocation()
   const { controls, checkbox } = useReportPicker()
-  const [preview, showPreview] = useState('')
+  const [params, setParams] = useSearchParams()
+  const preview = params.get('preview') ?? items[0]?.run_id
+  function showPreview(id: string) {
+    const next = new URLSearchParams(params)
+    next.set('preview', id)
+    setParams(next, { replace: true })
+  }
   return (
     <>
       {controls}

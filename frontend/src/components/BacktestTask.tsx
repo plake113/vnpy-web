@@ -3,10 +3,10 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom'
 
 import { useWorkbench } from '@/stores/workbenchStore'
 import { useWorkflow } from '@/stores/workflowStore'
-import { getTask } from '@/api/backtests'
+import { canCancel } from '@/api/backtests'
 import { CopyDiagnostic, Facts, QueryState } from '@/components/BacktestShared'
-import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import { CopyButton, OpenConfig, PendingSubmission } from '@/components/ResearchActions'
+import { useTaskDetail } from '@/hooks/useTaskDetail'
+import { CopyButton, Modal, OpenConfig, PendingSubmission } from '@/components/ResearchActions'
 import { DataCheck } from './DataCheck'
 import { fromTask } from '@/utils/configuration'
 import type { TaskDetail, TaskSummary } from '@/types/backtest'
@@ -56,9 +56,12 @@ export function TaskTable({ items }: { items: TaskSummary[] }) {
   )
 }
 
-export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: string }) {
+export function TaskContent({ task, queryId, cancelId, onCancel, sending, embedded }: {
+  task: TaskDetail; queryId?: string; cancelId?: string; onCancel?: () => void; sending?: boolean; embedded?: boolean
+}) {
   const request = task.request
   const [inspecting, inspect] = useState(false)
+  const [confirming, confirm] = useState(false)
   return (
     <>
       <div className="bt-heading">
@@ -66,7 +69,27 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
         <TaskStatus task={task} />
       </div>
       <p>{stageText(task)}</p>
-      {!task.recovery_required && <div className="bt-actions">
+      {task.status === 'cancel_requested' && <p role="status" className="bt-notice">
+        取消申请已受理，正在清理。清理完成前仍占用执行名额。
+      </p>}
+      {task.status === 'publishing' && <p>任务已进入发布阶段，不能取消。请等待服务端核对结果。</p>}
+      {task.status === 'cancelled' && <p>任务已取消，未生成报告。</p>}
+      {onCancel && canCancel(task) && <>
+        <button className="bt-button" disabled={sending} onClick={() => confirm(true)}>
+          {sending ? '正在申请取消…' : '取消任务'}
+        </button>
+        {confirming && <Modal title="确认取消任务" close={() => confirm(false)}>
+          <h2>确认取消任务？</h2>
+          <p>{request.strategy_id} · {request.instrument_key}</p>
+          <code>{task.task_id}</code>
+          <p>计算中的任务需等待清理。已进入发布阶段的任务无法取消。关闭详情不影响任务。</p>
+          <div className="bt-actions">
+            <button className="bt-button" data-initial-focus onClick={() => confirm(false)}>继续执行</button>
+            <button className="bt-button primary" onClick={() => { confirm(false); onCancel() }}>确认取消</button>
+          </div>
+        </Modal>}
+      </>}
+      {!task.recovery_required && !embedded && <div className="bt-actions">
         {['failed', 'interrupted'].includes(task.status) && <>
           <button className="bt-button" onClick={() => inspect(true)}>核查原区间</button>
           {inspecting && <DataCheck request={request} back="返回原任务" close={() => inspect(false)} />}
@@ -84,7 +107,7 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
       )}
       {taskReportPath(task) && (
         <div className="bt-notice">
-          <TaskReport task={task} />
+          {!embedded && <TaskReport task={task} />}
           <p>已发布运行 <code>{task.run_id}</code></p>
         </div>
       )}
@@ -92,6 +115,7 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
         ['创建时间', timestamp(task.created_at)], ['开始时间', timestamp(task.started_at)],
         ['更新时间', timestamp(task.updated_at)], ['结束时间', timestamp(task.finished_at)],
         ['初次提交请求编号', requestNumber(task.request_id)], ['本次查询请求编号', requestNumber(queryId)],
+        ...(cancelId ? [['取消请求编号', requestNumber(cancelId)] as [string, string]] : []),
       ]} />
       <h2>原始请求</h2>
       <p>以下为初次提交时保存的规范化配置。</p>
@@ -100,9 +124,9 @@ export function TaskContent({ task, queryId }: { task: TaskDetail; queryId?: str
   )
 }
 
-export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
+export function TaskDrawer({ id, close, embedded = false }: { id: string; close: () => void; embedded?: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const { data, ...state } = useBacktestQuery(getTask, id)
+  const { data, error, retry, sending, cancel, cancelId, notice } = useTaskDetail(id)
   const viewed = data?.task.task_id
   useEffect(() => {
     if (data) useWorkflow.getState().observePublication(data.task)
@@ -110,19 +134,13 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
   useEffect(() => {
     if (viewed) useWorkbench.getState().visit({ kind: 'task', id: viewed })
   }, [viewed])
-  const retry = state.retry
-  useEffect(() => {
-    if (!data || data.task.finished_at) return
-    const timer = window.setTimeout(retry, 1500)
-    return () => window.clearTimeout(timer)
-  }, [data, retry])
   useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
     return () => element.close()
   }, [])
   return (
-    <dialog ref={dialog} className="bt-drawer" aria-labelledby="bt-task-title"
+    <dialog ref={dialog} className="bt-drawer" aria-label="任务详情"
       onKeyDown={event => {
         if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
         event.stopPropagation()
@@ -131,15 +149,17 @@ export function TaskDrawer({ id, close }: { id: string; close: () => void }) {
       }}
       onCancel={event => { event.stopPropagation(); event.preventDefault(); close() }}>
       <div className="bt-heading">
-        <h2 id="bt-task-title">任务详情</h2>
+        <h2>任务详情</h2>
         <div className="bt-actions">
-          {data && <button className="bt-link" onClick={state.retry}>刷新详情</button>}
-          <button className="bt-button" onClick={close}>关闭</button>
+          {data && <button className="bt-link" disabled={sending} onClick={retry}>刷新详情</button>}
+          <button className="bt-button" onClick={close}>{embedded ? '返回配置' : '关闭'}</button>
         </div>
       </div>
       <p>任务标识 <code>{id}</code></p>
-      <PendingSubmission />
-      {data ? <TaskContent key={id} {...data} /> : <QueryState name="任务详情" {...state} />}
+      {!embedded && <PendingSubmission />}
+      {notice && <p role="alert" className="bt-notice">{notice}</p>}
+      {data ? <TaskContent key={id} {...data} onCancel={cancel} cancelId={cancelId} sending={sending} embedded={embedded} />
+        : <QueryState name="任务详情" error={error} retry={retry} />}
     </dialog>
   )
 }

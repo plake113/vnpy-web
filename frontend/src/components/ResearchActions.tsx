@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type ReactNode, type Ref } from 'react'
 
 import { useOpenEditor, useSubmit } from '@/hooks/useWorkflow'
 import { useAppStore } from '@/stores/appStore'
-import { draftEditor, useWorkflow } from '@/stores/workflowStore'
+import { draftEditor, submissionMessage, useWorkflow } from '@/stores/workflowStore'
 import type { Configuration, Draft, Editor, Intent } from '@/types/workflow'
 import type { ApiError } from '@/utils/errors'
 import { clearRecovery, localId, saveDraft } from '@/utils/researchStorage'
@@ -103,7 +103,8 @@ export function PendingNotice({ pending, sending, submissionError, replay }: {
       <p>{conflict ? '同一提交键已对应其他配置，请核查原任务。不能改键重试。'
         : '未获得明确回执。仅可用原配置和原提交键核对，不会自动重发。'}</p>
       <details><summary>查看原提交配置</summary><pre>{JSON.stringify(pending.request, null, 2)}</pre></details>
-      {submissionError && <small>核对结果 · {submissionError.code}</small>}
+      {submissionError && <small>核对结果 · {submissionError.code}
+        {!conflict && submissionError.code.startsWith('BACKTEST_') && ' · ' + submissionMessage(submissionError)}</small>}
       <button className="bt-button" disabled={conflict} onClick={replay}>按原意图核对</button>
     </>}
   </div>

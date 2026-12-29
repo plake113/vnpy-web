@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { createServer } from 'vite'
 
@@ -29,6 +29,14 @@ function render(url) {
   return renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: [url] }, createElement(App)))
 }
 
+// 回测中心按路由加载，等待 Suspense 完成后再检查实际页面和任务详情。
+async function renderBacktests(url) {
+  const stream = await renderToReadableStream(createElement(MemoryRouter, { initialEntries: [url] }, createElement(App)))
+  await stream.allReady
+  // 忽略流式渲染在相邻文本节点之间插入的水合注释。
+  return (await new Response(stream).text()).replaceAll('<!-- -->', '')
+}
+
 function links(markup) {
   return Array.from(markup.matchAll(/<a\b[^>]*>/g), ([tag]) => ({
     path: tag.match(/href="([^"]+)"/)?.[1],
@@ -47,9 +55,9 @@ test('工作台和分组侧栏按相同顺序提供研究入口，设置独立�
 })
 
 for (const [path, name] of pages) {
-  test('独立访问和刷新后仅选中' + name, () => {
+  test('独立访问和刷新后仅选中' + name, async () => {
     for (const url of [path, path.replace(/\/$/, '') + '/?from=workbench#top']) {
-      const html = render(url)
+      const html = path === '/backtests' ? await renderBacktests(url) : render(url)
       assert.deepEqual(links(html).filter(link => link.active).map(link => link.path), [path], url)
       assert.ok(html.includes('<title>' + name + ' · newone</title>'))
       assert.ok(html.includes('<h1>' + name + '</h1>'))
@@ -90,8 +98,8 @@ test('报告和有序对比在刷新后仍属于回测，不需要先打开任�
   }
 })
 
-test('任务直达保留状态、策略、标的和当前任务，无任务结果时也可定位', () => {
-  const html = render('/backtests?tab=tasks&strategy_id=s&instrument_key=600000.XSHG&status=failed&task_id=t1')
+test('任务直达保留状态、策略、标的和当前任务，无任务结果时也可定位', async () => {
+  const html = await renderBacktests('/backtests?tab=tasks&strategy_id=s&instrument_key=600000.XSHG&status=failed&task_id=t1')
   assert.match(html, /aria-current="location"[^>]*>任务记录/)
   assert.match(html, /value="failed" selected=""/)
   assert.match(html, /value="s"/)

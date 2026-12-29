@@ -17,6 +17,11 @@
 }
 .research-editor .research-check { display: flex; align-items: center; margin: 6px 0 10px; }
 .bt small.field-error { color: var(--status-danger); }
+.field-origin { display: block; color: var(--text-secondary); overflow-wrap: anywhere; }
+.research-editor fieldset > .field-origin { margin-bottom: 8px; }
+.research-editor footer [role=alert], .bt-notice code { overflow-wrap: anywhere; }
+.bt-notice .bt-button { margin-inline-start: 6px; }
+.research-editor .bt-drawer { line-height: 1.6; }
 .research-editor { width: min(760px, 100%); padding: 0; display: none; }
 .research-editor[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 .research-editor > .bt-heading:first-child { padding: 16px 24px; margin: 0; }

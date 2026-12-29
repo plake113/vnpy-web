@@ -7,6 +7,7 @@ import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { useShortcut } from '@/hooks/useLayout'
 import { sections } from '@/routes/navigation'
 import { useAppStore, type Toast } from '@/stores/appStore'
+import { useWorkflow } from '@/stores/workflowStore'
 import { usePreferencesStore } from '@/stores/preferencesStore'
 import { stageText, statusLabels, timestamp } from '@/utils/backtests'
 import AppearanceSettings from './AppearanceSettings'
@@ -93,12 +94,13 @@ function useHealth() {
 }
 
 function Health({ health, ready }: ReturnType<typeof useHealth>) {
+  const lastAdmission = useWorkflow(s => s.lastAdmission)
   return <>
     <p className="connection-state" data-state={health.data ? 'ok' : health.error ? 'error' : 'pending'}>
       服务连接　{health.data ? '正常 · ' + health.data.version : health.error ? '不可用' : '正在检查'}</p>
     <p>数据库　{ready.data ? (ready.data.database === 'ok' ? '就绪' : '不可用') : ready.error ? '未就绪，无法确认连接' : '正在检查'}</p>
     <p>检查时间　{timestamp(health.data?.timestamp ?? null)}（北京）</p>
-    <p>执行权限未确认。任务占用执行名额时仍可浏览报告。</p>
+    <p>{lastAdmission ? '上次提交反馈 · ' + lastAdmission : '执行权限未确认。任务占用执行名额时仍可浏览报告。'}</p>
     <button className="bt-button" onClick={() => { health.retry(); ready.retry() }}>重新检查</button>
   </>
 }
@@ -122,7 +124,8 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
   const { active } = monitor
   const system = useHealth()
   const unread = useWorkbench(s => s.events.filter(e => !e.read).length)
-  const progress = monitor.unconfirmed ? '发布待核对' : monitor.error ? '查询失败' : active ? stageText(active) : ''
+  const progress = monitor.unconfirmed ? '发布待核对' : monitor.error ? '查询失败'
+    : active ? statusLabels[active.status] + (active.stage ? ' · ' + stageText(active) : '') : ''
   const [task, open] = useState('')
   const [history, update] = useState<Toast[]>([])
   const { setTheme } = usePreferencesStore()
@@ -165,7 +168,7 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
       {tool === '任务' && <RecentTasks open={open} monitor={monitor} />}
       {tool === '通知' && <Suspense fallback={<p>正在打开通知…</p>}>
         <Notifications close={close} history={history} /></Suspense>}
-      {task && <TaskDrawer id={task} close={() => open('')} />}
+      {task && <TaskDrawer key={task} id={task} close={() => open('')} />}
     </Modal>}
   </header>
 }

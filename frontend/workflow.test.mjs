@@ -55,6 +55,150 @@ beforeEach(() => {
   http.defaults.adapter = () => { throw new Error('意外请求') }
 })
 
+test('仅提交受理后记忆账户，费用按完整标的隔离，切换标的清掉规格和旧费率', async () => {
+  const { freshEditor, updateFields } = await load('utils/submissionMemory.ts')
+  const open = (values = {}) => freshEditor('行情', values)
+  const current = { instrument_key: form.instrument_key, start_date: form.start_date, end_date: form.end_date }
+  store().begin(editor)
+  store().change({ name: '只编辑' })
+  http.defaults.adapter = async config => response(config, { normalized_request: request(), required_lookback_bars: 21, runtime_checks_required: [] })
+  await validateRun(request())
+  assert.equal(open(current).config.initial_capital, '')
+  http.defaults.adapter = async () => { throw new ApiError({ code: 'BACKTEST_TASK_BUSY', status: 409, message: 'busy' }) }
+  await store().submit(request())
+  assert.equal(open(current).config.fee_per_unit, '')
+  http.defaults.adapter = async config => response(config, { task_id: 't1' }, 202)
+  await store().submit({ ...request(), price_tick: '0.01', slippage: '0.00000000000000001' })
+  const fresh = open(current)
+  assert.equal(fresh.config.initial_capital, form.initial_capital)
+  assert.equal(fresh.config.risk_free_rate_annual, '0')
+  assert.equal(fresh.config.fee_per_unit, '0')
+  assert.equal(fresh.config.slippage, '0.00000000000000001')
+  assert.equal(fresh.config.start_date, form.start_date)
+  assert.equal(fresh.config.automatic_tick, true)
+  assert.equal(fresh.config.min_trade_unit, '')
+  assert.match(fresh.origins.fee_per_unit, /600000.XSHG/)
+  const other = updateFields(editor, { instrument_key: '600000.XSHE' })
+  assert.equal(other.config.fee_per_unit, '')
+  assert.equal(other.config.slippage, '')
+  assert.equal(other.config.min_trade_unit, '')
+  assert.equal(other.config.price_tick, '')
+  assert.equal(other.config.automatic_tick, true)
+  assert.equal(other.config.initial_capital, form.initial_capital)
+  const back = updateFields(other, { instrument_key: form.instrument_key })
+  assert.equal(back.config.slippage, fresh.config.slippage)
+  const explicit = open({ ...current, initial_capital: '456', slippage: '0' })
+  assert.equal(explicit.config.slippage, '0')
+  assert.equal(explicit.config.initial_capital, '456')
+  assert.equal(updateFields(explicit, { slippage: '0.15' }).origins.slippage, '手动填写')
+  const legacy = open({ ...current, source_run_id: 'old', risk_free_rate_annual: '', fee_per_unit: '' })
+  assert.equal(legacy.config.fee_per_unit, '')
+  assert.equal(legacy.config.initial_capital, '')
+  assert.equal(legacy.config.slippage, '')
+  assert.equal(draftEditor(saveDraft(editor)).config.slippage, '0')
+})
+
+test('提交待确认不提前记忆，按原意图核对得到 200 后记忆原值，无法保存记忆仍确认受理', async () => {
+  const { freshEditor } = await load('utils/submissionMemory.ts')
+  store().begin(editor)
+  http.defaults.adapter = async () => { throw new Error('断网') }
+  await store().submit(request())
+  assert.equal(freshEditor('回测中心').config.initial_capital, '')
+  http.defaults.adapter = async config => response(config, { task_id: 'original' }, 200)
+  assert.equal(await store().submit(), 'original')
+  assert.equal(freshEditor('回测中心').config.initial_capital, form.initial_capital)
+  store().begin(editor)
+  const prior = localStorage.setItem
+  localStorage.setItem = (key, value) => {
+    if (key.includes('submitted')) throw new Error('quota')
+    prior(key, value)
+  }
+  http.defaults.adapter = async config => response(config, { task_id: 'second' }, 202)
+  assert.equal(await store().submit({ ...request(), initial_capital: '501' }), 'second')
+  assert.equal(readIntent(), null)
+  assert.equal(store().lastTask, 'second')
+  assert.match(store().storageError, /记忆/)
+})
+
+test('取消仅对明确允许的任务生效，200 与 202 区分，拒绝串号与错误状态', async () => {
+  const { cancelTask } = await load('api/backtests.ts')
+  const running = { task_id: 'active', status: 'running', can_cancel: true, recovery_required: false }
+  let replies = [[202, 'cancel_requested'], [200, 'cancelled'], [200, 'cancelled', 'other'], [202, 'succeeded']]
+  let sent = 0
+  http.defaults.adapter = async config => {
+    sent++
+    assert.equal(config.method, 'post')
+    assert.equal(config.url, '/backtest-tasks/active/cancel')
+    assert.equal(config.headers.has('Idempotency-Key'), false)
+    const [httpStatus, status, task_id = 'active'] = replies.shift()
+    return response(config, { task_id, status, can_cancel: false, run_id: null }, httpStatus)
+  }
+  for (const extra of [{ can_cancel: false }, { can_cancel: undefined }, { status: 'publishing' },
+    { status: 'succeeded' }, { status: 'cancel_requested' }, { recovery_required: true }]) {
+    await assert.rejects(cancelTask({ ...running, ...extra }))
+  }
+  assert.equal(sent, 0)
+  assert.equal((await cancelTask(running)).task.status, 'cancel_requested')
+  assert.equal((await cancelTask({ ...running, status: 'accepted' })).task.status, 'cancelled')
+  await assert.rejects(cancelTask(running), { code: 'IDENTITY_MISMATCH' })
+  await assert.rejects(cancelTask(running))
+})
+
+test('取消中保留名额并等待清理，发布中即使进度满格也不能取消或查看报告', () => {
+  const task = { request: request(), task_id: 't1', run_id: null, progress: { completed_sessions: 21, total_sessions: 21 },
+    stage: 'packaging', status: 'running', can_cancel: true, recovery_required: false }
+  const detail = extra => render(TaskContent, { task: { ...task, ...extra }, onCancel: () => {} })
+  assert.match(detail({}), /取消任务/)
+  assert.doesNotMatch(detail({ can_cancel: false }), /取消任务/)
+  const waiting = detail({ status: 'cancel_requested', can_cancel: false })
+  assert.match(waiting, /清理.*名额/)
+  assert.doesNotMatch(waiting, /取消任务|修改并复跑|查看报告/)
+  const publishing = detail({ status: 'publishing', stage: 'publishing' })
+  assert.match(publishing, /不能取消/)
+  assert.doesNotMatch(publishing, /取消任务|查看报告/)
+  const cancelled = render(TaskContent, {
+    task: { ...task, status: 'cancelled', can_cancel: false, request_id: 'first' },
+    queryId: 'last-query', cancelId: 'cancel-request',
+  })
+  assert.match(cancelled, /初次提交请求编号.*first.*本次查询请求编号.*last-query.*取消请求编号.*cancel-request/)
+})
+
+test('只读、存储、忙和发布待核对分别保留输入，仅按明确活动任务标识查看，无自动提交', async () => {
+  const { activeTaskId, submissionMessage } = await load('stores/workflowStore.ts')
+  const cases = [
+    ['BACKTEST_TASKS_DISABLED', /只读/],
+    ['BACKTEST_TASK_STORAGE_UNAVAILABLE', /存储/],
+    ['BACKTEST_RESULT_ROOT_NOT_WRITABLE', /不可写/],
+    ['BACKTEST_TASK_BUSY', /占用/],
+    ['BACKTEST_TASK_RECOVERY_REQUIRED', /发布待核对/],
+  ]
+  let count = 0
+  store().begin(editor)
+  for (const [code, message] of cases) {
+    http.defaults.adapter = async () => {
+      count++
+      throw new ApiError({ status: code.endsWith('_BUSY') ? 409 : 503, code, message: 'private', details: { active_task_id: 'active' } })
+    }
+    await store().submit(request())
+    assert.match(submissionMessage(store().submissionError), message)
+    assert.equal(activeTaskId(store().submissionError), /BUSY|RECOVERY/.test(code) ? 'active' : null)
+    assert.deepEqual(store().editor.config, form)
+    assert.equal(store().pending, null)
+    assert.equal(store().save(), true)
+  }
+  assert.equal(activeTaskId({ code: 'BACKTEST_IDEMPOTENCY_CONFLICT', details: { active_task_id: 'active' } }), null)
+  assert.equal(activeTaskId({ code: 'BACKTEST_TASK_BUSY', details: {} }), null)
+  useWorkflow.setState(useWorkflow.getInitialState(), true)
+  store().sync()
+  assert.equal(store().unconfirmedTask, 'active')
+  store().observePublication({ task_id: 'wrong', status: 'succeeded', recovery_required: false })
+  assert.equal(store().unconfirmedTask, 'active')
+  store().observePublication({ task_id: 'active', status: 'succeeded', recovery_required: false })
+  store().sync()
+  assert.equal(store().unconfirmedTask, null)
+  assert.equal(count, cases.length)
+})
+
 test('目录只剩同名新版本，旧版本地址仍显示原身份并阻止直接配置', async () => {
   const { Catalog } = await load('pages/StrategiesPage.tsx')
   await load('components/StrategyHistory.tsx')

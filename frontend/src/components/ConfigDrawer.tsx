@@ -4,10 +4,12 @@ import { useBlocker, useNavigate } from 'react-router-dom'
 import { getStrategies } from '@/api/workflow'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { usePreflight, useSubmit } from '@/hooks/useWorkflow'
-import { useWorkflow } from '@/stores/workflowStore'
+import { activeTaskId, submissionMessage, useWorkflow } from '@/stores/workflowStore'
 import type { Configuration, Editor } from '@/types/workflow'
 import { selectVersion, serverIssues, strategyKey } from '@/utils/configuration'
+import { updateFields } from '@/utils/submissionMemory'
 import { CopyDiagnostic, QueryState } from './BacktestShared'
+import { TaskDrawer } from './BacktestTask'
 import { coverageQuery, DataCheck } from './DataCheck'
 import { Modal, PendingSubmission } from './ResearchActions'
 import { StrategyInputs } from './StrategyInputs'
@@ -21,19 +23,13 @@ const checks: Record<string, string> = {
   contract_metadata: '合约元数据', trading_calendar: '交易日历',
   market_data_integrity: '行情完整性', batch_attribution: '批次归属',
 }
-const rejected: Record<string, string> = {
-  BACKTEST_TASKS_DISABLED: '服务处于只读模式，可保存草稿。',
-  BACKTEST_TASK_STORAGE_UNAVAILABLE: '任务存储不可用，请保存草稿并检查服务状态。',
-  BACKTEST_RESULT_ROOT_NOT_WRITABLE: '结果目录不可写，可保存草稿。',
-  BACKTEST_TASK_BUSY: '当前有任务在执行，请稍后重新确认。',
-  BACKTEST_TASK_RECOVERY_REQUIRED: '发布待核对，请等待服务端确认。',
-  BACKTEST_SOURCE_NOT_TERMINAL: '来源任务尚未结束。',
-}
 
 export default function ConfigDrawer({ editor }: { editor: Editor }) {
   const { config: f } = editor
   const { dirty, storageError, change, save, finish, pending, sending, submissionError } = useWorkflow()
   const unconfirmed = useWorkflow(s => s.unconfirmedTask)
+  const active = activeTaskId(submissionError)
+  const [inspectingTask, setInspectingTask] = useState('')
   const navigate = useNavigate()
   const submit = useSubmit()
   const [leaving, setLeaving] = useState(false)
@@ -79,7 +75,13 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
     else leave()
   }
   function update(fields: Partial<Configuration>) {
-    change({ config: { ...f, ...fields } })
+    const { config, origins } = updateFields(editor, fields)
+    change({ config, origins })
+  }
+  function origin(name: keyof Configuration) {
+    const label = editor.origins?.[name]
+    if (typeof label === 'string') return label
+    return editor.savedAt ? '本机草稿' : editor.origin
   }
   function field(name: keyof typeof labels) {
     const date = name.endsWith('_date')
@@ -89,6 +91,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
       <input type={date ? 'date' : 'text'} value={f[name]} maxLength={256} name={name}
         inputMode={date || name === 'instrument_key' ? undefined : 'decimal'} aria-invalid={!!issue}
         onChange={event => update({ [name]: event.target.value })} />
+      {f[name] && <small className="field-origin">{origin(name)}</small>}
       {issue && <small className="field-error">{issue}</small>}
     </label>
   }
@@ -101,6 +104,8 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
           <button className="bt-button" disabled={sending} onClick={close}>关闭</button>
         </div>
       </header>
+      {inspectingTask && <TaskDrawer key={inspectingTask} id={inspectingTask} embedded
+        close={() => { setInspectingTask(''); check.refresh() }} />}
       <div className="editor-body" ref={body}>
         {storageError && <p role="alert">{storageError}</p>}
         {editor.note && <p className="bt-notice">{editor.note}</p>}
@@ -144,6 +149,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
           </fieldset>
           <fieldset disabled={!!pending}>
             <legend>03　策略参数</legend>
+            {Object.keys(f.strategy_parameters).length > 0 && <small className="field-origin">{origin('strategy_parameters')}</small>}
             {strategy ? <StrategyInputs strategy={strategy} values={f.strategy_parameters}
               update={strategy_parameters => update({ strategy_parameters })} errors={issues} />
               : catalog && f.strategy_id ? <div className="bt-notice">
@@ -181,13 +187,16 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
             <pre>{JSON.stringify(verified.normalized_request, null, 2)}</pre>
           </div>}
           {submissionError && !pending && <div role="alert" className="bt-notice">
-            <strong>{rejected[submissionError.code] ?? '未受理，请核对配置和服务状态。'}</strong>
+            <strong>{submissionMessage(submissionError)}</strong>
             <p>{submissionError.code}</p>
+            {active && !unconfirmed && <p>任务 <code>{active}</code> <button className="bt-button"
+              onClick={() => setInspectingTask(active)}>查看占用任务</button></p>}
             <CopyDiagnostic code={submissionError.code} queryId={submissionError.requestId} />
           </div>}
       </div>
       {!pending && <footer>
-        {unconfirmed && <p role="alert">任务 {unconfirmed} 发布待核对。可保存草稿，服务端确认终态前暂停新提交。</p>}
+        {unconfirmed && <p role="alert">任务 {unconfirmed} 发布待核对。可保存草稿，服务端确认终态前暂停新提交。
+          <button className="bt-link" onClick={() => setInspectingTask(unconfirmed)}>查看待核对任务</button></p>}
         <div className="bt-actions">
           <input aria-label="草稿名称" placeholder="草稿名称（可选）" value={editor.name} maxLength={128}
             onChange={e => change({ name: e.target.value })} />
