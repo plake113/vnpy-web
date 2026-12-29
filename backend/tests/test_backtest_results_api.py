@@ -131,9 +131,13 @@ def _parse_utc(value: str) -> datetime:
 
 
 @asynccontextmanager
-async def _api_client(root: Path | str | None) -> AsyncIterator[AsyncClient]:
+async def _api_client(
+    root: Path | str | None, market: Path | None = None
+) -> AsyncIterator[AsyncClient]:
     """不启动数据库 / 交易运行时 / 行情库，只注入结果根目录的隔离 HTTP 客户端。"""
     application = create_app()
+    if market is not None:
+        application.dependency_overrides[get_settings] = lambda: Settings(market_root=market)
     service = BacktestResultQueryService(root)
     application.dependency_overrides[get_backtest_result_query_service] = lambda: service
     transport = ASGITransport(app=application)
@@ -317,6 +321,7 @@ async def test_detail_returns_published_fields_without_recomputing_or_modifying(
     assert body["metrics"]["formula_version"] == "1"
     assert body["metrics"]["values"] == metrics["metrics"]
     assert body["metrics"]["monthly_returns"] == metrics["monthly_returns"]
+    assert body["metrics"]["drawdown_details"] == metrics["drawdown_details"]
     assert body["metrics"]["monthly_return_units"] == metrics["monthly_return_units"]
     assert body["metrics"]["unavailable"] == metrics["unavailable"]
     assert body["metrics"]["inapplicable"] == metrics["inapplicable"]
@@ -891,3 +896,86 @@ async def test_endpoint_uses_settings_backtest_result_root(
     assert response.status_code == 200
     assert response.json()["run_id"] == run_id
     assert str(root) not in response.text
+
+
+async def test_replay_evidence_is_bound_to_served_bars(
+    published_result: tuple[Path, Path, str], tmp_path: Path,
+) -> None:
+    from tests.test_cli_backtest_p0_acceptance import (
+        write_market_with_missing_attribution_row,
+        write_parent_spec_market,
+    )
+
+    root, directory, run_id = published_result
+    path = f"/api/v1/backtests/{run_id}"
+    original = _read_json(directory / MANIFEST_FILENAME)["market_data"]["snapshot_id"]
+    before = _snapshot_tree(root)
+    market = tmp_path / "market"
+    untouched = _snapshot_tree(market)
+    async with _api_client(root, market) as client:
+        response = await client.get(path + "/replay")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        match = response.json()
+        assert match["status"] == "matched"
+        assert match["snapshot_id"] == match["recorded_snapshot_id"] == original
+        assert len(match["bars"]) == 18
+        assert match["bars"][0]["close"] == "10.1"
+        assert _snapshot_tree(market) == untouched
+        assert (await client.get("/api/v1/backtests/unknown/replay")).status_code == 404
+
+        market.rename(tmp_path / "original")
+        write_market_fixture(market)
+        reloaded = (await client.get(path + "/replay")).json()
+        assert reloaded["bars"] == match["bars"]
+        assert reloaded["snapshot_id"] != original
+        assert reloaded["status"] == "different"
+        market.rename(tmp_path / "reloaded")
+        write_parent_spec_market(market)
+        changed = (await client.get(path + "/replay")).json()
+        assert changed["status"] == "different"
+        assert changed["snapshot_id"] != original
+        assert len(changed["bars"]) == 18
+        assert changed["bars"] != match["bars"]
+
+        market.rename(tmp_path / "other")
+        write_market_with_missing_attribution_row(market)
+        partial = (await client.get(path + "/replay")).json()
+        assert partial["status"] == "unverified"
+        assert partial["snapshot_id"] is None and len(partial["bars"]) == 18
+        market.rename(tmp_path / "partial")
+        missing = (await client.get(path + "/replay")).json()
+        assert missing["status"] == "unavailable" and not missing["bars"]
+        assert str(tmp_path) not in str(missing) and not market.exists()
+        assert (await client.get(path)).status_code == 200
+    assert _snapshot_tree(root) == before
+
+
+@pytest.mark.parametrize(
+    ("missing", "reason"),
+    [("legacy", "快照"), ("algorithm", "算法"), ("basis", "依据"), ("batch", "批次")],
+)
+async def test_replay_without_known_snapshot_basis(
+    published_result: tuple[Path, Path, str], tmp_path: Path, missing: str, reason: str,
+) -> None:
+    root, directory, run_id = published_result
+    if missing == "legacy":
+        _downgrade_package(directory, 1)
+    path = directory / MANIFEST_FILENAME
+    manifest = _read_json(path)
+    if missing == "legacy":
+        del manifest["market_data"]
+    elif missing == "basis":
+        del manifest["market_data"]["snapshot_id_basis"]
+    elif missing == "batch":
+        manifest["validation"]["batches"][0]["content_digest"] = "unknown"
+    else:
+        manifest["market_data"]["snapshot_id_algorithm"] = "unsupported"
+    _write_json(path, manifest)
+    before = _snapshot_tree(root)
+    async with _api_client(root, tmp_path / "market") as client:
+        replay = (await client.get(f"/api/v1/backtests/{run_id}/replay")).json()
+        assert replay["status"] == "unverified"
+        assert reason in replay["reason"]
+        assert len(replay["bars"]) == 18
+    assert _snapshot_tree(root) == before

@@ -85,12 +85,12 @@ test('未知地址提供返回入口，不冒充主页面', () => {
   }
 })
 
-test('报告和有序对比在刷新后仍属于回测，不需要先打开任务列表', () => {
+test('报告和有序对比在刷新后仍属于回测，不需要先打开任务列表', async () => {
   for (const [path, expected] of [
     ['/backtests/reports/cli-1?section=trades', '回测报告 · cli-1'],
     ['/backtests/compare?base_run_id=b&candidate_run_id=a', '报告对比'],
   ]) {
-    const html = render(path)
+    const html = await renderBacktests(path)
     assert.deepEqual(links(html).filter(link => link.active).map(link => link.path), ['/backtests'])
     assert.ok(html.includes(expected))
     assert.match(html, /返回回测中心/)

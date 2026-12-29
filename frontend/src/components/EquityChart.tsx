@@ -4,15 +4,44 @@ import { useFocusChart, useSplit } from '@/hooks/useLayout'
 import type { Token } from '@/utils/chart'
 import { Figure } from './BacktestShared'
 import type { IChartApi } from 'lightweight-charts'
-import type { Daily } from '@/types/backtest'
+import { drawdownRange, fullRange } from '@/utils/report'
+import type { Daily, Report } from '@/types/backtest'
 import { equityRows } from '@/utils/ledger'
 
-export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[]; currency?: string | null }) {
+const kinds = [
+  ['max_pct_episode', '最大回撤幅度', 'pct'],
+  ['max_amount_episode', '最大回撤金额', 'amount'],
+  ['longest_duration_episode', '最长回撤期', 'duration_sessions'],
+] as const
+
+function locations(report: Report, days: Daily[]) {
+  const complete = fullRange(days, report)
+  return (['asset', 'realized_equity'] as const).flatMap((key, curve) => {
+    const details = report.metrics.drawdown_details?.[key]
+    return kinds.map(([field, name, suffix]) => {
+      const metric = 'max_' + (curve ? 'realized' : 'asset') + '_drawdown_' + suffix
+      const raw = report.metrics.values[metric]
+      const value = typeof raw === 'number' || typeof raw === 'string' ? raw : null
+      const range = complete && drawdownRange(days, curve ? 'realized_equity' : 'nav', details?.[field])
+      const reason = !complete ? '会话记录不完整' : details?.unavailable?.[field] ?? report.metrics.unavailable[metric]
+        ?? (value != null && Number(value) === 0 ? '无回撤' : '区间依据未记录或不完整')
+      return { curve, name, value, range, reason, suffix, unit: report.metrics.metric_units?.[metric] }
+    })
+  })
+}
+
+export default function EquityChart({ a, b, currency, report }: {
+  a: Daily[]; b?: Daily[]; currency?: string | null; report?: Report
+}) {
   const { focused, toggle, button } = useFocusChart()
   const split = useSplit('equityHeight', '调整权益图高度', 'top', 334)
   const [params, setParams] = useSearchParams()
   const { state } = useLocation()
   const rows = useMemo(() => equityRows(a, b), [a, b])
+  const picks = useMemo(() => report ? locations(report, a) : [], [report, a])
+  const [picked, pick] = useState(-1)
+  const selection = picks[picked]
+  const range = selection?.range
   const [normalized, normalize] = useState(false)
   const [visible, show] = useState([true, true])
   const [hover, setHover] = useState('')
@@ -32,6 +61,7 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
   const names = b ? ['A 盯市净值', 'B 盯市净值'] : ['盯市净值', '已实现权益']
   function lock(date: string) {
     const next = new URLSearchParams(params)
+    if (date && !date.startsWith(next.get('month') ?? '')) next.delete('month')
     if (date) next.set('date', date)
     else next.delete('date')
     next.delete('seq')
@@ -60,7 +90,25 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
             lastValueVisible: false, priceLineVisible: false, visible: visible[i],
             priceFormat: pane ? { type: 'percent' } : { type: 'price', precision: normalized ? 5 : 2, minMove: normalized ? 0.00001 : 0.01 },
           }, pane)
-          paint.push(token => series.applyOptions({ color: token(i ? 'chart-secondary' : 'accent') }))
+          const selected = range && selection.curve === i
+          if (selected) {
+            const flags = lib.createSeriesMarkers(series)
+            paint.push(token => {
+              if (pane) return
+              const color = token(i ? 'chart-secondary' : 'accent')
+              flags.setMarkers([
+                ...(range.peak == null ? [] : [{ index: range.peak, text: '峰值' }]),
+                { index: range.trough, text: '谷底' },
+                ...(range.recovery == null ? [] : [{ index: range.recovery, text: '恢复' }]),
+              ].map(({ index, text }) => ({
+                time: rows[index].date, text, shape: 'circle', color,
+                position: index === range.trough ? 'belowBar' : 'aboveBar',
+              })))
+            })
+          }
+          paint.push(token => series.applyOptions({
+            color: token(i ? 'chart-secondary' : 'accent'), lineWidth: selected ? 3 : pane ? 1 : 2,
+          }))
           series.setData(rows.map((row, index) => {
             const day = i && b ? row.b : row.a
             const time = row.date
@@ -83,7 +131,8 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
         const date = e.point && dateAt(e.point.x)
         if (date) lockRef.current(date)
       })
-      graph.timeScale().fitContent()
+      if (range) graph.timeScale().setVisibleLogicalRange({ from: (range.peak ?? 0) - 1, to: range.end + 1 })
+      else graph.timeScale().fitContent()
       pin.current = bindPin(graph, marker.current!, () => lockDate.current)
       setFailed(false)
     }).catch(() => { if (!disposed) setFailed(true) })
@@ -94,7 +143,7 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
       chart.current?.remove()
       chart.current = null
     }
-  }, [rows, visible, normalized, b])
+  }, [rows, visible, normalized, b, range, selection])
 
   if (!rows.length) return <p>未记录逐日权益。</p>
   const session = current?.a
@@ -103,6 +152,7 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
   const next = new URLSearchParams(params)
   next.set('section', 'trades')
   next.set('ledger', 'daily')
+  next.delete('month')
   next.set('date', date)
   next.delete('seq')
   next.delete('lot')
@@ -114,15 +164,37 @@ export default function EquityChart({ a, b, currency }: { a: Daily[]; b?: Daily[
         <div className="bt-actions">
           {names.map((name, i) => <label key={name}>
             <input type="checkbox" checked={visible[i]} disabled={!visible[1 - i]}
-              onChange={() => show(visible.map((v, index) => i === index ? !v : v))} /> {name}
+              onChange={() => { pick(-1); show(visible.map((v, index) => i === index ? !v : v)) }} /> {name}
           </label>)}
           <button className="bt-button" disabled={!canNormalize} onClick={() => normalize(!normalized)}>
             {normalized ? '显示金额' : '归一化'}
           </button>
-          <button className="bt-button" onClick={() => { chart.current?.timeScale().fitContent(); lock(''); setHover('') }}>复位</button>
+          <button className="bt-button" onClick={() => { chart.current?.timeScale().fitContent(); lock(''); setHover(''); if (selection) show([true, true]); pick(-1) }}>复位</button>
         </div>
       </div>
       <p className="bt-muted">{rows[0].date} 至 {rows.at(-1)?.date} · {rows.length} 个日期 · 上图{normalized ? '以初始资金为 1' : '金额（' + unit + '）'}，下图各自回撤率（%）</p>
+      {!!picks.length && <div className="drawdown-picks">
+        {names.map((label, i) => <div key={label} className="bt-actions">
+          <strong>{label}</strong>
+          {picks.map(({ curve, name, range: span, reason, value, suffix, unit }, index) => curve === i &&
+            <button key={name} className="bt-button" disabled={!span} aria-pressed={picked === index}
+              aria-label={label + ' · ' + name} onClick={() => {
+                if (!span) return
+                pick(index)
+                show([i === 0, i === 1])
+                lock(rows[span.trough].date)
+              }}>{name} {unit === 'sessions_count' || unit === 'amount' || unit === 'ratio'
+                ? <Figure value={value} format={suffix === 'pct' ? 'percent' : suffix === 'amount' ? 'amount' : 'count'}
+                  unit={suffix === 'duration_sessions' ? ' 日' : ''} /> : value}
+              {!span && <small>{reason}</small>}
+            </button>)}
+        </div>)}
+        {range && <p role="status"><strong>{names[selection.curve]} · {selection.name}</strong>
+          {'　峰值 ' + (range.peak === null ? '初始资金' : rows[range.peak].date)}
+          {'　谷底 ' + rows[range.trough].date}
+          {range.recovery === null ? '　截至 ' + rows[range.end].date + ' 未恢复' : '　恢复 ' + rows[range.recovery].date}
+          {'　低于峰值 ' + range.duration + ' 个交易日'}</p>}
+      </div>}
       {failed && <p role="alert">图表加载失败，可通过下方日期选择器逐日核对。</p>}
       <div ref={split.host} className="chart-frame" style={focused ? undefined : { height: split.size }}>
         <div className="chart-host" ref={element} />

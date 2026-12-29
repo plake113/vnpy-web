@@ -1,4 +1,4 @@
-import type { IChartApi, Time } from 'lightweight-charts'
+import type { IChartApi, Time, UTCTimestamp } from 'lightweight-charts'
 import { timestamp } from './backtests'
 
 type Library = typeof import('lightweight-charts')
@@ -60,4 +60,10 @@ export function bindPin(graph: IChartApi, marker: HTMLElement, time: () => Time 
   scale.subscribeSizeChange(pin)
   pin()
   return pin
+}
+
+// 行情浏览与运行复盘使用相同的 UTC 收盘轴、涨跌偏好与影线样式。
+export function candle(time: UTCTimestamp, open: number, high: number, low: number, close: number, token: Token) {
+  const color = token(open === close ? 'price-flat' : close > open ? 'price-up' : 'price-down')
+  return { time, open, high, low, close, color, wickColor: color }
 }

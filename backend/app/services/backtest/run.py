@@ -33,13 +33,13 @@ from app.domain.backtest import (
     run_backtest,
 )
 from app.domain.environment import AlwaysTradable, BacktestEnvironment, InstrumentSpec
-from app.domain.strategy import Bar, ExecutionRecord, Policy
+from app.domain.strategy import ExecutionRecord, Policy
 from app.domain.symbols import parse_instrument_key
 from app.services.backtest.attribution import (
     AttributionValidation,
     BarAttribution,
 )
-from app.services.backtest.daily_range import load_validated_daily_input
+from app.services.backtest.daily_range import ValidatedDailyInput, load_validated_daily_input
 from app.services.backtest.encoding import canonical_decimal, format_utc_datetime
 from app.services.backtest.rejections import BacktestInputRejection
 from app.services.backtest.spec import (
@@ -53,9 +53,12 @@ from app.services.market_store import MARKET_SCHEMA_VERSION, MarketStore
 __all__ = [
     "ALWAYS_TRADABLE_NAME",
     "ALWAYS_TRADABLE_VERSION",
+    "SNAPSHOT_ALGORITHM",
+    "SNAPSHOT_BASIS",
     "RunContext",
     "RunInput",
     "RunResult",
+    "compute_data_snapshot_id",
     "run_daily_backtest",
 ]
 
@@ -311,17 +314,19 @@ class RunResult:
 
 
 _DATA_SNAPSHOT_PREFIX = b"vnpy-web:backtest-daily-data-snapshot:v2\n"
+SNAPSHOT_ALGORITHM = "sha256"
+SNAPSHOT_BASIS = (
+    "校验规则版本、instrument_key、参考交易日历会话、适配后的日线 "
+    "OHLCVA、有序 (instrument_key, ts, ingest_batch_id) 与批次证据摘要"
+)
 
 
-def _compute_data_snapshot_id(
-    instrument_key: str,
-    sessions: tuple[datetime, ...],
-    bars: tuple[Bar, ...],
-    *,
-    attribution: tuple[BarAttribution, ...],
-    validation: AttributionValidation,
-) -> str:
+def compute_data_snapshot_id(data: ValidatedDailyInput) -> str:
     """对实际消费的日历、适配后 OHLCVA、有序逐行归属与批次证据计算确定性摘要。"""
+    instrument_key, sessions, bars = data.instrument_key, data.sessions, data.bars
+    attribution, validation = data.attribution, data.validation
+    if validation is None:
+        raise ValueError("日线缺少归属证据，无法计算快照")
     if len(attribution) != len(bars):
         raise ValueError(
             "快照归属数量与日线数量不一致："
@@ -365,7 +370,7 @@ def _compute_data_snapshot_id(
         digest.update(batch.evidence_digest.encode("utf-8"))
         digest.update(b",")
         digest.update(batch.content_digest.encode("utf-8"))
-    return f"sha256:{digest.hexdigest()}"
+    return f"{SNAPSHOT_ALGORITHM}:{digest.hexdigest()}"
 
 
 def run_daily_backtest(
@@ -465,13 +470,7 @@ def run_daily_backtest(
         tradability_name=ALWAYS_TRADABLE_NAME,
         tradability_version=ALWAYS_TRADABLE_VERSION,
         market_schema_version=MARKET_SCHEMA_VERSION,
-        data_snapshot_id=_compute_data_snapshot_id(
-            run_input.instrument_key,
-            validated.sessions,
-            validated.bars,
-            attribution=validated.attribution,
-            validation=validation,
-        ),
+        data_snapshot_id=compute_data_snapshot_id(validated),
         bar_attribution=validated.attribution,
         attribution_validation=validation,
         strategy_parameters=run_input.strategy_parameters,

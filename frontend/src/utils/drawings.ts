@@ -32,6 +32,7 @@ export function dailyValues(instrument_key: string, range: string[]) {
 // 使用主图原生绘图扩展。每次绘制均从收盘时间和价格换算坐标，不保存屏幕像素。
 export function attachDrawings(graph: IChartApi, price: ISeriesApi<'Candlestick'>) {
   let shapes: Drawing[] = []
+  let cursor: { time: UTCTimestamp; color: string } | undefined
   let update = () => { }
   function locate(p: Point) {
     const x = graph.timeScale().timeToCoordinate(Date.parse(p.time) / 1000 as UTCTimestamp)
@@ -41,6 +42,15 @@ export function attachDrawings(graph: IChartApi, price: ISeriesApi<'Candlestick'
   const renderer: IPrimitivePaneRenderer = {
     draw(target) {
       target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+        if (cursor) {
+          const x = graph.timeScale().timeToCoordinate(cursor.time)
+          if (x != null) {
+            ctx.save()
+            ctx.fillStyle = cursor.color
+            ctx.fillRect(x - 1, 0, 2, mediaSize.height)
+            ctx.restore()
+          }
+        }
         for (const d of shapes) {
           const a = locate(d.a), b = d.b && locate(d.b)
           if (!a || (d.b && !b)) continue
@@ -73,5 +83,9 @@ export function attachDrawings(graph: IChartApi, price: ISeriesApi<'Candlestick'
   }
   const views = [{ renderer: () => renderer }]
   price.attachPrimitive({ attached({ requestUpdate }) { update = requestUpdate }, paneViews: () => views })
-  return (next: Drawing[]) => { shapes = next; update() }
+  return (next: Drawing[], pin?: typeof cursor) => {
+    shapes = next
+    cursor = pin
+    update()
+  }
 }

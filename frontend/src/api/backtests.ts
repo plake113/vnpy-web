@@ -1,5 +1,5 @@
 import type { Page } from '@/types/api'
-import type { Comparison, Daily, Execution, LedgerRow, Report, ReportSummary, TaskDetail, TaskSummary, Trade } from '@/types/backtest'
+import type { Comparison, Daily, Execution, LedgerRow, Replay, Report, ReportSummary, TaskDetail, TaskSummary, Trade } from '@/types/backtest'
 import { readPages } from './workflow'
 import { ApiError } from '@/utils/errors'
 import { http } from './client'
@@ -58,6 +58,12 @@ export async function cancelTask(task: TaskDetail) {
 export async function getReport(runId: string, signal: AbortSignal) {
   const { data } = await http.get<Report>('/backtests/' + pathId(runId), { signal })
   checkIdentity(data?.run_id === runId)
+  return data
+}
+
+export async function getReplay(runId: string, signal: AbortSignal) {
+  const { data } = await http.get<Replay>('/backtests/' + pathId(runId) + '/replay', { signal })
+  checkIdentity(data?.run_id === runId && Array.isArray(data.bars))
   return data
 }
 

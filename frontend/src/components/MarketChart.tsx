@@ -92,20 +92,15 @@ function Candles({ rows, selection }: { rows: Bar[]; selection: Selection }) {
       })
       const markers = lib.createSeriesMarkers(price)
       const stop = watchPalette(graph, host, token => {
-        const up = token('price-up'), down = token('price-down'), flat = token('price-flat')
+        const flat = token('price-flat')
         const volUp = token('volume-up'), volDown = token('volume-down')
-        const color = (r: Bar, rise = up, fall = down) =>
-          r.close_price === r.open_price ? flat : r.close_price > r.open_price ? rise : fall
-        price.setData(rows.map(r => ({
-          time: time(r), open: r.open_price, high: r.high_price, low: r.low_price, close: r.close_price,
-          color: color(r), wickColor: color(r),
-        })))
+        price.setData(rows.map(r => helpers.candle(time(r), r.open_price, r.high_price, r.low_price, r.close_price, token)))
         for (const { series, layer, values, j, histogram } of plots) {
           series.applyOptions({ color: layer.color || token(shade(layer.id, j)) })
           series.setData(rows.map((r, i) => {
             const value = values[i]
             if (value == null) return { time: time(r) }
-            const fill = layer.id === 'VOL' ? color(r, volUp, volDown) : value > 0 ? volUp : volDown
+            const fill = layer.id === 'VOL' ? (r.close_price === r.open_price ? flat : r.close_price > r.open_price ? volUp : volDown) : value > 0 ? volUp : volDown
             return { time: time(r), value, ...(histogram && { color: layer.color || fill }) }
           }))
         }

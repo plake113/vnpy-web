@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -391,6 +391,30 @@ class BacktestMarketDataRead(BaseModel):
     snapshot_id_basis: str | None = None
 
 
+class ReplayBarRead(BaseModel):
+    """本次核验实际采用的日线。"""
+
+    ts: datetime
+    open: str
+    high: str
+    low: str
+    close: str
+    volume: str
+    amount: str
+
+
+class BacktestReplayRead(BaseModel):
+    """单次核验与对应的整段日线不可分开缓存或跨请求拼接。"""
+
+    run_id: str
+    instrument_key: str
+    recorded_snapshot_id: str | None
+    snapshot_id: str | None
+    status: Literal["matched", "different", "unverified", "unavailable"]
+    reason: str
+    bars: list[ReplayBarRead]
+
+
 class BacktestAttributionRead(BaseModel):
     """可用的行情批次归属校验摘要。"""
 
@@ -442,6 +466,9 @@ class BacktestMetricsRead(BaseModel):
 
     formula_version: str
     values: dict[str, Any] = Field(description="指标原值；无定义值为 null")
+    drawdown_details: dict[str, Any] | None = Field(
+        default=None, description="已发布的双曲线峰谷与恢复区间，旧包可能未记录"
+    )
     monthly_returns: list[BacktestMonthRead] | None = Field(
         default=None, description="实际观测月序列，旧包未记录时为 null"
     )

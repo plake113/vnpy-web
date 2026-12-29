@@ -102,6 +102,7 @@ from app.services.backtest.compare import (
     compare_result_views,
 )
 from app.services.backtest.metrics import (
+    DRAWDOWN_DETAILS_KEY,
     MONTHLY_RETURN_UNITS_KEY,
     MONTHLY_RETURNS_KEY,
     SHORT_SAMPLE_KEY,
@@ -791,6 +792,7 @@ def _build_metrics(
     return BacktestMetricsRead(
         formula_version=formula_version,
         values=dict(values),
+        drawdown_details=metrics.get(DRAWDOWN_DETAILS_KEY),
         monthly_returns=metrics.get(MONTHLY_RETURNS_KEY),
         monthly_return_units=_optional_str_mapping(
             metrics, MONTHLY_RETURN_UNITS_KEY, name=name

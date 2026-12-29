@@ -99,3 +99,93 @@ test('分钟轴按北京收盘时刻，权益锁定按真实交易日，不拿�
   assert.match(at(3), /A 盯市净值 — 未观测.*922\.00.*0.00%/)
   assert.doesNotMatch(at(4), /411\.00|922\.00/)
 })
+
+test('跨页独立定位两条曲线与三类回撤，期末不补恢复日，初始资金无日期', async () => {
+  const { drawdownRange } = await load('utils/report.ts')
+  const day = i => new Date(Date.UTC(2024, 0, i, 7)).toISOString()
+  const daily = Array.from({ length: 106 }, (_, i) => ({
+    as_of: day(i + 1), nav: i === 102 ? '85' : '90', realized_equity: i === 104 ? '60' : '70',
+  }))
+  const pct = { peak_session: null, trough_session: day(1), recovered: true, recovered_at: day(2) }
+  const amount = { ...pct, peak_session: day(40), trough_session: day(41), recovered_at: day(42) }
+  const longest = { peak_session: day(100), start_session: day(101), end_session: day(106),
+    recovered: false, recovered_at: null, duration_sessions: 6 }
+  const details = { max_pct_episode: pct, max_amount_episode: amount, longest_duration_episode: longest }
+  assert.equal(drawdownRange(daily, 'nav', details.max_pct_episode).peak, null)
+  assert.equal(drawdownRange(daily, 'nav', amount).trough, 40)
+  assert.deepEqual(drawdownRange(daily, 'nav', longest), { peak: 99, trough: 102, recovery: null, end: 105, duration: 6 })
+  assert.equal(drawdownRange(daily, 'realized_equity', longest).trough, 104)
+  assert.equal(drawdownRange(daily.slice(0, 100), 'nav', longest), null)
+  assert.equal(drawdownRange(daily, 'nav', { ...pct, recovered_at: null }), null)
+  assert.equal(drawdownRange(daily, 'nav', null), null)
+})
+
+test('年度以期初和上年末衔接，按月限制明细，分布保留缺值，无盈利不算贡献', async () => {
+  const { yearsOf, distribution, tradeShares, inMonth } = await load('utils/report.ts')
+  const rows = [['2023-12-29','110','0.1'],['2024-02-01','110','0'],['2024-02-02','99',null]]
+    .map(([as_of, nav, daily_return]) => ({ as_of, nav, daily_return }))
+  assert.deepEqual(yearsOf(rows, '100').map(y => [y.year, Number(y.value)]), [['2023',0.1],['2024',-0.1]])
+  assert.equal(yearsOf(rows, '0')[0].value, null)
+  assert.deepEqual(distribution(rows).map(r => r.count), [0,0,0,1,0,0,1,1])
+  assert.deepEqual(tradeShares([{realized_pnl:'0'}, {realized_pnl:'-1'}]), [null,null])
+  assert.deepEqual(tradeShares([{realized_pnl:'1'}, {realized_pnl:'3'}, {realized_pnl:'-1'}]).map(x=>x && Number(x)), [0.25,0.75,null])
+  assert.equal(inMonth({entry_time:'2024-01-20',exit_time:'2024-02-03'},'2024-02'),true)
+  assert.equal(inMonth({session_ts:'2024-02-03'},'2024-01'),false)
+  assert.equal(inMonth({as_of:'2024-02-03'},null),true)
+})
+
+test('同日多批次、分笔平仓与止损更新只用原始价格，缺参无均线', async () => {
+  const { overlays, maPeriods, replayStatus } = await load('utils/replay.ts')
+  const a = '2024-01-01', b = '2024-01-02', c = '2024-01-03'
+  const positions = [1,2].flatMap(lot_id => [a,b].map(as_of => ({lot_id, as_of, entry_time:a,
+    entry_price:'10', initial_stop:'7', current_stop:as_of === a ? '7' : '8', remaining_qty:10})))
+  const trades = [2,3].map((qty,i) => ({lot_id:1, entry_time:a, exit_time:c, entry_price:'10',
+    exit_price:String(11+i), qty, realized_pnl: i ? '-1' : '1'}))
+  const lines = overlays(positions, trades, [a,b,c])
+  assert.deepEqual(lines.filter(l=>l.kind==='trade').map(l=>[l.lot,l.qty,l.tone]), [[1,2,'up'],[1,3,'down']])
+  assert.equal(lines.find(l=>l.lot===2 && l.kind==='holding').to,b)
+  assert.ok(lines.some(l=>l.kind==='stop' && l.lot===1 && l.endPrice===8))
+  assert.equal(overlays([],trades,[a,b]).length,0)
+  assert.deepEqual(maPeriods({id:'dual-ma-long',version:'1',parameters:null}),[])
+  assert.deepEqual(maPeriods({id:'dual-ma-long',version:'1',parameters:{fast_period:6,slow_period:20}}),[6,20])
+  const report = {run_id:'A',instrument_key:'K',market_data:{snapshot_id:'original'},actual_sessions:{session_count:1}}
+  const data = {run_id:'A',instrument_key:'K',recorded_snapshot_id:'original',snapshot_id:'original',status:'matched',bars:[{}]}
+  assert.equal(replayStatus(report,data),'matched')
+  for(const wrong of [{snapshot_id:'revision'},{recorded_snapshot_id:null},{bars:[{},{}]}])
+    assert.equal(replayStatus(report,{...data,...wrong}),'unverified')
+})
+
+test('选择月份只保留有效观测，复盘默认平仓，清除后不复用日期、批次或执行序号', async () => {
+  const { MonthScope } = await load('components/ReportPerformance.tsx')
+  const { reportMonth, monthQuery, fullRange } = await load('utils/report.ts')
+  const days = ['2024-01-31', '2024-02-01', '2024-02-29'].map(as_of => ({as_of}))
+  const report = { actual_sessions: {first_session: days[0].as_of, last_session: days[2].as_of, session_count: 3},
+    metrics:{monthly_returns:[{month:'2024-01'},{month:'2024-02'}]}}
+  assert.equal(reportMonth(report, new URLSearchParams('month=2024-03')),null)
+  const path = '/?section=performance&month=2024-02&ledger=executions&seq=55&lot=7&date=2024-02-29'
+  const html = render(MonthScope, {report, days}, path)
+  assert.match(html,/2024-02-01 至 2024-02-29 · 2 个会话/)
+  assert.match(html,/href="\/\?section=trades&amp;month=2024-02"/)
+  assert.doesNotMatch(html,/ledger=|seq=|lot=|date=/)
+  assert.equal(monthQuery(new URLSearchParams('section=trades&month=2024-02&date=2024-02-01&ledger=daily'), null,'trades'),
+    '?section=trades&ledger=daily')
+  assert.equal(fullRange([days[0],days[0],days[2]],report),false)
+  assert.match(render(MonthScope,{report, days:days.slice(0,2)},path),/实际会话范围待核实/)
+})
+
+test('旧包不补回撤区间与均线，不把无止损依据的在场记录补成交易', async () => {
+  const { maPeriods, overlays, replayStatus } = await load('utils/replay.ts')
+  const a = [{as_of:'2024-01-01',nav:'100',realized_equity:'100',initial_capital:'100'}]
+  const report = {actual_sessions:{first_session:a[0].as_of,last_session:a[0].as_of,session_count:1},
+    metrics:{values:{max_asset_drawdown_pct:'0'},unavailable:{}}}
+  const html = render(EquityChart,{a,report})
+  assert.match(html,/无回撤/)
+  assert.match(html,/区间依据未记录或不完整/)
+  assert.doesNotMatch(html,/截至 .* 未恢复/)
+  assert.deepEqual(maPeriods({id:'dual-ma-long',version:'2',parameters:{fast_period:5,slow_period:20}}),[])
+  const pos = {lot_id:1,as_of:a[0].as_of,entry_time:a[0].as_of,entry_price:'10',current_stop:'8',initial_stop:null}
+  assert.deepEqual(overlays([pos], [], [pos.as_of]).map(l=>l.kind),['holding'])
+  const data = {run_id:'A',instrument_key:'K',bars:[{}],status:'matched',snapshot_id:'x',recorded_snapshot_id:'x'}
+  assert.equal(replayStatus({...report,run_id:'A',instrument_key:'K'},data),'unverified')
+  assert.equal(replayStatus({...report,run_id:'A',instrument_key:'L'},data),'unavailable')
+})

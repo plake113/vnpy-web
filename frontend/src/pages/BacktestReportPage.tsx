@@ -1,13 +1,15 @@
-import { useEffect } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useWorkbench } from '@/stores/workbenchStore'
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 
-import { getReport } from '@/api/backtests'
+import { replayStatus } from '@/utils/replay'
+import { getReplay, getReport } from '@/api/backtests'
 import { Facts, Favorite, Figure, QueryState, ReturnLink } from '@/components/BacktestShared'
 import { OpenConfig, CopyButton } from '@/components/ResearchActions'
+import ReportPerformance from '@/components/ReportPerformance'
 import { ReportEquity, RunLedger } from '@/components/RunLedger'
 import { fromReport } from '@/utils/configuration'
-import { metricFormat, trend } from '@/utils/financial'
+import { metricFormat } from '@/utils/financial'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import type { Report } from '@/types/backtest'
 import { sessionDate, timestamp } from '@/utils/backtests'
@@ -48,7 +50,7 @@ function Overview({ report }: { report: Report }) {
       </dl>
       {short_sample?.is_short_sample && <p className="bt-notice">短样本 · {short_sample.reason}</p>}
       {!short_sample && <p className="bt-notice">未记录短样本标记。</p>}
-      <ReportEquity id={report.run_id} currency={report.currency} />
+      <ReportEquity report={report} />
       <h2>运行摘要</h2>
       <Facts rows={[
         ['运行创建时间（北京）', timestamp(report.created_at)],
@@ -59,37 +61,6 @@ function Overview({ report }: { report: Report }) {
       <p className="bt-muted">总收益率与最大资产回撤率按盯市净值统计。胜率、盈亏比和平仓交易数仅使用已平仓交易。指标取自已发布结果包。</p>
     </>
   )
-}
-
-function MonthlyReturns({ report }: { report: Report }) {
-  const { monthly_returns: months, monthly_return_units: units } = report.metrics
-  if (!months?.length) return <p className="bt-empty">结果包未记录可展示的月度收益。</p>
-  const byMonth = new Map(months.map(row => [row.month, row]))
-  const years = [...new Set(months.map(row => row.month.slice(0, 4)))]
-  const columns = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0'))
-  const percent = units?.month_return === 'return'
-  return <>
-    <h2>月度收益</h2>
-    <p className="bt-muted">按结果包记录的交易所本地月份展示。空格表示没有观测，零值按原值展示。</p>
-    {!percent && <p className="bt-notice">月收益单位未记录或不匹配，仅显示原值。</p>}
-    <div className="bt-scroll monthly">
-      <table aria-label="月度收益">
-        <thead><tr><th>年</th>{columns.map(m => <th key={m}>{Number(m)} 月</th>)}</tr></thead>
-        <tbody>{years.map(y => <tr key={y}><th scope="row">{y}</th>{columns.map(m => {
-          const row = byMonth.get(y + '-' + m)
-          if (!row) return <td key={m} aria-label="未观测" title="未观测" />
-          const value = row.month_return
-          return <td key={m} data-trend={percent ? trend(value) : undefined}>
-            {value == null ? <span title={row.unavailable.month_return}>— 无定义</span>
-              : percent ? <Figure value={value} format="percent" signed /> : value}
-          </td>
-        })}</tr>)}</tbody>
-      </table>
-    </div>
-    {months.map(row => row.month_return == null &&
-      <p key={row.month} className="bt-muted">{row.month} · {row.unavailable.month_return || '未记录原因'}</p>)}
-    <p className="bt-muted">仅展示已发布的月收益。交易质量、利润来源和按月下钻尚未接入。</p>
-  </>
 }
 
 function Configuration({ report }: { report: Report }) {
@@ -126,16 +97,23 @@ export function ReportContent({ report }: { report: Report }) {
   const [params] = useSearchParams()
   const { state } = useLocation()
   const section = params.get('section') ?? 'overview'
+  const header = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    header.current?.closest('main')?.scrollTo({ top: 0 })
+  }, [section])
+  const replay = useBacktestQuery(getReplay, section === 'trades' ? report.run_id : null, false)
+  const status = replay.data && replayStatus(report, replay.data)
   const { strategy, actual_sessions: sessions } = report
   return (
     <>
-      <header className="bt-sticky">
+      <header className="bt-sticky" ref={header}>
         <div className="bt-heading">
           <ReturnLink />
           <div className="bt-actions">
             <Link className="bt-link" to={'/strategies?' + new URLSearchParams({
               strategy_id: strategy.id, strategy_version: strategy.version, tab: 'history',
             })}>此版本历史</Link>
+            <Link className="bt-link" to={'/backtests?' + new URLSearchParams({ pick: report.run_id })}>作为基准对比</Link>
             <Favorite id={report.run_id} />
             <CopyButton text={() => report.run_id} label="复制运行标识" />
             <OpenConfig origin="报告复跑" values={fromReport(report)}
@@ -149,7 +127,10 @@ export function ReportContent({ report }: { report: Report }) {
           <h1>{strategy.id} <span>版本 {strategy.version}</span></h1>
           <code>运行 {report.run_id}</code>
         </div>
-        <p>{report.instrument_key}　日线　实际会话 {sessionDate(sessions.first_session)} 至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日</p>
+        <p>{report.instrument_key}　日线　实际会话 {sessionDate(sessions.first_session)} 至 {sessionDate(sessions.last_session)} · {sessions.session_count} 日
+          {(status === 'different' || status === 'unverified') &&
+            <strong className="replay-warning">　{status === 'different' ? '快照不同' : '快照未核实'}，仅按日期关联</strong>}
+        </p>
         <nav className="bt-tabs" aria-label="报告分析">
           {Object.entries(sections).map(([key, label]) =>
             <Link key={key} to={'?' + new URLSearchParams({ ...Object.fromEntries(params), section: key })} state={state}
@@ -158,8 +139,8 @@ export function ReportContent({ report }: { report: Report }) {
       </header>
       <section className="bt-section">
         {section === 'configuration' ? <Configuration report={report} />
-          : section === 'trades' ? <RunLedger id={report.run_id} currency={report.currency} />
-          : section === 'performance' ? <MonthlyReturns report={report} />
+          : section === 'trades' ? <RunLedger report={report} replay={replay} />
+          : section === 'performance' ? <ReportPerformance report={report} />
           : <Overview report={report} />}
       </section>
     </>
@@ -174,14 +155,14 @@ export default function BacktestReportPage() {
     if (!data) return
     const params = new URLSearchParams(search)
     for (const key of [...params.keys()]) {
-      if (!['section', 'ledger', 'date', 'lot', 'seq'].includes(key)) params.delete(key)
+      if (!['section', 'ledger', 'date', 'lot', 'seq', 'month'].includes(key)) params.delete(key)
     }
     useWorkbench.getState().visit({ kind: 'report', id: data.run_id, search: params.toString() })
   }, [data, search])
   return (
     <div className="bt">
       <title>{'回测报告 · ' + runId + ' · newone'}</title>
-      {data ? <ReportContent report={data} /> : <>
+      {data ? <ReportContent key={data.run_id} report={data} /> : <>
         <ReturnLink />
         <h1>回测报告</h1>
         <code>运行 {runId}</code>

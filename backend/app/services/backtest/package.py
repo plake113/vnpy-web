@@ -40,7 +40,7 @@ from app.services.backtest.report import (
     DailyReportRow,
     build_daily_report,
 )
-from app.services.backtest.run import RunContext, RunResult
+from app.services.backtest.run import SNAPSHOT_ALGORITHM, SNAPSHOT_BASIS, RunContext, RunResult
 from app.services.backtest.spec import InstrumentMetadata
 
 __all__ = [
@@ -537,11 +537,8 @@ def _manifest_payload(
         "market_data": {
             "schema_version": context.market_schema_version,
             "snapshot_id": context.data_snapshot_id,
-            "snapshot_id_algorithm": "sha256",
-            "snapshot_id_basis": (
-                "校验规则版本、instrument_key、参考交易日历会话、适配后的日线 "
-                "OHLCVA、有序 (instrument_key, ts, ingest_batch_id) 与批次证据摘要"
-            ),
+            "snapshot_id_algorithm": SNAPSHOT_ALGORITHM,
+            "snapshot_id_basis": SNAPSHOT_BASIS,
         },
         "currency": currency,
         "currency_unavailable_reason": currency_reason,

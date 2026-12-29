@@ -1,7 +1,7 @@
 /** 账本与配置共享原值比较。舍入只用于最终显示，不回写输入。 */
 export const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,3})?$/
 
-function parts(value: string) {
+export function parts(value: string) {
   const [main, exp] = value.toLowerCase().split('e')
   return { digits: BigInt(main.replace('.', '')), scale: (main.split('.')[1]?.length ?? 0) - Number(exp ?? 0) }
 }

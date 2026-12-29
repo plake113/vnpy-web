@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useLocation, useSearchParams } from 'react-router-dom'
 
 import { getDaily, getExecutions, getPositions, getTrades } from '@/api/backtests'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import type { LedgerRow } from '@/types/backtest'
+import type { Execution, LedgerRow, Replay, Report } from '@/types/backtest'
+import { eventLabels, replayStatus } from '@/utils/replay'
+import { inMonth, recordDay, reportMonth } from '@/utils/report'
+import { MonthScope } from './ReportPerformance'
 import { sessionDate } from '@/utils/backtests'
 import { compareValues } from '@/utils/financial'
 import { closingEvents, isProfit, ledgerFormat } from '@/utils/ledger'
@@ -23,9 +26,14 @@ const columns: Record<Kind, Record<string, string>> = {
     entry_price: '开仓价', initial_stop: '初始止损', current_stop: '当前止损', mark_price: '盯市价', unrealized_pnl: '浮动盈亏' },
 }
 
-const eventLabels: Record<string, string> = {
-  open: '开仓', close: '平仓', stop_loss: '止损', stop_update: '调止损', skipped: '跳过',
-  expired: '过期', ended: '结束', rejected: '拒绝',
+const ReplayChart = lazy(() => import('./ReplayChart'))
+
+class ReplayBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    return this.state.failed ? <p role="alert">日线图暂不可用，请重试行情。账本可独立查看。</p> : this.props.children
+  }
 }
 
 function display(row: LedgerRow, field: string) {
@@ -35,7 +43,8 @@ function display(row: LedgerRow, field: string) {
   return field === 'kind' ? eventLabels[value] ?? value : value
 }
 
-function RecordTable({ rows, kind, seqs }: {
+function RecordTable({ rows, kind, seqs, month, view }: {
+  month: string | null; view: (day: string, batch: string, event?: number) => void
   rows: LedgerRow[]; kind: Kind; seqs: (number | undefined)[]
 }) {
   const { state } = useLocation()
@@ -48,6 +57,7 @@ function RecordTable({ rows, kind, seqs }: {
   const lot = params.get('lot')
   const date = params.get('date')
   const seq = params.get('seq')
+  useEffect(() => { search(''); go(0) }, [lot, date, seq, month])
   const fields = Object.keys(columns[kind]).filter(key => !hidden.includes(key))
   function locate(tab: Kind, day = '', batch = '', event = '') {
     const next = new URLSearchParams(params)
@@ -62,9 +72,9 @@ function RecordTable({ rows, kind, seqs }: {
   }
   const visible = useMemo(() => {
     const results = rows.map((row, index) => ({
-      row, index, day: sessionDate(String(row.as_of ?? row.session_ts ?? row.exit_time)),
+      row, index, day: recordDay(row),
     })).filter(({ row, day }) =>
-      (!date || date === day) && (!lot || kind === 'daily' || String(row.lot_id) === lot)
+      inMonth(row, month) && (!date || date === day) && (!lot || kind === 'daily' || String(row.lot_id) === lot)
       && (!seq || kind !== 'executions' || String(row.seq) === seq)
       && (!filter || Object.keys(columns[kind]).some(k => String(display(row, k)).includes(filter))))
     if (sort.key) results.sort((x, y) => {
@@ -74,7 +84,7 @@ function RecordTable({ rows, kind, seqs }: {
       return sort.direction * compareValues(a, b)
     })
     return results
-  }, [rows, kind, filter, sort, date, lot, seq])
+  }, [rows, kind, filter, sort, date, lot, seq, month])
   const pages = Math.max(1, Math.ceil(visible.length / 20))
   const index = Math.min(page, pages - 1)
   return <>
@@ -105,9 +115,10 @@ function RecordTable({ rows, kind, seqs }: {
             </th>)}</tr></thead>
           <tbody>{visible.slice(index * 20, (index + 1) * 20).map(({ row, day, index: source }) => {
             const batch = String(row.lot_id ?? '')
-            const event = seqs[source]
+            const event = kind === 'executions' ? Number(row.seq) : kind === 'trades' ? seqs[source] : undefined
             return <tr key={source} className={kind === 'executions' && seq === String(row.seq) ? 'focus-event' : ''}>
               <td><div className="bt-actions">
+                <button className="bt-link" onClick={() => view(day, batch, event)}>图上查看{event != null && ' #' + event}</button>
                 {kind !== 'daily' && <button className="bt-link" onClick={() => locate('daily', day)}>账户</button>}
                 {kind !== 'positions' && <button className="bt-link" onClick={() => locate('positions', day, batch)}>当日持仓</button>}
                 {batch && <button className="bt-link" onClick={() => locate('positions', '', batch)}>批次 {batch}</button>}
@@ -137,7 +148,10 @@ function RecordTable({ rows, kind, seqs }: {
   </>
 }
 
-export function RunLedger({ id, currency }: { id: string; currency?: string | null }) {
+export function RunLedger({ report, replay }: {
+  report: Report; replay: ReturnType<typeof useBacktestQuery<Replay>>
+}) {
+  const { run_id: id, currency } = report
   const { state } = useLocation()
   const [params, setParams] = useSearchParams()
   const requested = params.get('ledger') as Kind
@@ -146,13 +160,39 @@ export function RunLedger({ id, currency }: { id: string; currency?: string | nu
   const positions = useBacktestQuery(getPositions, id)
   const executions = useBacktestQuery(getExecutions, id)
   const trades = useBacktestQuery(getTrades, id)
+  const month = reportMonth(report, params)
+  const date = params.get('date')
+  const lot = params.get('lot')
+  const chart = useRef<HTMLElement>(null)
+  const direction = useRef<'chart' | 'table'>('table')
   const selected = { daily, positions, executions, trades }[kind]
   const table = useRef<HTMLElement>(null)
   const seq = params.get('seq')
   const ready = !!(daily.data || daily.error) && !!selected.data
   useEffect(() => {
-    if (ready && seq && kind === 'executions') table.current?.scrollIntoView({ block: 'end' })
+    if (ready && seq && kind === 'executions' && direction.current === 'table') {
+      table.current?.scrollIntoView({ block: 'end' })
+    }
   }, [ready, seq, kind])
+  function locate(day: string, batch: string, event: number | undefined, target: 'chart' | 'table') {
+    direction.current = target
+    const next = new URLSearchParams(params)
+    for (const name of ['date', 'seq', 'lot']) next.delete(name)
+    if (day) next.set('date', day)
+    if (month && day && !day.startsWith(month)) next.delete('month')
+    if (batch) next.set('lot', batch)
+    if (event != null) {
+      next.set('seq', String(event))
+      next.set('ledger', 'executions')
+    }
+    setParams(next, { replace: true, state })
+    if (target === 'chart') requestAnimationFrame(() => chart.current?.scrollIntoView({ block: 'end' }))
+    else if (event != null) requestAnimationFrame(() => table.current?.scrollIntoView({ block: 'end' }))
+  }
+  function select(day: string, e?: Execution) {
+    locate(day, String(e?.lot_id ?? ''), e?.seq, 'table')
+  }
+  const status = replay.data && replayStatus(report, replay.data)
   const seqs = useMemo(() => closingEvents(trades.data ?? [], executions.data ?? []).map(e => e?.seq),
     [trades.data, executions.data])
   function switchTo(name: string) {
@@ -164,7 +204,33 @@ export function RunLedger({ id, currency }: { id: string; currency?: string | nu
   }
   return (
     <section className="research">
+      <MonthScope report={report} days={daily.data} />
       {daily.data ? <EquityChart a={daily.data} currency={currency} /> : kind !== 'daily' && <QueryState name="逐日权益" {...daily} />}
+      <section ref={chart} className="bt-panel equity replay">
+        <div className="bt-heading"><h2>日线复盘</h2>
+          <button className="bt-button" onClick={replay.retry}>{status === 'matched' ? '重新核验' : '重试行情'}</button>
+        </div>
+        {replay.data ? <>
+          <p role="status" className={status === 'matched' ? 'bt-muted' : 'bt-notice'}>
+            {status === 'matched' ? '本次日线与运行快照一致' : status === 'unavailable' ? '行情不可用，权益与原始账本仍可查看。'
+              : (status === 'different' ? '快照不同' : '快照未核实') + '，仅按日期关联。'}
+            {status !== 'matched' && replay.data.status === status && replay.data.reason + '。'}
+            {'　不根据成交反推信号。'}
+          </p>
+          <details><summary>核验依据 · {replay.data.bars.length} 根日线</summary>
+            <p>运行快照　<code>{report.market_data?.snapshot_id ?? '未记录'}</code></p>
+            <p>本次日线　<code>{replay.data.snapshot_id ?? '证据不足'}</code></p>
+          </details>
+          {[positions, executions, trades].map((query, i) => query.error &&
+            <QueryState key={i} name={['持仓与止损线', '执行标记', '盈亏连线'][i]} {...query} />)}
+          {status !== 'unavailable' && <ReplayBoundary>
+            <Suspense fallback={<p role="status">正在加载日线图…</p>}>
+              <ReplayChart report={report} data={replay.data} date={date} seq={seq} lot={lot}
+                positions={positions.data} executions={executions.data} trades={trades.data} select={select} />
+            </Suspense>
+          </ReplayBoundary>}
+        </> : <QueryState name="复盘行情" {...replay} />}
+      </section>
       <section ref={table}>
         <h2>交易复盘</h2>
         <small>北京时间 · 金额{currency ? '（' + currency + '）' : '（币种未记录）'} · 持仓跨度按交易会话计 · 悬停查看原值</small>
@@ -173,14 +239,15 @@ export function RunLedger({ id, currency }: { id: string; currency?: string | nu
             <button key={key} aria-pressed={kind === key} onClick={() => switchTo(key)}>{label}</button>)}
         </nav>
         {kind === 'trades' && executions.error && <QueryState name="关联执行" {...executions} />}
-        {selected.data ? <RecordTable key={kind} kind={kind} rows={selected.data} seqs={seqs} />
+        {selected.data ? <RecordTable key={kind} kind={kind} rows={selected.data} seqs={seqs} month={month}
+          view={(day, batch, event) => locate(day, batch, event, 'chart')} />
           : <QueryState name={tabs[kind]} {...selected} />}
       </section>
     </section>
   )
 }
 
-export function ReportEquity({ id, currency }: { id: string; currency?: string | null }) {
-  const query = useBacktestQuery(getDaily, id)
-  return query.data ? <EquityChart a={query.data} currency={currency} /> : <QueryState name="逐日权益" {...query} />
+export function ReportEquity({ report }: { report: Report }) {
+  const query = useBacktestQuery(getDaily, report.run_id)
+  return query.data ? <EquityChart a={query.data} currency={report.currency} report={report} /> : <QueryState name="逐日权益" {...query} />
 }

@@ -32,6 +32,32 @@ export interface MonthlyReturn {
   unavailable: Record<string, string>
 }
 
+export interface Episode {
+  peak_session: string | null
+  trough_session?: string
+  recovered: boolean
+  recovered_at: string | null
+  duration_sessions?: number
+  start_session?: string
+  end_session?: string
+}
+interface CurveDetails {
+  max_pct_episode: Episode | null
+  max_amount_episode: Episode | null
+  longest_duration_episode: Episode | null
+  unavailable: Record<string, string>
+}
+
+export interface Replay {
+  run_id: string
+  instrument_key: string
+  recorded_snapshot_id: string | null
+  snapshot_id: string | null
+  status: 'matched' | 'different' | 'unverified' | 'unavailable'
+  reason: string
+  bars: { ts: string; open: string; high: string; low: string; close: string; volume: string; amount: string }[]
+}
+
 export interface Report extends RunIdentity {
   strategy: ReportSummary['strategy'] & {
     parameters: Parameters | null
@@ -54,6 +80,7 @@ export interface Report extends RunIdentity {
   unrecorded_fields: string[]
   metrics: {
     values: Record<string, unknown>
+    drawdown_details?: { asset: CurveDetails; realized_equity: CurveDetails } | null
     monthly_returns: MonthlyReturn[] | null
     monthly_return_units: Record<string, string> | null
     unavailable: Record<string, string>
@@ -163,4 +190,5 @@ export interface Execution extends LedgerRow {
 }
 export interface Trade extends LedgerRow {
   lot_id: number; exit_time: string; exit_price: string; qty: number
+  entry_time: string; entry_price: string; realized_pnl: string
 }

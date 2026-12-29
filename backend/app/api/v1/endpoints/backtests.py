@@ -2,7 +2,7 @@
 与离线对比（#82 / #83 / #84 / #85 / #86 / #87 / #88 / #89）。
 
 数据来自 ``Settings.backtest_result_root`` 下已发布的六文件结果包，服务只做安全发现、
-契约校验与字段投影；不访问数据库或行情库，不重跑策略、不重算指标，也不提供写入入口。
+契约校验与字段投影；仅独立的复盘核验入口读取当前行情，不重跑策略、不重算指标。
 路径参数只作为运行标识精确匹配 manifest 的 ``run_id``，不会拼进文件系统路径。
 列表支持按策略标识、策略版本、标的与运行创建时间范围组合筛选，筛选条件取交集。
 对比接口按基准 A、候选 B 次序接收两个运行标识，复用 CLI ``compare`` 的只读校验与
@@ -13,20 +13,22 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Response
 
-from app.api.deps import BacktestResultQueryServiceDep, PaginationDep
+from app.api.deps import BacktestResultQueryServiceDep, PaginationDep, SettingsDep
 from app.schemas.backtest import (
     BacktestComparisonRead,
     BacktestDailyRecordRead,
     BacktestExecutionRecordRead,
     BacktestPositionRecordRead,
+    BacktestReplayRead,
     BacktestResultDetailRead,
     BacktestResultListFilters,
     BacktestResultListItemRead,
     BacktestTradeRecordRead,
 )
 from app.schemas.common import Page
+from app.services.backtest.replay import read_replay
 
 router = APIRouter()
 
@@ -102,6 +104,18 @@ def get_backtest_result(
 ) -> BacktestResultDetailRead:
     """只读返回运行身份、策略参数、区间、规格、假设、快照、归属摘要与指标。"""
     return service.get_result_detail(run_id)
+
+
+@router.get("/{run_id}/replay", summary="只读核验历史运行与本次复盘日线")
+def get_backtest_replay(
+    service: BacktestResultQueryServiceDep,
+    settings: SettingsDep,
+    response: Response,
+    run_id: Annotated[str, Path(min_length=1, max_length=256)],
+) -> BacktestReplayRead:
+    """仅对响应内的日线给出结论，历史结果查询仍可独立离线使用。"""
+    response.headers["Cache-Control"] = "no-store"
+    return read_replay(service.get_result_detail(run_id), settings.market_root)
 
 
 @router.get(
