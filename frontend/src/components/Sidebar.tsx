@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef } from 'react'
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from 'react'
 import { Link, matchPath, useLocation } from 'react-router-dom'
 
-import AppearanceSettings from './AppearanceSettings'
 import { backtestRoutes, sections, type ResearchPageInfo } from '@/routes/navigation'
+
+const Settings = lazy(() => import('./Settings'))
 
 type PagePath = '/' | ResearchPageInfo['path']
 
@@ -39,10 +40,10 @@ export default function Sidebar({ menu, close }: { menu: boolean; close: () => v
     dialog.showModal()
     return () => dialog.close()
   }, [menu])
-  const settings = useRef<HTMLDialogElement>(null)
+  const [settings, showSettings] = useState(false)
 
   const sidebar = (
-    <aside className="sidebar">
+    <><aside className="sidebar">
       <div className="brand">
         <Icon path="M2 18 9 11 13 15 22 5M15 5h7v7" />
         <span>newone</span>
@@ -62,23 +63,15 @@ export default function Sidebar({ menu, close }: { menu: boolean; close: () => v
       <button
         className="settings-trigger" title="系统设置" aria-label="系统设置"
         aria-haspopup="dialog"
-        onClick={() => settings.current?.showModal()}
+        onClick={() => showSettings(true)}
       >
         <Icon path="M3 7h5m6 0h7M3 17h9m6 0h3M8 7a3 3 0 1 1 6 0 3 3 0 1 1-6 0M12 17a3 3 0 1 1 6 0 3 3 0 1 1-6 0" />
         <span>系统设置</span>
       </button>
-      <dialog ref={settings} aria-labelledby="settings-title" className="settings-dialog">
-        <form method="dialog">
-          <h2 id="settings-title">系统设置</h2>
-          <button aria-label="关闭"><Icon path="M6 6l12 12M18 6 6 18" /></button>
-        </form>
-        <dl>
-          <dt>语言</dt><dd>简体中文</dd>
-          <dt>时区</dt><dd>北京时间（UTC+8）</dd>
-        </dl>
-        <AppearanceSettings />
-      </dialog>
     </aside>
+    {settings && <Suspense fallback={<p role="status">正在打开系统设置…</p>}>
+      <Settings close={() => showSettings(false)} />
+    </Suspense>}</>
   )
   return menu ? <dialog className="nav-menu" aria-label="导航菜单" ref={panel}
     onCancel={e => { if (e.target === panel.current) { e.preventDefault(); close() } }}>

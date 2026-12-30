@@ -97,8 +97,7 @@
 }
 
 .sidebar a:hover,
-.settings-trigger:hover,
-.settings-dialog button:hover {
+.settings-trigger:hover {
   background: var(--surface-hover);
 }
 
@@ -192,8 +191,7 @@
   background: var(--surface-raised);
 }
 
-.page-scope p,
-.settings-dialog p {
+.page-scope p {
   color: var(--text-secondary);
   margin-top: 7px;
   line-height: 1.7;
@@ -240,8 +238,7 @@
   margin: 0 auto 24px;
 }
 
-.page-scope h2,
-.settings-dialog h2 {
+.page-scope h2 {
   font-size: 18px;
 }
 
@@ -260,48 +257,17 @@
   text-decoration: underline;
 }
 
-.settings-dialog {
-  width: min(428px, 90vw);
-  margin: auto;
-  padding: 24px;
-  color: var(--text-primary);
-  background: var(--surface-raised);
-  border: 1px solid var(--border-workspace);
-  border-radius: var(--r-panel);
-  box-shadow: var(--elev-sheet);
-}
-
-.settings-dialog::backdrop {
-  background: var(--surface-scrim);
-}
-
-.settings-dialog form,
-.settings-dialog button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.settings-dialog button {
-  padding: 7px;
-  border-radius: var(--r-control);
-}
-
-.settings-dialog dl {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 16px;
-  padding-block: 24px;
-}
-
-.settings-dialog dd {
-  text-align: right;
-}
-
-.settings-dialog p {
-  padding-top: 14px;
-  border-top: 1px solid var(--border-workspace);
-  font-size: 13px;
+.research-dialog[aria-label=系统设置] { width: min(800px, 95vw); }
+.settings-body { display: grid; grid-template-columns: 145px minmax(0, 1fr); gap: 24px; margin: 18px 0; min-height: 360px; }
+.settings-body nav { display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--border-workspace); padding-right: 16px; }
+.settings-body nav .bt-button { justify-content: start; border-color: transparent; flex: none; }
+.settings-body section { min-width: 0; }
+.settings-body label, .appearance label { cursor: pointer; }
+.settings-body input, .appearance input { accent-color: var(--accent); vertical-align: middle; }
+@media (max-width: 630px) {
+  .research-dialog[aria-label=系统设置] { padding: 16px; }
+  .settings-body { display: block; }
+  .settings-body nav { flex-direction: row; overflow-x: auto; padding: 0 0 8px; margin-bottom: 14px; border: none; }
 }
 
 @media (max-width: 1000px) {
@@ -339,8 +305,6 @@
 .appearance-options button[aria-pressed=true] { background: var(--accent); color: var(--text-on-accent); }
 .appearance small, .price-key { color: var(--text-secondary); font-size: 13px; }
 .price-key { display: flex; gap: 16px; flex-wrap: wrap; }
-.connection-state[data-state=ok] { color: var(--status-success); }
-.connection-state[data-state=error] { color: var(--status-danger); }
 .workspace-toast > span, .error-icon {
   display: inline-grid;
   place-content: center;
@@ -387,3 +351,15 @@
   .workspace-bar .task-progress { max-width: 23vw; text-overflow: ellipsis; overflow: hidden; }
   .workspace-bar > button { padding-inline: 5px; gap: 2px; }
 }
+
+.system-checks > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 12px; padding: 10px 0; border-top: 1px solid var(--border-workspace); }
+.system-checks dt, .system-checks small { color: var(--text-secondary); }
+.system-checks dd, .notice-item code { overflow-wrap: anywhere; }
+.system-checks small { display: block; margin-top: 3px; }
+.notice-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.notice-item .bt-link { font-size: 12px; }
+.notice-item .tool-row { grid-template-columns: minmax(0, 1fr); }
+.query-refresh { justify-content: flex-end; margin-block: 12px; color: var(--text-secondary); }
+.query-skeleton { display: grid; gap: 14px; width: min(100%, 640px); margin: 20px auto 0; }
+.query-skeleton i { background: var(--border-workspace); border-radius: var(--r-control); height: 12px; }
+.query-skeleton i:last-child { width: 60%; }

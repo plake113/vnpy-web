@@ -29,8 +29,10 @@ export function watchPalette(graph: IChartApi, host: HTMLElement, paint: (token:
   function update() {
     const css = getComputedStyle(host)
     const token: Token = name => css.getPropertyValue('--' + name).trim()
-    const grid = { color: token('grid-line') }
-    const cursor = { color: token('text-secondary'), labelBackgroundColor: token('chart-label') }
+    const prefs = document.documentElement.dataset
+    const grid = { color: token('grid-line'), visible: prefs.grid !== 'false' }
+    const visible = prefs.crosshair !== 'false'
+    const cursor = { visible, labelVisible: visible, color: token('text-secondary'), labelBackgroundColor: token('chart-label') }
     const scale = graph.timeScale()
     const range = scale.getVisibleLogicalRange()
     graph.applyOptions({
@@ -44,7 +46,7 @@ export function watchPalette(graph: IChartApi, host: HTMLElement, paint: (token:
   }
   update()
   const observer = new MutationObserver(update)
-  observer.observe(document.documentElement, { attributeFilter: ['data-theme', 'data-price-scheme'] })
+  observer.observe(document.documentElement, { attributeFilter: ['data-theme', 'data-price-scheme', 'data-grid', 'data-crosshair'] })
   return () => observer.disconnect()
 }
 

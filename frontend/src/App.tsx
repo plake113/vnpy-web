@@ -4,7 +4,7 @@ import { useLocation } from 'react-router-dom'
 
 import Sidebar from '@/components/Sidebar'
 import Toolbar from '@/components/Toolbar'
-import { readAppearance, usePreferencesStore } from '@/stores/preferencesStore'
+import { readPreferences, saveLocation, usePreferencesStore } from '@/stores/preferencesStore'
 import { useNarrow, useTheme } from '@/hooks/useLayout'
 import { ResearchStatus } from '@/components/ResearchActions'
 import { useWorkflow } from '@/stores/workflowStore'
@@ -40,11 +40,12 @@ function ToastRegion() {
 }
 
 export default function App() {
-  const { pathname, key } = useLocation()
+  const { pathname, search, key } = useLocation()
+  useEffect(() => saveLocation(pathname + search), [pathname, search])
   const narrow = useNarrow()
   const [menu, setMenu] = useState(false)
-  const { railCollapsed, setRailCollapsed, theme, priceScheme, density } = usePreferencesStore()
-  const resolved = useTheme(theme, priceScheme, density)
+  const { railCollapsed, setRailCollapsed, theme, priceScheme, density, grid, crosshair, temporary: transient } = usePreferencesStore()
+  const resolved = useTheme(theme, priceScheme, density, grid, crosshair)
   useEffect(() => setMenu(false), [key, narrow])
   const temporary = useWorkbench(s => s.temporary)
   const editor = useWorkflow(s => s.editor)
@@ -55,8 +56,10 @@ export default function App() {
     function onStorage(event: StorageEvent) {
       syncWorkbench(event)
       if (event.key?.startsWith('newone.workbench.')) return
-      if (!event.key || /^newone\.layout\.(theme|priceScheme|density)$/.test(event.key)) {
-        usePreferencesStore.setState(readAppearance())
+      if (!event.key || /^newone\.layout\.(theme|priceScheme|density|grid|crosshair|startup|defaultPeriod|rememberRail|rail|completed|task|marketAlerts|connection)$/.test(event.key)) {
+        const prefs = readPreferences()
+        if (!prefs.rememberRail) prefs.railCollapsed = usePreferencesStore.getState().railCollapsed
+        usePreferencesStore.setState(prefs)
       }
       if (!event.key?.startsWith('newone.layout.')) sync()
     }
@@ -72,6 +75,7 @@ export default function App() {
           toggle={() => narrow ? setMenu(!menu) : setRailCollapsed(!railCollapsed)} />
         <main key={pathname}>
           <div className="workspace-content">
+            {transient && <p className="local-warning" role="alert">本机偏好保存失败，更改仅本次会话有效。</p>}
             {temporary && <p className="local-warning" role="alert">本机工作台存储不可用或记录损坏，收藏、最近访问和通知变更仅本次有效。</p>}
             <ResearchStatus />
             <ResearchRoutes />

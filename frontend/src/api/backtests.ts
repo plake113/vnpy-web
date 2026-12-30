@@ -1,3 +1,4 @@
+import { marketRead } from './marketRead'
 import type { Page } from '@/types/api'
 import type { Comparison, Daily, Execution, LedgerRow, Replay, Report, ReportSummary, TaskDetail, TaskSummary, Trade } from '@/types/backtest'
 import { readPages } from './workflow'
@@ -61,11 +62,11 @@ export async function getReport(runId: string, signal: AbortSignal) {
   return data
 }
 
-export async function getReplay(runId: string, signal: AbortSignal) {
+export const getReplay = marketRead('报告日线', async (runId, signal) => {
   const { data } = await http.get<Replay>('/backtests/' + pathId(runId) + '/replay', { signal })
   checkIdentity(data?.run_id === runId && Array.isArray(data.bars))
   return data
-}
+}, data => data.status !== 'unavailable')
 
 export async function getComparison(query: string, signal: AbortSignal) {
   const params = new URLSearchParams(query)

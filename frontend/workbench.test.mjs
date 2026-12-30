@@ -136,3 +136,93 @@ test('全库日线空、分钟跨月和缺证据，错误响应不降级为空�
   http.defaults.adapter = async config => ({ config,status:200,data:{bars:[]} })
   await assert.rejects(getInventory('',signal))
 })
+
+test('真实任务与故障通知分类开关、持续故障去重、重新出现和已读持久化', async () => {
+  const { usePreferencesStore } = await load('stores/preferencesStore.ts')
+  const previous = usePreferencesStore.getState()
+  const values = new Map()
+  globalThis.localStorage = { getItem:k=>values.get(k), setItem:(k,v)=>values.set(k,v) }
+  const store = useWorkbench.getState
+  try {
+    useWorkbench.setState({temporary:false})
+    store().sync()
+    store().notify(taskEvents(Array.from({length:101},(_,i)=>task(i))))
+    assert.equal(store().events.length,100)
+    usePreferencesStore.setState({completed:false,connection:false})
+    store().notify(taskEvents([task(102),task(103,'failed')]))
+    store().observe('服务连接',false)
+    usePreferencesStore.setState({completed:true,connection:true})
+    store().notify(taskEvents([task(102),task(103,'failed')]))
+    store().observe('服务连接',false)
+    assert.equal(store().events[0].taskId,'t103')
+    assert.ok(!store().events.some(e=>e.taskId==='t102'))
+    store().observe('服务连接',true)
+    store().observe('服务连接',false)
+    const connection=store().events[0]
+    assert.equal(destination(connection),null)
+    store().markRead(connection.id)
+    store().sync()
+    store().observe('服务连接',false)
+    assert.equal(store().events[0].read,true)
+    http.defaults.adapter = async () => ({data:{daily:null,bars:'bad'}})
+    await assert.rejects(getInventory('',signal))
+    await assert.rejects(getInventory('',signal))
+    assert.equal(destination(store().events.find(x=>x.category==='market')),'/data')
+    assert.equal(store().events.filter(x=>x.category==='market').length,1)
+    assert.equal(store().events.filter(x=>!x.read).length,99)
+    store().markRead()
+    store().sync()
+    assert.equal(store().events.filter(x=>!x.read).length,0)
+    assert.equal(store().events.length,100)
+  } finally { delete globalThis.localStorage; usePreferencesStore.setState(previous) }
+})
+
+test('系统状态区分检查中、中断和 HTTP 200 降级，名额占用不是故障', async () => {
+  const { systemLabel } = await load('hooks/useApiHealth.ts')
+  const { SystemStatus } = await load('components/SystemStatus.tsx')
+  const health = {data:{status:'ok',version:'1.2.3'},checkedAt:stamp(2)}
+  const ready = {data:{status:'ready',database:'ok'},checkedAt:stamp(3)}
+  const monitor = {active:task(1,'running'),checked:{items:[task(1,'running')],at:stamp(4)}}
+  assert.equal(systemLabel({},{}),'检查中')
+  assert.equal(systemLabel({error:{}},ready),'连接中断')
+  assert.equal(systemLabel(health,{data:{status:'degraded',database:'unavailable'}}),'部分异常')
+  assert.equal(systemLabel(health,ready,true),'部分异常')
+  const label = systemLabel(health,ready)
+  assert.equal(label,'正常')
+  const html=render(SystemStatus,{health,ready,label,monitor})
+  for(const value of ['未确认','1.2.3','占用','t1','08:00:02','08:00:03','08:00:04']) assert.ok(html.includes(value),value)
+})
+
+test('首次骨架与查询异常各自提供恢复入口，不泄露请求原文', async () => {
+  const { QueryState, RefreshStatus }=await load('components/BacktestShared.tsx')
+  const props={name:'回测报告列表',retry:()=>{}}
+  assert.match(render(QueryState,props),/skeleton/)
+  const error={status:404,code:'D:/secret',message:'Bearer token',requestId:'C:/secret'}
+  const html=render(RefreshStatus,{...props,error,updatedAt:stamp(1)})
+  assert.match(html,/上次成功/)
+  assert.match(html,/找不到/)
+  assert.match(html,/重试/)
+  assert.doesNotMatch(html,/secret|Bearer|暂无/)
+  assert.match(render(QueryState,{...props,error:{...error,code:'BACKTEST_RESULT_SCHEMA_UNSUPPORTED'}}),/不支持该结果包版本/)
+})
+
+test('旧通知按明确运行引用补分类，保留已读和收藏，主动取消读取不报故障', async () => {
+  const events=taskEvents([task(8),task(9,'failed')]).map(({category,...event})=>({...event,read:true}))
+  const key='newone.workbench.v1'
+  const values=new Map([[key,JSON.stringify({favorites:['r8'],recent:null,events})]])
+  globalThis.localStorage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}
+  const store = useWorkbench.getState
+  try {
+    useWorkbench.setState({temporary:false})
+    store().sync()
+    assert.deepEqual(store().events.map(e=>e.category),['completed','task'])
+    assert.equal(destination(store().events[0]),'/backtests/reports/r8')
+    const abort=new AbortController()
+    abort.abort()
+    await assert.rejects(getInventory('',abort.signal))
+    store().notify(taskEvents([task(9,'failed'),task(8)]))
+    assert.deepEqual(store().favorites,['r8'])
+    assert.deepEqual(store().events.map(e=>e.read),[true,true])
+    assert.deepEqual(store().faults,[])
+  } finally { delete globalThis.localStorage }
+})

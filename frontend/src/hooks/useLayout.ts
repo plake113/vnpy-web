@@ -13,6 +13,11 @@ export function remember(key: string, value: string) {
 
 export function useCollapsed(key: string) {
   const [value, set] = useState(() => readPreference(key) === 'true')
+  useEffect(() => {
+    const reset = () => set(false)
+    window.addEventListener('newone-reset-layout', reset)
+    return () => window.removeEventListener('newone-reset-layout', reset)
+  }, [])
   return [value, (next: boolean) => { set(next); remember(key, String(next)) }] as const
 }
 
@@ -37,6 +42,11 @@ export function useSplit(key: string, label: string, side: 'right' | 'top' | 'le
   const host = useRef<HTMLDivElement>(null)
   const drag = useRef<{ origin: number; size: number } | null>(null)
   const [preferred, set] = useState(() => Number(readPreference(key)) || initial)
+  useEffect(() => {
+    const reset = () => set(initial)
+    window.addEventListener('newone-reset-layout', reset)
+    return () => window.removeEventListener('newone-reset-layout', reset)
+  }, [initial])
   const [limit, resize] = useState(600)
   const vertical = side === 'top'
   const min = vertical ? 210 : 216
@@ -94,7 +104,8 @@ export function useFocusChart() {
     const exit = button.current
     exit?.focus({ preventScroll: true })
     function escape(e: KeyboardEvent) {
-      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || document.querySelector('dialog[open]')) return
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')
+        || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable],[role=textbox]'))) return
       e.preventDefault()
       focus(false)
     }
@@ -118,7 +129,7 @@ export function resolveTheme(theme: string, dark: boolean) {
   return theme === 'system' ? (dark ? 'dark' : 'light') : theme
 }
 
-export function useTheme(theme: string, priceScheme: string, density: string) {
+export function useTheme(theme: string, priceScheme: string, density: string, grid: boolean, crosshair: boolean) {
   const systemDark = useSyncExternalStore(subscribeSystem, () => matchMedia(darkQuery).matches, () => false)
   const resolved = resolveTheme(theme, systemDark)
   useLayoutEffect(() => {
@@ -126,7 +137,9 @@ export function useTheme(theme: string, priceScheme: string, density: string) {
     if (root.dataset.theme !== resolved) root.dataset.theme = resolved
     if (root.dataset.priceScheme !== priceScheme) root.dataset.priceScheme = priceScheme
     root.dataset.density = density
-  }, [resolved, priceScheme, density])
+    root.dataset.grid = String(grid)
+    root.dataset.crosshair = String(crosshair)
+  }, [resolved, priceScheme, density, grid, crosshair])
   return resolved
 }
 

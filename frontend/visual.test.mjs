@@ -189,3 +189,45 @@ test('旧包不补回撤区间与均线，不把无止损依据的在场记录�
   assert.equal(replayStatus({...report,run_id:'A',instrument_key:'K'},data),'unverified')
   assert.equal(replayStatus({...report,run_id:'A',instrument_key:'L'},data),'unavailable')
 })
+
+test('启动优先直达地址，保留 A/B 顺序和报告位置，重置偏好不碰研究资料', async () => {
+  const { startupPath, saveLocation, readPreferences } = await load('stores/preferencesStore.ts')
+  const research = ['newone.layout.draw.v1.600000.XSHG.d', 'newone.layout.range.v1.600000.XSHG.d',
+    'newone.backtest-drafts.v1', 'newone.workbench.v1', 'newone.layout.watch.v1',
+    'newone.strategy-plans.v1.["dual-ma-long","1"]', 'newone.backtest-intent.v1',
+    'newone.backtest-recovery.v1', 'newone.unconfirmed-publication.v1']
+  const saved = new Map(research.map(k => [k, 'original']))
+  const local = {getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)}
+  globalThis.localStorage = local
+  try {
+    const prefs = usePreferencesStore.getState()
+    prefs.change({ startup: 'last', grid: false, crosshair: false, defaultPeriod: '1m' })
+    const pair = '/backtests/compare?base_run_id=B&candidate_run_id=A&focus=execution'
+    saveLocation(pair + '&secret=unsafe')
+    assert.equal(startupPath('/'),pair)
+    assert.equal(startupPath('/data?tab=quality'),'/data?tab=quality')
+    assert.equal(startupPath('/?direct=1'),'/?direct=1')
+    const path = '/backtests/reports/A?section=trades&ledger=executions&seq=3'
+    saveLocation(path)
+    assert.equal(startupPath('/'),path)
+    for (const bad of ['//elsewhere/market','https://elsewhere','/unknown','/backtests/reports/..']) {
+      saveLocation(bad)
+      assert.equal(startupPath('/'),path)
+    }
+    prefs.setRailCollapsed(true)
+    assert.equal(readPreferences().railCollapsed,true)
+    prefs.change({rememberRail:false})
+    assert.equal(readPreferences().railCollapsed,false)
+    assert.equal(readPreferences().defaultPeriod,'1m')
+    prefs.reset()
+    assert.equal(startupPath('/'),'/')
+    const defaults = readPreferences()
+    assert.deepEqual([defaults.startup, defaults.rememberRail, defaults.railCollapsed, defaults.defaultPeriod,
+      defaults.grid, defaults.crosshair], ['home',true,false,'d',true,true])
+    for (const key of research) assert.equal(saved.get(key), 'original', key)
+    local.setItem=()=>{throw Error('quota')}
+    prefs.change({startup:'market'})
+    assert.equal(usePreferencesStore.getState().temporary,true)
+    assert.equal(usePreferencesStore.getState().startup,'market')
+  } finally { delete globalThis.localStorage }
+})

@@ -28,7 +28,7 @@ export function Modal({ title, close, children, wide = false, drawer = false }: 
       aria-label={title}
       onKeyDown={event => {
         // 连续 Escape 时浏览器的原生 cancel 事件可能不可取消。先由最上层处理按键。
-        if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
+        if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return
         event.stopPropagation()
         event.preventDefault()
         if (!event.repeat) close()

@@ -7,12 +7,15 @@ import type { TaskSummary } from '@/types/backtest'
 import { taskEvents } from '@/utils/workbench'
 import { useBacktestQuery } from './useBacktestQuery'
 
-type Checked = { items: TaskSummary[]; at: string }
+type Checked = { items: TaskSummary[]; at: string; total: number }
 export const useLatestTasks = create<{ checked?: Checked }>(() => ({}))
 
 export function useHistorySources() {
   const reports = useBacktestQuery(allReports, '')
   const tasks = useBacktestQuery(allTasks, '')
+  useEffect(() => {
+    if (tasks.data) useWorkbench.getState().notify(taskEvents(tasks.data))
+  }, [tasks.data])
   // 顶栏只轮询最近一页。任务集合或终态改变时才重新核对完整的两侧历史。
   const revision = useLatestTasks(s => s.checked?.items.map(t => t.task_id + ':' + t.status).join(','))
   const previous = useRef(revision)
@@ -31,7 +34,7 @@ export function useHistorySources() {
 export function useTaskMonitor() {
   const lastTask = useWorkflow(s => s.lastTask)
   const unconfirmed = useWorkflow(s => s.unconfirmedTask)
-  const { data, error, retry } = useBacktestQuery(getTasks, '')
+  const { data, error, retry, checkedAt } = useBacktestQuery(getTasks, '')
   const checked = useLatestTasks(s => s.checked)
   useEffect(() => {
     if (lastTask) retry()
@@ -46,7 +49,7 @@ export function useTaskMonitor() {
   }, [retry])
   useEffect(() => {
     if (!data) return
-    useLatestTasks.setState({ checked: { items: data.items, at: new Date().toISOString() } })
+    useLatestTasks.setState({ checked: { items: data.items, total: data.total, at: new Date().toISOString() } })
     useWorkbench.getState().notify(taskEvents(data.items))
     if (!unconfirmed && !data.items.some(t => !t.finished_at)) return
     const timer = window.setTimeout(retry, 2200)
@@ -63,5 +66,5 @@ export function useTaskMonitor() {
     }).catch(() => { /* 查询异常时保留最后一次已确认的阻塞状态。 */ })
     return () => controller.abort()
   }, [publishing, checked])
-  return { checked, active, unconfirmed, error, retry }
+  return { checked, active, unconfirmed, error, retry, checkedAt }
 }

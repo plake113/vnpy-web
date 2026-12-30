@@ -1,3 +1,4 @@
+import { marketRead } from './marketRead'
 import type { Page } from '@/types/api'
 import type { Bar, Batch, Directory, Inspection, Instrument } from '@/types/market'
 import { ApiError } from '@/utils/errors'
@@ -5,7 +6,7 @@ import { verifyBars } from '@/utils/market'
 import { http } from './client'
 import { readPages } from './workflow'
 
-export async function getDirectory(_: string, signal: AbortSignal) {
+export const getDirectory = marketRead('标的目录', async (_, signal) => {
   const items: Instrument[] = []
   let total: number | undefined
   let available: boolean | undefined
@@ -26,13 +27,13 @@ export async function getDirectory(_: string, signal: AbortSignal) {
     }
   }
   throw new ApiError({ code: 'INVALID_RESPONSE', message: '目录分页不一致，请重新查询' })
-}
+})
 
-export async function getBars(query: string, signal: AbortSignal) {
+export const getBars = marketRead('历史行情', async (query, signal) => {
   return verifyBars(await readPages<Bar>('/market/bars?' + query, signal), query)
-}
+})
 
-export async function getRawBars(query: string, signal: AbortSignal) {
+export const getRawBars = marketRead('行情明细', async (query, signal) => {
   const params = new URLSearchParams(query)
   const { data } = await http.get<Page<Bar>>('/market/bars', { params, signal })
   if (data.page !== Number(params.get('page')) || data.page_size !== Number(params.get('page_size'))
@@ -41,7 +42,7 @@ export async function getRawBars(query: string, signal: AbortSignal) {
   }
   verifyBars(data.items, query, true)
   return data
-}
+})
 
 export interface InventoryRow {
   month: string
@@ -50,7 +51,7 @@ export interface InventoryRow {
   last_ts: string
 }
 
-export async function getInventory(_: string, signal: AbortSignal) {
+export const getInventory = marketRead('行情概览', async (_, signal) => {
   const { data } = await http.get<{ daily: InventoryRow | null; bars: InventoryRow[] }>('/market/overview', { signal })
   if (!Array.isArray(data?.bars) || !('daily' in data) || [...data.bars, ...(data.daily === null ? [] : [data.daily])]
     .some(row => !row || !Number.isSafeInteger(row.rows) || row.rows < 0 || !Number.isFinite(Date.parse(row.first_ts))
@@ -58,9 +59,9 @@ export async function getInventory(_: string, signal: AbortSignal) {
     throw new ApiError({ code: 'INVALID_RESPONSE', message: '行情概览无效' })
   }
   return data
-}
+})
 
-export async function getInspection(key: string, signal: AbortSignal) {
+export const getInspection = marketRead('区间核查', async (key, signal) => {
   const params = new URLSearchParams(key)
   const { data } = await http.get<Inspection>('/market/inspection', { params, signal, timeout: 120_000 })
   const start = Date.parse(data.start_date), end = Date.parse(data.end_date)
@@ -72,8 +73,8 @@ export async function getInspection(key: string, signal: AbortSignal) {
     throw new ApiError({ code: 'IDENTITY_MISMATCH', message: '核查对象或日期不符' })
   }
   return data
-}
+})
 
-export async function getMaintenance(page: string, signal: AbortSignal) {
+export const getMaintenance = marketRead('数据维护', async (page, signal) => {
   return (await http.get<Page<Batch>>('/market/maintenance', { params: { page, page_size: 10 }, signal })).data
-}
+})

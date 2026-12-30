@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { getInventory, type InventoryRow } from '@/api/market'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
-import { Figure, QueryState } from '@/components/BacktestShared'
+import { Figure, QueryState, RefreshStatus } from '@/components/BacktestShared'
 import { timestamp } from '@/utils/backtests'
 import { coverageQuery } from '@/components/DataCheck'
 import { OpenConfig } from '@/components/ResearchActions'
@@ -30,14 +30,16 @@ export function Inventory({ daily, bars }: { daily: InventoryRow | null; bars: I
       </table>
     </div>}
     <p>概览未提供标的数量、品种分布和存储占用，均待核实。已提交批次见数据维护。</p>
+    {!daily && !bars.length && <p><Link className="bt-link" to="?tab=maintenance">查看数据维护与导入建议 →</Link></p>}
     <Link className="bt-link" to="?tab=quality">检查单标的历史覆盖 →</Link>
   </section>
 }
 
 function Overview() {
-  const { data, ...state } = useBacktestQuery(getInventory, '')
+  const { data, ...state } = useBacktestQuery(getInventory, '', 'retain')
   return <>
-    {data ? <Inventory {...data} /> : <QueryState name="行情概览" {...state} />}
+    {data ? <><RefreshStatus name="行情概览" {...state} />
+      {(!state.error || data.daily || data.bars.length > 0) && <Inventory {...data} />}</> : <QueryState name="行情概览" {...state} />}
     <div className="inventory"><Suspense fallback={<p>正在读取批次…</p>}><Maintenance recent /></Suspense></div>
   </>
 }

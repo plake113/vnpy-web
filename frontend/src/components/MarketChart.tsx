@@ -210,7 +210,7 @@ function Candles({ rows, selection }: { rows: Bar[]; selection: Selection }) {
     <div className="chart-frame" tabIndex={0} ref={frame} aria-label="历史 K 线，左右逐根查看"
       style={{ minHeight: 240 + layers.filter(l => ['VOL', 'MACD', 'RSI', 'KDJ'].includes(l.id)).length * 84 }}
       onKeyDown={e => {
-        if (e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+        if (e.nativeEvent.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return
         if (e.key === 'Escape' && !e.defaultPrevented && locked != null) { e.preventDefault(); lock(undefined) }
       }}
       onDoubleClick={e => {

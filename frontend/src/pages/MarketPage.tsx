@@ -1,5 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { Modal } from '@/components/ResearchActions'
+import { ChartSettings } from '@/components/AppearanceSettings'
+import { usePreferencesStore } from '@/stores/preferencesStore'
 import { getDirectory } from '@/api/market'
 import { QueryState } from '@/components/BacktestShared'
 import { coverageQuery, type Selection } from '@/components/DataCheck'
@@ -41,6 +44,8 @@ function RangeForm({ current, apply }: { current: Selection; apply: (value: Sele
 }
 
 export default function MarketPage() {
+  const [settings, show] = useState(false)
+  const preferred = usePreferencesStore(s => s.defaultPeriod)
   const [visited, visit] = useState('')
   const [params, setParams] = useSearchParams()
   const { data, ...state } = useBacktestQuery(getDirectory, 'directory')
@@ -49,17 +54,20 @@ export default function MarketPage() {
   const current = useMemo(() => {
     const saved = new URLSearchParams(readPreference('market') || '')
     const first = data?.items.find(row => row.coverage.length > 1)
-      ?? data?.items.find(row => row.coverage.some(c => c.interval === 'd')) ?? data?.items[0]
+      ?? data?.items.find(row => row.coverage.some(c => c.interval === preferred)) ?? data?.items[0]
     const source = params.has('instrument_key') || params.has('interval') ? params : saved
     const key = source.get('instrument_key') || first?.instrument_key || ''
     const item = data?.items.find(i => i.instrument_key === key)
-    const period = source.get('interval') === '1m' || (!source.has('interval') && item && !item.coverage.some(c => c.interval === 'd')) ? '1m' : 'd'
+    const requested = params.get('interval')
+    const period = requested === '1m' || requested === 'd' ? requested
+      : item?.coverage.some(c => c.interval === preferred) ? preferred : item?.coverage[0]?.interval ?? preferred
+    const range = source === saved && saved.get('interval') !== period ? params : source
     const defaults = selectionFor(key, period, item)
     return {
-      ...defaults, start_date: source.get('start_date') || defaults.start_date,
-      end_date: source.get('end_date') || defaults.end_date
+      ...defaults, start_date: range.get('start_date') || defaults.start_date,
+      end_date: range.get('end_date') || defaults.end_date
     }
-  }, [data, params])
+  }, [data, params, preferred])
   // 仅凭完整键直达时，先等覆盖边界，避免把当天日期误记为用户选定的历史范围。
   const waiting = !data && !state.error && !params.get('start_date') && !params.get('end_date')
   const query = waiting ? '' : coverageQuery(current)
@@ -77,6 +85,11 @@ export default function MarketPage() {
     <title>{'行情 · ' + (current.instrument_key ? current.instrument_key + ' · ' : '') + 'newone'}</title>
     <div className="bt-heading">
       <h1>行情</h1><span>历史行情 · 北京时间 · 按收盘时刻展示</span>
+      <button className="bt-button" onClick={() => show(true)}>图表设置</button>
+      {settings && <Modal title="图表设置" close={() => show(false)}>
+        <div className="bt-heading"><h2>图表设置</h2><button className="bt-button" onClick={() => show(false)}>关闭</button></div>
+        <ChartSettings />
+      </Modal>}
       <button className="bt-button" aria-expanded={!collapsed} onClick={() => collapse(!collapsed)}>
         {collapsed ? '展开标的列表' : '收起标的列表'}</button>
     </div>

@@ -4,7 +4,7 @@ import { Link, useLocation } from 'react-router-dom'
 import { useWorkbench } from '@/stores/workbenchStore'
 import { useAppStore } from '@/stores/appStore'
 import { formatValue, trend, type Format } from '@/utils/financial'
-import { diagnostic, requestNumber } from '@/utils/backtests'
+import { diagnostic, diagnosticCode, requestNumber, timestamp } from '@/utils/backtests'
 import type { ApiError } from '@/utils/errors'
 
 export function Figure({ value, format, signed = false, directional = signed, unit = '', reason }: {
@@ -34,7 +34,7 @@ export function CopyDiagnostic({ code, queryId, originalId }: {
 const errors: Record<string, string> = {
   BACKTEST_RESULT_NOT_FOUND: '找不到该运行的结果包，可能已被移走。',
   BACKTEST_RESULT_CORRUPT: '结果包损坏或不完整。',
-  BACKTEST_RESULT_SCHEMA_UNSUPPORTED: '当前服务不支持该结果包版本。',
+  BACKTEST_RESULT_SCHEMA_UNSUPPORTED: '当前服务不支持该结果包版本。请使用兼容的服务读取，其他报告仍可查看。',
   BACKTEST_RESULT_DUPLICATE: '存在相同运行标识的多个结果包，无法确定原报告。',
   BACKTEST_RESULT_ROOT_NOT_CONFIGURED: '服务端尚未配置回测结果目录。',
   BACKTEST_RESULT_ROOT_UNAVAILABLE: '服务端暂时无法读取回测结果目录。',
@@ -47,23 +47,39 @@ const errors: Record<string, string> = {
 export function QueryState({ name, error, retry }: {
   name: string; error?: ApiError; retry: () => void
 }) {
-  if (!error) return <div className="bt-empty" role="status">正在读取{name}…</div>
+  if (!error) return <div className="bt-empty" role="status">正在读取{name}…
+    <div className="query-skeleton" aria-hidden="true"><i /><i /><i /></div>
+  </div>
   const page = error.code === 'INCOMPLETE_PAGE'
     ? error.details as { page: number; loaded: number; total?: number } : undefined
   const fallback = error.status === 422 ? '查询条件有误，请检查后重试。'
+    : error.status === 404 ? '找不到该资源，请核对地址或返回列表。'
     : error.status ? '服务暂时无法完成查询。' : '无法连接到服务，请检查网络或后端状态。'
   return (
     <section className="bt-empty" role="alert">
       <h2><span className="error-icon" aria-hidden="true">!</span>{name}查询失败</h2>
       <p>{page ? '第 ' + page.page + ' 页未读取完整，已取得 ' + page.loaded + ' / ' + (page.total ?? '未知') + ' 条，已暂停展示。'
         : errors[error.code] ?? fallback}</p>
-      <p>{error.code} · 本次查询请求编号 {requestNumber(error.requestId)}</p>
+      <p>{diagnosticCode(error.code)} · 本次查询请求编号 {requestNumber(error.requestId)}</p>
       <div className="bt-actions">
         <button className="bt-button" onClick={retry}>重试</button>
+        <button className="bt-link" onClick={() => window.dispatchEvent(new Event('newone-system-status'))}>查看系统状态</button>
         <CopyDiagnostic code={error.code} queryId={error.requestId} />
       </div>
     </section>
   )
+}
+
+export function RefreshStatus({ name, updatedAt, refreshing, retry, error }: {
+  name: string; updatedAt?: string; refreshing?: boolean; retry: () => void; error?: ApiError
+}) {
+  return <>
+    <div className="bt-actions query-refresh" role="status">
+      <small>{error ? '刷新失败，保留原内容' : refreshing ? '正在刷新，显示原内容' : name} · 上次成功 {timestamp(updatedAt ?? null)}（北京）</small>
+      {!error && <button className="bt-link" disabled={refreshing} onClick={retry}>刷新{name}</button>}
+    </div>
+    {error && <QueryState name={name} retry={retry} error={error} />}
+  </>
 }
 
 export function ReturnLink() {

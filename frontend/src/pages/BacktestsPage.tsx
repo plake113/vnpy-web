@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import { getReports, getTasks } from '@/api/backtests'
-import { Figure, QueryState, RunPreview } from '@/components/BacktestShared'
+import { Figure, QueryState, RefreshStatus, RunPreview } from '@/components/BacktestShared'
 import { TaskDrawer, TaskTable } from '@/components/BacktestTask'
 import LocalDrafts from '@/components/LocalDrafts'
 import { CopyButton, OpenConfig } from '@/components/ResearchActions'
@@ -83,6 +83,10 @@ function ListResults<T>({ page, filtered, children }: {
         {page.total > 0 ? <button className="bt-link" onClick={() => go(1)}>返回第一页</button>
           : filtered ? <Link className="bt-link" to={tasks ? '?tab=tasks' : '/backtests'}>清除筛选</Link>
           : <p>{tasks ? '命令行生成的结果可在回测报告中直接查看。' : '请确认服务端结果目录中已有完整的已发布结果包。'}</p>}
+        {!page.total && !filtered && <div className="bt-actions">
+          <Link className="bt-link" to="/data">检查行情覆盖</Link>
+          <Link className="bt-link" to="/strategies">从策略开始</Link>
+        </div>}
       </section>
     )
   }
@@ -154,13 +158,16 @@ export function ReportTable({ items }: { items: ReportSummary[] }) {
 type FiltersApplied = { key: string; filtered: boolean }
 
 function Reports({ filters }: { filters: FiltersApplied }) {
-  const { data, ...state } = useBacktestQuery(getReports, filters.key)
+  const { data, ...state } = useBacktestQuery(getReports, filters.key, 'retain')
   if (!data) return <QueryState name="回测报告列表" {...state} />
-  return <ListResults page={data} filtered={filters.filtered}><ReportTable items={data.items} /></ListResults>
+  return <>
+    <RefreshStatus name="回测报告列表" {...state} />
+    {(!state.error || data.items.length > 0) && <ListResults page={data} filtered={filters.filtered}><ReportTable items={data.items} /></ListResults>}
+  </>
 }
 
 function Tasks({ filters }: { filters: FiltersApplied }) {
-  const { data, ...state } = useBacktestQuery(getTasks, filters.key)
+  const { data, ...state } = useBacktestQuery(getTasks, filters.key, 'retain')
   const [params] = useSearchParams()
   const task = params.get('task_id')
   const previous = useRef(task)
@@ -170,7 +177,10 @@ function Tasks({ filters }: { filters: FiltersApplied }) {
     previous.current = task
   }, [retry, task])
   if (!data) return <QueryState name="任务记录" {...state} />
-  return <ListResults page={data} filtered={filters.filtered}><TaskTable items={data.items} /></ListResults>
+  return <>
+    <RefreshStatus name="任务记录" {...state} />
+    {(!state.error || data.items.length > 0) && <ListResults page={data} filtered={filters.filtered}><TaskTable items={data.items} /></ListResults>}
+  </>
 }
 
 export default function BacktestsPage() {

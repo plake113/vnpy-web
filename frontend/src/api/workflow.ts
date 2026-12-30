@@ -45,5 +45,5 @@ export async function submitIntent(intent: Intent) {
     headers: { 'Idempotency-Key': intent.key },
   })
   if (![200, 202].includes(status) || !data?.task_id) throw new Error('无法确认受理')
-  return data
+  return { task: data, replayed: status === 200 }
 }

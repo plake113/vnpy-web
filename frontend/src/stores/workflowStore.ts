@@ -21,7 +21,7 @@ interface Workflow {
   pending: Intent | null
   sending: boolean
   submissionError?: ApiError
-  lastAdmission?: string
+  lastAdmission?: { at: string; message: string; taskId?: string | null }
   lastTask: string | null
   unconfirmedTask: string | null
   observePublication: (task: TaskDetail) => void
@@ -158,7 +158,7 @@ export const useWorkflow = create<Workflow>((set, get) => ({
     }
     set({ sending: true, pending: intent, submissionError: undefined })
     try {
-      const task = await submitIntent(intent)
+      const { task, replayed } = await submitIntent(intent)
       try { rememberSubmission(intent.request) } catch {
         set({ storageError: '任务已受理，上次提交条件的本机记忆未更新。' })
       }
@@ -168,7 +168,8 @@ export const useWorkflow = create<Workflow>((set, get) => ({
       } catch { set({ storageError: storageWarning }) }
       try { forgetIntent(intent) } catch { set({ storageError: storageWarning }) }
       set({ lastTask: task.task_id, sending: false, pending: null, dirty: false, editor: null,
-        lastAdmission: '已确认任务受理。当前写入条件以实际提交为准。',
+        lastAdmission: { at: new Date().toISOString(),
+          message: replayed ? '同键重放，新增写入条件未确认' : '上次提交已受理' },
         recovery: get().recovery?.id === intent.editorId ? null : get().recovery })
       return task.task_id
     } catch (cause) {
@@ -178,7 +179,10 @@ export const useWorkflow = create<Workflow>((set, get) => ({
         set({ unconfirmedTask: active })
         try { localStorage.setItem(publicationKey, active) } catch { set({ storageError: storageWarning }) }
       }
-      if (rejection[error.code]) set({ lastAdmission: submissionMessage(error) })
+      if (['BACKTEST_TASKS_DISABLED', 'BACKTEST_TASK_STORAGE_UNAVAILABLE', 'BACKTEST_RESULT_ROOT_NOT_WRITABLE',
+        'BACKTEST_TASK_BUSY', 'BACKTEST_TASK_RECOVERY_REQUIRED'].includes(error.code)) {
+        set({ lastAdmission: { at: new Date().toISOString(), message: submissionMessage(error), taskId: active } })
+      }
       // 重放时得到拒绝也不能推翻首次请求可能已受理的事实。
       const rejected = !!request && error.code !== 'BACKTEST_IDEMPOTENCY_CONFLICT'
         && (error.status === 422 || (error.code.startsWith('BACKTEST_') && [404, 409, 503].includes(error.status ?? 0)))

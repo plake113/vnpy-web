@@ -18,12 +18,12 @@ export interface ReadinessResponse {
   timestamp: string
 }
 
-export async function fetchHealth(): Promise<HealthResponse> {
-  const { data } = await http.get<HealthResponse>('/health')
+export async function fetchHealth(_key?: string, signal?: AbortSignal): Promise<HealthResponse> {
+  const { data } = await http.get<HealthResponse>('/health', { signal })
   return data
 }
 
-export async function fetchReadiness(): Promise<ReadinessResponse> {
-  const { data } = await http.get<ReadinessResponse>('/health/ready')
+export async function fetchReadiness(_key?: string, signal?: AbortSignal): Promise<ReadinessResponse> {
+  const { data } = await http.get<ReadinessResponse>('/health/ready', { signal })
   return data
 }

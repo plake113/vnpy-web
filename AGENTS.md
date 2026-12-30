@@ -63,7 +63,10 @@
   `GET /api/v1/backtests/{run_id}/replay` 单独核验并返回同次读取的日线，
   只有该入口读取当前行情。原报告、账本和有序对比仍可独立离线查询。
   验收见 `docs/design/2026-12-30-newone-reports.md`。
-  后续范围见 `docs/design/newone-v1-tickets.md`；
+  #160 已接入六类本机设置、启动恢复、通知与局部重试。恢复默认仅重置偏好。
+  系统状态按存活、数据库、实际行情查询、提交反馈与任务分列。禁止试提交探测写权限或重连补交。
+  验收见 `docs/design/2026-12-30-newone-settings.md`。首版范围以
+  `docs/design/newone-v1-tickets.md` 的十二轮设计为准；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
   版本化六文件结果包（原子发布、不覆盖，schema v3，记录生效策略参数；旧 v1 / v2 只读兼容）
@@ -263,9 +266,9 @@ backend/app/
 frontend/src/      # newone 研究工作区
 ├── main.tsx / App.tsx   createBrowserRouter 与应用外壳
 ├── routes/      index.tsx（路由注册）、navigation.ts（侧栏与工作台共用入口清单）
-├── components/  侧栏与顶栏、显示设置、行情图、标的目录、配置抽屉、策略说明与参数方案、版本历史、报告选择、数据检查、任务、草稿、权益图与账本
+├── components/  侧栏与顶栏、系统设置、状态和通知、行情图、标的目录、配置抽屉、策略说明与参数方案、版本历史、报告选择、数据检查、任务、草稿、权益图与账本
 ├── pages/       WorkbenchPage、MarketPage、ResearchPage、StrategiesPage、BacktestsPage、BacktestReportPage、BacktestComparePage
-├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts、market.ts
+├── api/         client.ts（axios 实例 + 错误归一）、health.ts、backtests.ts、workflow.ts、market.ts、marketRead.ts
 ├── hooks/       useApiHealth.ts、useBacktestQuery.ts、useTaskDetail.ts、useWorkflow.ts、useLayout.ts、useWorkbench.ts、useMarketPreference.ts
 ├── stores/      appStore（toast / 连接状态）、preferencesStore、workflowStore、workbenchStore
 ├── types/       api.ts（Page / ApiErrorPayload）、backtest.ts、workflow.ts、market.ts

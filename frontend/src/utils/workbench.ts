@@ -12,7 +12,7 @@ export const filters = ['全部', '已完成', '需处理'] as const
 export type Filter = typeof filters[number]
 
 // 两个列表均为 UTC，保留同一毫秒内的微秒顺序。
-function instant(date: string) {
+export function instant(date: string) {
   const fraction = date.match(/\.(\d+)/)?.[1] ?? ''
   return Date.parse(date) * 1000 + Number(fraction.padEnd(6, '0').slice(3, 6))
 }
@@ -38,12 +38,14 @@ export function recentRuns(reports: ReportSummary[], tasks: TaskSummary[], filte
   }).sort((a, b) => instant(b.at) - instant(a.at) || a.id.localeCompare(b.id)).slice(0, 5)
 }
 
-export type Notice = { id: string; at: string; title: string; taskId: string; runId?: string; read: boolean }
+type NoticeBase = { id: string; at: string; title: string; read: boolean }
+export type TaskNotice = NoticeBase & { category: 'completed' | 'task'; taskId: string; runId?: string }
+export type Notice = TaskNotice | (NoticeBase & { category: 'market' | 'connection'; taskId?: never; runId?: never })
 export function taskEvents(tasks: TaskSummary[]) {
-  return tasks.flatMap((task): Notice[] => {
+  return tasks.flatMap((task): TaskNotice[] => {
     if (!task.finished_at || !['succeeded', 'failed', 'interrupted', 'cancelled'].includes(task.status)) return []
     const runId = taskReportPath(task) ? task.run_id! : undefined
-    return [{ id: task.task_id + ':' + task.status, at: task.finished_at, taskId: task.task_id, runId,
+    return [{ category: runId ? 'completed' : 'task', id: task.task_id + ':' + task.status, at: task.finished_at, taskId: task.task_id, runId,
       title: task.instrument_key + ' · ' + task.strategy_id + ' · ' + statusLabels[task.status], read: false }]
   })
 }
@@ -54,4 +56,7 @@ export function mergeEvents(current: Notice[], incoming: Notice[]) {
   return [...byId.values()].sort((a,b) => instant(b.at) - instant(a.at) || a.id.localeCompare(b.id)).slice(0, 100)
 }
 
-export const destination = (event: Notice) => event.runId ? reportPath(event.runId) : taskPath(event.taskId)
+export function destination(event: Notice) {
+  if (!event.taskId) return event.category === 'market' ? '/data' : null
+  return event.runId ? reportPath(event.runId) : taskPath(event.taskId)
+}

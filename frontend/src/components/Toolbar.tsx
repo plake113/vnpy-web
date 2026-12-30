@@ -2,15 +2,14 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useTaskMonitor } from '@/hooks/useWorkbench'
 import { useWorkbench } from '@/stores/workbenchStore'
-import { fetchHealth, fetchReadiness } from '@/api/health'
-import { useBacktestQuery } from '@/hooks/useBacktestQuery'
+import { useApiHealth } from '@/hooks/useApiHealth'
+import { SystemStatus } from './SystemStatus'
 import { useShortcut } from '@/hooks/useLayout'
 import { sections } from '@/routes/navigation'
 import { useAppStore, type Toast } from '@/stores/appStore'
-import { useWorkflow } from '@/stores/workflowStore'
 import { usePreferencesStore } from '@/stores/preferencesStore'
 import { stageText, statusLabels, timestamp } from '@/utils/backtests'
-import AppearanceSettings from './AppearanceSettings'
+import AppearanceSettings, { Shortcuts } from './AppearanceSettings'
 import { TaskDrawer } from './BacktestTask'
 import { QueryState } from './BacktestShared'
 import { CopyButton, Modal, OpenConfig } from './ResearchActions'
@@ -78,33 +77,6 @@ function RecentTasks({ open, monitor }: { open: (id: string) => void; monitor: R
   </>
 }
 
-function useHealth() {
-  const health = useBacktestQuery(fetchHealth, '')
-  const ready = useBacktestQuery(fetchReadiness, '')
-  const retryHealth = health.retry, retryReady = ready.retry
-  useEffect(() => {
-    function check() { retryHealth(); retryReady() }
-    window.addEventListener('online', check)
-    const timer = window.setInterval(check, 60000)
-    return () => { window.clearInterval(timer); window.removeEventListener('online', check) }
-  }, [retryHealth, retryReady])
-  const label = health.error ? '连接中断' : ready.error || ready.data?.status === 'degraded' || ready.data?.database === 'unavailable'
-    ? '部分异常' : health.data && ready.data ? '正常' : '检查中'
-  return { health, ready, label }
-}
-
-function Health({ health, ready }: ReturnType<typeof useHealth>) {
-  const lastAdmission = useWorkflow(s => s.lastAdmission)
-  return <>
-    <p className="connection-state" data-state={health.data ? 'ok' : health.error ? 'error' : 'pending'}>
-      服务连接　{health.data ? '正常 · ' + health.data.version : health.error ? '不可用' : '正在检查'}</p>
-    <p>数据库　{ready.data ? (ready.data.database === 'ok' ? '就绪' : '不可用') : ready.error ? '未就绪，无法确认连接' : '正在检查'}</p>
-    <p>检查时间　{timestamp(health.data?.timestamp ?? null)}（北京）</p>
-    <p>{lastAdmission ? '上次提交反馈 · ' + lastAdmission : '执行权限未确认。任务占用执行名额时仍可浏览报告。'}</p>
-    <button className="bt-button" onClick={() => { health.retry(); ready.retry() }}>重新检查</button>
-  </>
-}
-
 type Tool = '显示设置' | '快捷命令' | '系统状态' | '任务' | '通知'
 const paths: Record<Tool, string> = {
   快捷命令: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
@@ -122,7 +94,7 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
   const [tool, show] = useState<Tool | '快捷键帮助'>()
   const monitor = useTaskMonitor()
   const { active } = monitor
-  const system = useHealth()
+  const system = useApiHealth(monitor)
   const unread = useWorkbench(s => s.events.filter(e => !e.read).length)
   const progress = monitor.unconfirmed ? '发布待核对' : monitor.error ? '查询失败'
     : active ? statusLabels[active.status] + (active.stage ? ' · ' + stageText(active) : '') : ''
@@ -133,6 +105,11 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
   const mode = theme === 'dark' ? '切换到浅色' : '切换到深色'
   function close() { show(undefined); open('') }
   useEffect(close, [key])
+  useEffect(() => {
+    const status = () => { open(''); show('系统状态') }
+    window.addEventListener('newone-system-status', status)
+    return () => window.removeEventListener('newone-system-status', status)
+  }, [])
   useShortcut(action => action === 'sidebar' ? toggle() : show(action === 'commands' ? '快捷命令' : '快捷键帮助'))
   useEffect(() => useAppStore.subscribe(({ toasts }, previous) => {
     const latest = toasts.at(-1)
@@ -144,6 +121,7 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
     <strong>newone</strong>
     <WorkspaceClock />
     {(Object.keys(paths) as Tool[]).map(item => <button key={item} aria-label={item} aria-haspopup="dialog"
+      aria-description={item === '通知' ? unread + ' 条未读' : item === '系统状态' ? system.label : undefined}
       title={item === '快捷命令' ? '快捷命令 Ctrl+K' : item}
       onClick={() => { show(item); if (item === '任务') { monitor.retry(); if (active && !monitor.error) open(active.task_id) } }}>
       <Icon path={paths[item]} /><span>{item}{item === '快捷命令' && <kbd>Ctrl K</kbd>}</span>
@@ -155,19 +133,15 @@ export default function Toolbar({ theme, narrow, expanded, toggle }: { theme: st
       <Icon path={theme === 'dark' ? 'M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1' : 'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z'} />
     </button>
     <CopyButton label="复制地址" text={() => window.location.href} />
-    {tool && <Modal title={tool} close={close}>
+    {tool && <Modal key={tool} title={tool} close={close}>
       <div className="bt-heading"><h2>{tool}</h2><button className="bt-button" onClick={close}>关闭</button></div>
       {tool === '快捷命令' && <Commands close={close} />}
       {tool === '显示设置' && <AppearanceSettings />}
-      {tool === '系统状态' && <Health {...system} />}
-      {tool === '快捷键帮助' && <div>
-        <p>Ctrl + K　快捷命令</p><p>Ctrl + Shift + L　切换侧栏</p>
-        <p>?　快捷键帮助</p><p>↑ ↓　选择命令　Enter　打开</p><p>Esc　退出当前层</p>
-        <small>输入法、输入框和弹窗优先。没有提交、取消任务或删除快捷键。</small>
-      </div>}
+      {tool === '系统状态' && <SystemStatus {...system} />}
+      {tool === '快捷键帮助' && <Shortcuts />}
       {tool === '任务' && <RecentTasks open={open} monitor={monitor} />}
       {tool === '通知' && <Suspense fallback={<p>正在打开通知…</p>}>
-        <Notifications close={close} history={history} /></Suspense>}
+        <Notifications status={() => show('系统状态')} close={close} history={history} /></Suspense>}
       {task && <TaskDrawer key={task} id={task} close={() => open('')} />}
     </Modal>}
   </header>

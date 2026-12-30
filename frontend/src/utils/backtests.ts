@@ -75,9 +75,13 @@ export function requestNumber(value?: string | null) {
   return value && /^[\w.-]{1,128}$/.test(value) ? value : '—'
 }
 
+export function diagnosticCode(code: string) {
+  return /^[A-Z][A-Z0-9_]{0,127}$/.test(code) ? code : '—'
+}
+
 export function diagnostic(code: string, queryId?: string | null, originalId?: string) {
   return [
-    '错误码 ' + (/^[A-Z][A-Z0-9_]{0,127}$/.test(code) ? code : '—'),
+    '错误码 ' + diagnosticCode(code),
     '时间 ' + new Date().toISOString(),
     ...(originalId ? ['初次提交请求编号 ' + requestNumber(originalId)] : []),
     '本次查询请求编号 ' + requestNumber(queryId),
