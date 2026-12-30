@@ -146,11 +146,17 @@ def _parse_json_object(text: str, *, filename: str) -> dict[str, Any]:
 
 def _parse_jsonl(text: str, *, filename: str) -> tuple[dict[str, Any], ...]:
     records: list[dict[str, Any]] = []
+    # 每份账本复用一个解码器，仍逐行校验，保留原始文件行号和非法常量诊断。
+    decode = json.JSONDecoder(parse_constant=_reject_json_constant).decode
     for line_number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         try:
-            record = json.loads(line, parse_constant=_reject_json_constant)
+            # json.loads 会单独报告 BOM，JSONDecoder.decode 只给出普通语法错误。
+            if line.startswith("\ufeff"):
+                record = json.loads(line, parse_constant=_reject_json_constant)
+            else:
+                record = decode(line)
         except ValueError as exc:
             raise ValueError(
                 f"结果文件 {filename} 第 {line_number} 行不是合法 JSON：{exc}"

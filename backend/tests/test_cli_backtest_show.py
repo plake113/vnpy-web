@@ -438,23 +438,37 @@ def test_show_rejects_corrupted_json_artifacts(
     assert message in error
 
 
+@pytest.mark.parametrize(
+    ("line", "reason"),
+    [
+        ("{broken", "不是合法 JSON"),
+        ('{"value": NaN}', "不允许的 JSON 常量"),
+        ('{"value": Infinity}', "不允许的 JSON 常量"),
+        ('{"value": -Infinity}', "不允许的 JSON 常量"),
+        ("{} {}", "Extra data"),
+        ("\ufeff{}", "Unexpected UTF-8 BOM"),
+        ("[]", "必须是 JSON 对象"),
+    ],
+)
 def test_show_rejects_corrupted_jsonl_line(
     published_directory: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    line: str,
+    reason: str,
 ) -> None:
     broken = _copy_directory(published_directory, tmp_path / "broken-jsonl")
     trades_path = broken / TRADE_FILENAME
     lines = trades_path.read_text(encoding="utf-8").splitlines()
-    lines.append("{broken")
+    lines.extend(["  ", line])
     trades_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     exit_code = cli.main(["show", str(broken)])
 
     assert exit_code == 1
     error = capsys.readouterr().err
-    assert TRADE_FILENAME in error
-    assert "不是合法 JSON" in error
+    assert f"{TRADE_FILENAME} 第 {len(lines)} 行" in error
+    assert reason in error
 
 
 @pytest.mark.parametrize(

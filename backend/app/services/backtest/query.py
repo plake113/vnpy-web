@@ -1655,30 +1655,32 @@ class BacktestResultQueryService:
         return visible
 
     def _discover(
-        self, root: Path, run_id: str
-    ) -> list[_LocatedCandidate]:
-        candidates: list[_LocatedCandidate] = []
+        self, root: Path, *run_ids: str
+    ) -> dict[str, list[_LocatedCandidate]]:
+        """一次扫描收集本次请求的全部匹配项，保留重复标识与损坏目录的判定。"""
+        candidates: dict[str, list[_LocatedCandidate]] = {
+            run_id: [] for run_id in run_ids
+        }
         for directory in self._visible_directories(root):
             payload = _peek_manifest(directory)
             if payload is not None:
                 manifest_run_id = payload.get("run_id")
                 if isinstance(manifest_run_id, str) and manifest_run_id.strip():
-                    if manifest_run_id == run_id:
-                        candidates.append(
+                    if manifest_run_id in candidates:
+                        candidates[manifest_run_id].append(
                             _LocatedCandidate(
                                 directory=directory,
                                 manifest=payload,
                             )
                         )
                     continue
-            if _directory_name_matches_run_id(directory.name, run_id):
-                candidates.append(
-                    _LocatedCandidate(directory=directory, manifest=None)
-                )
+            for run_id, matches in candidates.items():
+                if _directory_name_matches_run_id(directory.name, run_id):
+                    matches.append(_LocatedCandidate(directory=directory, manifest=None))
         return candidates
 
-    def _locate(self, root: Path, run_id: str) -> _LocatedCandidate:
-        candidates = self._discover(root, run_id)
+    @staticmethod
+    def _locate(candidates: list[_LocatedCandidate]) -> _LocatedCandidate:
         if not candidates:
             raise NotFoundError(
                 "未找到指定运行标识的已发布回测结果",
@@ -1837,12 +1839,11 @@ class BacktestResultQueryService:
             _log_skipped_result(root, directory, str(exc))
             return None
 
-    def _locate_view(
-        self, run_id: str
-    ) -> tuple[Path, Path, ResultView]:
-        """定位并校验运行标识对应的已发布结果包，错误映射与详情接口一致。"""
-        root = self._available_root()
-        candidate = self._locate(root, run_id)
+    def _load_view(
+        self, root: Path, run_id: str, candidates: Mapping[str, list[_LocatedCandidate]]
+    ) -> tuple[Path, ResultView]:
+        """加载唯一匹配包，逐包复核安全路径、内容与运行身份。"""
+        candidate = self._locate(candidates[run_id])
         directory = candidate.directory
         if candidate.manifest is None:
             raise _corrupt_error(
@@ -1863,6 +1864,8 @@ class BacktestResultQueryService:
         try:
             _validate_safe_package_directory(directory, root)
             view = load_result_view(directory)
+            if view.manifest.get("run_id") != run_id:
+                raise ValueError("manifest.run_id 与查询标识不一致")
         except UnsupportedResultSchemaVersionError as exc:
             raise _unsupported_error(exc.schema_version) from exc
         except (
@@ -1876,7 +1879,7 @@ class BacktestResultQueryService:
                 root=root,
                 directory=directory,
             ) from exc
-        return root, directory, view
+        return directory, view
 
     def _load_located_package(
         self, run_id: str
@@ -1887,7 +1890,9 @@ class BacktestResultQueryService:
         BacktestResultDetailRead,
     ]:
         """定位并校验结果包，并投影单次详情（错误映射与详情接口一致）。"""
-        root, directory, view = self._locate_view(run_id)
+        root = self._available_root()
+        candidates = self._discover(root, run_id)
+        directory, view = self._load_view(root, run_id, candidates)
         try:
             detail = _build_detail(view, expected_run_id=run_id)
         except (
@@ -1920,9 +1925,12 @@ class BacktestResultQueryService:
         定位，任一标识未知、重复、损坏或不支持 schema 时沿用详情接口错误约定。
         不访问行情库或数据库、不重跑策略、不重算指标，也不修改结果包。
         """
-        root, base_directory, base_view = self._locate_view(base_run_id)
-        _, candidate_directory, candidate_view = self._locate_view(
-            candidate_run_id
+        # 两侧共享本次发现结果，按 A、B 顺序分别加载，保留错误优先级。
+        root = self._available_root()
+        candidates = self._discover(root, base_run_id, candidate_run_id)
+        base_directory, base_view = self._load_view(root, base_run_id, candidates)
+        candidate_directory, candidate_view = self._load_view(
+            root, candidate_run_id, candidates
         )
         try:
             comparison = compare_result_views(base_view, candidate_view)

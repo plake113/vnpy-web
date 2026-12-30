@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -31,6 +31,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.deps import get_backtest_result_query_service
 from app.cli import backtest as cli
+from app.core.exceptions import ConflictError
 from app.main import create_app
 from app.services.backtest import (
     CONDITION_FIELDS,
@@ -42,6 +43,7 @@ from app.services.backtest import (
     SHORT_SAMPLE_KEY,
     TRADE_FILENAME,
 )
+from app.services.backtest import query as query_module
 from app.services.backtest.query import (
     BACKTEST_RESULT_CORRUPT,
     BACKTEST_RESULT_DUPLICATE,
@@ -51,6 +53,7 @@ from app.services.backtest.query import (
     BACKTEST_RESULT_SCHEMA_UNSUPPORTED,
     BacktestResultQueryService,
 )
+from app.services.backtest.view import ResultView
 from tests.test_cli_backtest import (
     _run_args,
     install_settings,
@@ -1344,6 +1347,65 @@ async def test_compare_ignores_hidden_temp_directories_and_keeps_visible_results
     assert base_detail.json()["run_id"] == base_run_id
     assert str(base_copy) not in base_detail.text
     assert hidden_candidate.is_dir()
+
+
+def test_compare_discovers_both_ids_once_and_rechecks_on_next_request(
+    published_result: tuple[Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, source, run_id = published_result
+    candidate = _make_candidate(root, source, run_id="candidate")
+    service = BacktestResultQueryService(root)
+    reads: list[Path] = []
+    peek = query_module._peek_manifest
+
+    def count_read(directory: Path) -> Mapping[str, Any] | None:
+        reads.append(directory)
+        return peek(directory)
+
+    monkeypatch.setattr(query_module, "_peek_manifest", count_read)
+    service.compare_results(base_run_id=run_id, candidate_run_id="candidate")
+    assert sorted(reads) == sorted([source, candidate])
+
+    duplicate = _copy_package(candidate, root, "candidate-copy")
+    reads.clear()
+    with pytest.raises(ConflictError) as exc:
+        service.compare_results(base_run_id=run_id, candidate_run_id="candidate")
+    assert exc.value.code == BACKTEST_RESULT_DUPLICATE
+    assert sorted(reads) == sorted([source, candidate, duplicate])
+
+
+def test_compare_rejects_candidate_identity_changed_after_discovery(
+    published_result: tuple[Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, source, run_id = published_result
+    candidate = _make_candidate(root, source, run_id="candidate")
+    service = BacktestResultQueryService(root)
+    load = query_module.load_result_view
+
+    def replace_identity(directory: Path) -> ResultView:
+        if directory == candidate:
+            path = candidate / MANIFEST_FILENAME
+            manifest = _read_json(path)
+            manifest["run_id"] = "replacement"
+            _write_json(path, manifest)
+        return load(directory)
+
+    monkeypatch.setattr(query_module, "load_result_view", replace_identity)
+    with pytest.raises(ConflictError) as exc:
+        service.compare_results(base_run_id=run_id, candidate_run_id="candidate")
+    assert exc.value.code == BACKTEST_RESULT_CORRUPT
+
+
+def test_compare_same_id_is_not_a_duplicate(
+    published_result: tuple[Path, Path, str],
+) -> None:
+    root, _, run_id = published_result
+    comparison = BacktestResultQueryService(root).compare_results(
+        base_run_id=run_id, candidate_run_id=run_id
+    )
+    assert comparison.base.run_id == comparison.candidate.run_id == run_id
 
 
 async def test_compare_duplicate_run_id_returns_409_without_paths(
