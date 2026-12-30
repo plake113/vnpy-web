@@ -24,7 +24,7 @@ Parquet（时间序月布局）+ DuckDB，区间查询靠 row group 的 ``ts`` �
   不再回退 1 分钟）；日线是交易日收盘时刻，当前库内 A 股统一为 ``15:00 Asia/Shanghai``
   （等价于 ``07:00 UTC``）。查询参数也按收盘时刻理解；
 - **落盘全 UTC，边界返回 aware**：Parquet 的 ``ts`` 列仍是 naive TIMESTAMP，语义是
-  UTC 墙钟。读取时在边界补 UTC 时区（:func:`_parse_meta_ts`），写入前要求 aware 并归一到
+  UTC 墙钟。读取时在边界补 UTC 时区（:func:`parquet.parse_meta_ts`），写入前要求 aware 并归一到
   UTC。查询时把 aware 时间转成 naive UTC 再比较——用 ``TIMESTAMPTZ`` 会让 DuckDB 逐行
   cast，row group 统计裁剪直接失效（实测一分钟横截面 55 秒 → 0.05 秒）；
 - **区间半开**：``[start, end)``。左闭右开才让「按天 / 按月切片」不重不漏，
@@ -82,6 +82,19 @@ from app.domain.enums import Exchange, Interval
 from app.domain.market import BarData
 from app.domain.symbols import parse_instrument_key
 from app.models.market_data import InstrumentRecord
+from app.services import market_parquet as parquet
+from app.services.market_layout import SYMBOL_LAYOUT_STATE_FILE as SYMBOL_LAYOUT_STATE_FILE
+from app.services.market_layout import (
+    SYMBOL_LAYOUT_STATE_VERSION,
+    LayoutToken,
+    known_minute_months,
+    layout_year_main_version,
+    load_symbol_layout_state,
+    minute_files_between,
+    save_symbol_layout_state,
+    select_symbol_files,
+    selection_still_valid,
+)
 from app.services.market_ledger import (
     INGEST_TXN_DIRNAME,
     IngestAttribution,
@@ -120,40 +133,8 @@ logger = logging.getLogger(__name__)
 #: 当前代码只读写这个版本的行情库。v1（开始时间）→ v2（UTC 收盘时刻）→ v3（行批次归属）。
 MARKET_SCHEMA_VERSION = 3
 
-#: ``_meta`` 里记录 ``symbol_year`` 分桶版本 / 状态的文件名与格式版本。
-SYMBOL_LAYOUT_STATE_FILE = "symbol_layout.json"
-SYMBOL_LAYOUT_STATE_VERSION = 1
-
 #: 校验分桶布局到实际读取之间发生并发合并时的有界重试次数。
 _LAYOUT_RETRY_LIMIT = 3
-
-#: 分钟线的列（顺序与 Parquet 文件一致）。日线多一列 ``bar_count``；v3 在末尾追加可空
-#: ``ingest_batch_id``（旧行 / 迁移行没有归属时为 NULL，回测严格拒绝）。
-_MINUTE_COLUMNS: tuple[str, ...] = (
-    "mic",
-    "symbol",
-    "ts",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "amount",
-    "ingest_batch_id",
-)
-_DAILY_COLUMNS: tuple[str, ...] = (
-    "mic",
-    "symbol",
-    "ts",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "amount",
-    "bar_count",
-    "ingest_batch_id",
-)
 
 #: 行情库只保存这两种周期；``Interval.HOUR`` / ``WEEKLY`` / ``TICK`` 没有对应布局。
 _LAYOUTS: dict[Interval, str] = {
@@ -170,9 +151,6 @@ _DELTA_PART_NAME = "data.parquet"
 #: 同一进程内按行情库根目录共享的写锁（不同 ``MarketStore`` 实例也互斥）。
 _ROOT_WRITE_LOCKS: dict[Path, threading.RLock] = {}
 _ROOT_WRITE_LOCKS_GUARD = threading.Lock()
-
-#: ``symbol_year`` 分桶布局的桶键长度（与 ``scripts/build_symbol_layout.py`` 一致）。
-_BUCKET_CHARS = 2
 
 #: 跨度超过这么多个月就走 symbol 布局；短跨度走 ts_major（月份裁剪更快）。
 _SYMBOL_LAYOUT_MONTHS = 3
@@ -299,7 +277,7 @@ class MarketStore:
         # 落到仓库里既脏又不会被 .gitignore 收走；改放系统临时目录下的专属子目录。
         self._temp_dir = Path(tempfile.gettempdir()) / "vnpy-market-duckdb"
         self._temp_dir.mkdir(parents=True, exist_ok=True)
-        self._conn.execute(f"SET temp_directory='{_sql_path(self._temp_dir)}'")
+        self._conn.execute(f"SET temp_directory='{parquet.sql_path(self._temp_dir)}'")
         self._instruments: list[InstrumentRecord] = []
         self._catalog_lock = threading.Lock()
         self._catalog_files: list[tuple[Path, int, int, int]] = []
@@ -439,8 +417,8 @@ class MarketStore:
                 files,
                 symbol,
                 exchange.value,
-                _naive_utc(start_utc),
-                _naive_utc(end_utc),
+                parquet.naive_utc(start_utc),
+                parquet.naive_utc(end_utc),
             ]
             if limit is not None:
                 sql += " LIMIT ? OFFSET ?"
@@ -476,7 +454,7 @@ class MarketStore:
         interval: Interval,
         start: datetime,
         end: datetime,
-    ) -> tuple[list[str], tuple[tuple[str, int], ...] | None]:
+    ) -> tuple[list[str], LayoutToken | None]:
         """选择文件并返回（文件列表, 分桶版本令牌）。
 
         短跨度走月份文件，长跨度仅在分桶布局全部年份有效且覆盖完整时走
@@ -496,82 +474,32 @@ class MarketStore:
         symbol: str,
         start: datetime,
         end: datetime,
-    ) -> tuple[list[str], tuple[tuple[str, int], ...]] | None:
+    ) -> tuple[list[str], LayoutToken] | None:
         """所有涉及年份都新鲜且桶文件齐全时返回分桶文件与版本令牌，否则 ``None``。"""
-        state = load_symbol_layout_state(self._root)
-        if state is None:
-            return None
+        return select_symbol_files(
+            self._root,
+            self._root / self._layout(Interval.MINUTE),
+            symbol,
+            start,
+            end,
+            check_bucket=self._check_symbol_bucket,
+        )
 
-        years_state = state["years"]
-        last = end - timedelta(microseconds=1) if end > start else start
-        bucket = symbol[:_BUCKET_CHARS]
-        base = self._root / self._layout(Interval.MINUTE) / "symbol_year"
-        files: list[str] = []
-        token: list[tuple[str, int]] = []
-        for year_number in range(start.year, last.year + 1):
-            year = str(year_number)
-            entry = years_state.get(year)
-            if not isinstance(entry, dict):
-                return None
-            if entry.get("status") != "valid":
-                return None
-            main_version = entry.get("main_version")
-            source_version = entry.get("source_version")
-            if (
-                type(main_version) is not int
-                or type(source_version) is not int
-                or main_version < 0
-                or main_version != source_version
-            ):
-                return None
-            months = entry.get("months")
-            if (
-                not isinstance(months, list)
-                or not months
-                or not all(isinstance(month, str) for month in months)
-            ):
-                return None
-            actual_months = self._ts_major_months(year)
-            if actual_months != sorted(months):
-                return None
-            path = base / f"year={year_number:04d}" / f"bucket={bucket}" / "data.parquet"
-            if not path.is_file() or len(bucket) != _BUCKET_CHARS:
-                return None
-            try:
-                # 发布后文件也可能被误换，不能把错误分桶当作没有行情。
-                invalid = self._query(
-                    "SELECT count(*) != count(symbol) OR "
-                    "substr(min(symbol), 1, ?) IS DISTINCT FROM ? OR "
-                    "substr(max(symbol), 1, ?) IS DISTINCT FROM ? FROM read_parquet(?)",
-                    [_BUCKET_CHARS, bucket, _BUCKET_CHARS, bucket, str(path)],
-                )
-            except (duckdb.Error, OSError):
-                return None
-            if invalid[0][0]:
-                return None
-            files.append(str(path))
-            token.append((year, main_version))
-        if not files:
-            return None
-        return files, tuple(token)
-
-    def _selection_still_valid(self, token: tuple[tuple[str, int], ...] | None) -> bool:
-        """读取后复核：分桶依据的年份状态 / 版本没有在读盘期间变化。"""
-        if token is None:
-            return True
-        state = load_symbol_layout_state(self._root)
-        if state is None:
+    def _check_symbol_bucket(self, path: Path, bucket: str) -> bool:
+        try:
+            # 发布后文件也可能被误换，不能把错误分桶当作没有行情。
+            invalid = self._query(
+                "SELECT count(*) != count(symbol) OR "
+                "substr(min(symbol), 1, ?) IS DISTINCT FROM ? OR "
+                "substr(max(symbol), 1, ?) IS DISTINCT FROM ? FROM read_parquet(?)",
+                [len(bucket), bucket, len(bucket), bucket, str(path)],
+            )
+        except (duckdb.Error, OSError):
             return False
-        years_state = state["years"]
-        for year, version in token:
-            entry = years_state.get(year)
-            if not isinstance(entry, dict):
-                return False
-            if entry.get("status") != "valid":
-                return False
-            if entry.get("main_version") != version or entry.get("source_version") != version:
-                return False
-        return True
+        return not invalid[0][0]
+
+    def _selection_still_valid(self, token: LayoutToken | None) -> bool:
+        return selection_still_valid(self._root, token)
 
     def _query_with_layout_check(
         self,
@@ -591,16 +519,6 @@ class MarketStore:
         # 连续被并发更新打断：保守回退权威主布局再读一次
         fallback = self._files_between(interval, start, end)
         return run(fallback)
-
-    def _ts_major_months(self, year: str) -> list[str]:
-        """主布局某年实际存在的月份（``YYYY-MM`` 升序）。"""
-        year_dir = self._ts_major_dir(Interval.MINUTE) / f"year={year}"
-        if not year_dir.is_dir():
-            return []
-        return sorted(
-            f"{year}-{path.parent.name.split('=', 1)[1]}"
-            for path in year_dir.glob("month=*/data.parquet")
-        )
 
     def count_bars(
         self,
@@ -627,7 +545,13 @@ class MarketStore:
             rows = self._query(
                 "SELECT count(*) FROM read_parquet(?) WHERE symbol = ? AND mic = ?"
                 " AND ts >= CAST(? AS TIMESTAMP) AND ts < CAST(? AS TIMESTAMP)",
-                [files, symbol, exchange.value, _naive_utc(start_utc), _naive_utc(end_utc)],
+                [
+                    files,
+                    symbol,
+                    exchange.value,
+                    parquet.naive_utc(start_utc),
+                    parquet.naive_utc(end_utc),
+                ],
             )
             return int(rows[0][0]) if rows else 0
 
@@ -674,7 +598,7 @@ class MarketStore:
             "SELECT mic, symbol, open, high, low, close, volume, amount, ingest_batch_id"
             " FROM read_parquet(?) WHERE ts = CAST(? AS TIMESTAMP) ORDER BY symbol"
         )
-        params: list[Any] = [files, _naive_utc(moment_utc)]
+        params: list[Any] = [files, parquet.naive_utc(moment_utc)]
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
@@ -691,7 +615,7 @@ class MarketStore:
     def _published_files(self) -> list[tuple[Path, int, int, int]]:
         base = self._ts_major_dir(Interval.MINUTE)
         paths = sorted(base.glob("year=????/month=??/data.parquet"))
-        if any(self._merge_target(m)[1] not in paths for m in self._known_minute_months()):
+        if any(self._merge_target(m)[1] not in paths for m in known_minute_months(self._root)):
             raise FileNotFoundError("已发布的分钟行情分区缺失")
         daily = self._ts_major_dir(Interval.DAILY) / "data.parquet"
         if daily.is_file():
@@ -726,7 +650,7 @@ class MarketStore:
                     raise OSError("行情分区无法读取") from exc
                 for mic, symbol, count, first, last in rows:
                     periods = result.setdefault((mic, symbol), {})
-                    first, last = _parse_meta_ts(first), _parse_meta_ts(last)
+                    first, last = parquet.parse_meta_ts(first), parquet.parse_meta_ts(last)
                     if previous := periods.get(interval):
                         count += previous.rows
                         first = min(first, previous.first_ts)
@@ -753,8 +677,8 @@ class MarketStore:
                     BarOverview(
                         month=str(payload["month"]),
                         rows=int(payload["rows"]),
-                        first_ts=_parse_meta_ts(payload["first_ts"]),
-                        last_ts=_parse_meta_ts(payload["last_ts"]),
+                        first_ts=parquet.parse_meta_ts(payload["first_ts"]),
+                        last_ts=parquet.parse_meta_ts(payload["last_ts"]),
                     )
                 )
 
@@ -841,7 +765,7 @@ class MarketStore:
                 )
             moment = to_utc(bar.datetime)
             groups.setdefault(moment.date(), []).append(bar)
-            unique_keys.add((bar.exchange.value, bar.symbol, _naive_utc(moment)))
+            unique_keys.add((bar.exchange.value, bar.symbol, parquet.naive_utc(moment)))
             moments.append(moment)
 
         input_rows = attribution.input_rows if attribution.input_rows is not None else len(rows)
@@ -961,7 +885,7 @@ class MarketStore:
         directory.mkdir(parents=True, exist_ok=True)
         canonical = directory / _DELTA_PART_NAME
         existing = self._delta_partition_files(directory)
-        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+        columns = parquet.columns_for(interval)
         column_list = ", ".join(columns)
         tmp = directory / f"{_DELTA_PART_NAME}.tmp"
         if tmp.exists():
@@ -978,7 +902,7 @@ class MarketStore:
                         " ingest_batch_id VARCHAR, seq BIGINT)"
                     )
                     records = [
-                        (*_to_record(bar), None, batch_id, index)
+                        (*parquet.to_record(bar), None, batch_id, index)
                         for index, bar in enumerate(rows)
                     ]
                 else:
@@ -990,7 +914,7 @@ class MarketStore:
                         " seq BIGINT)"
                     )
                     records = [
-                        (*_to_record(bar), batch_id, index)
+                        (*parquet.to_record(bar), batch_id, index)
                         for index, bar in enumerate(rows)
                     ]
                 insert_columns = (*columns, "seq")
@@ -1009,7 +933,7 @@ class MarketStore:
                     ") WHERE _rn = 1"
                 )
                 if existing:
-                    tiebreak = _delta_value_tiebreak(interval)
+                    tiebreak = parquet.delta_value_tiebreak(interval)
                     old_columns = self._projected_columns(existing, columns)
                     self._conn.execute(
                         "CREATE OR REPLACE TEMP VIEW _delta_old AS "
@@ -1017,7 +941,7 @@ class MarketStore:
                         f"  SELECT {old_columns}, row_number() OVER ("
                         f"    PARTITION BY mic, symbol, ts ORDER BY {tiebreak}"
                         "  ) AS _rn"
-                        f"  FROM {_parquet_list(existing)}"
+                        f"  FROM {parquet.parquet_list(existing)}"
                         ") WHERE _rn = 1"
                     )
                     self._conn.execute(
@@ -1041,7 +965,7 @@ class MarketStore:
                 expected_rows = int(count_row[0]) if count_row else 0
                 self._conn.execute(
                     f"COPY (SELECT {column_list} FROM _delta_upsert ORDER BY ts, symbol)"
-                    f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                    f" TO '{parquet.sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                 )
             self._verify_partition_file(tmp, expected_rows, day, columns)
         except Exception:
@@ -1075,22 +999,12 @@ class MarketStore:
             [[str(path) for path in files]],
         )
         names = {str(row[0]) for row in described}
-        expressions: list[str] = []
-        for column in columns:
-            if column in names:
-                expressions.append(f'"{column}"')
-            elif column == "ingest_batch_id":
-                expressions.append('CAST(NULL AS VARCHAR) AS "ingest_batch_id"')
-            elif column == "bar_count":
-                expressions.append('CAST(NULL AS INTEGER) AS "bar_count"')
-            else:
-                raise RuntimeError(f"已有增量分区缺少列 {column!r}")
-        return ", ".join(expressions)
+        return parquet.project_columns(names, columns)
 
     def _source_sql(self, files: Sequence[Path], interval: Interval) -> str:
-        columns = _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
+        columns = parquet.columns_for(interval)
         projected = self._projected_columns(files, columns)
-        return f"SELECT {projected} FROM {_parquet_list(files)}"
+        return f"SELECT {projected} FROM {parquet.parquet_list(files)}"
 
     def _verify_partition_file(
         self,
@@ -1178,7 +1092,7 @@ class MarketStore:
             if (
                 interval == Interval.MINUTE
                 and not target.is_file()
-                and month in self._known_minute_months()
+                and month in known_minute_months(self._root)
             ):
                 raise FileNotFoundError(f"主布局 ts_major 缺少已知应存在的月份文件：{month}")
             delta_files = tuple(self._delta_files_for(interval, month))
@@ -1198,7 +1112,7 @@ class MarketStore:
                 self._source_sql([target], interval) if target.is_file() else None
             )
             delta_sources = [self._source_sql([path], interval) for path in delta_files]
-            select_sql = _merge_select(interval, base_source, delta_sources)
+            select_sql = parquet.merge_select(interval, base_source, delta_sources)
 
             if dry_run:
                 with self._lock, self._guard(), self._merge_budget():
@@ -1220,9 +1134,7 @@ class MarketStore:
             if tmp.exists():
                 tmp.unlink()
 
-            columns = ", ".join(
-                _DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS
-            )
+            columns = ", ".join(parquet.columns_for(interval))
             try:
                 with self._lock, self._guard(), self._merge_budget():
                     self._conn.execute(
@@ -1230,7 +1142,7 @@ class MarketStore:
                     )
                     self._conn.execute(
                         f"COPY (SELECT {columns} FROM _merge_source ORDER BY ts, symbol)"
-                        f" TO '{_sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                        f" TO '{parquet.sql_path(tmp)}' (FORMAT PARQUET, COMPRESSION ZSTD)"
                     )
                 if interval is Interval.MINUTE:
                     # 先持久化失效状态再发布月文件：标记失败就不动主布局；
@@ -1318,28 +1230,9 @@ class MarketStore:
             path = self._ts_major_dir(interval) / "data.parquet"
             return [str(path)] if path.is_file() else []
 
-        base = self._ts_major_dir(interval)
-        last = end - timedelta(microseconds=1) if end > start else start
-        files: list[str] = []
-        missing: list[str] = []
-        year, month = start.year, start.month
-        while (year, month) <= (last.year, last.month):
-            key = f"{year:04d}-{month:02d}"
-            path = base / f"year={year:04d}" / f"month={month:02d}" / "data.parquet"
-            if path.is_file():
-                files.append(str(path))
-            else:
-                missing.append(key)
-            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
-
-        if missing:
-            known = self._known_minute_months()
-            absent = [key for key in missing if key in known]
-            if absent:
-                raise FileNotFoundError(
-                    f"主布局 ts_major 缺少已知应存在的月份文件：{', '.join(absent)}"
-                )
-        return files
+        return minute_files_between(
+            self._root, self._ts_major_dir(interval), start, end
+        )
 
     def _symbol_files_between(
         self,
@@ -1351,23 +1244,6 @@ class MarketStore:
         """``symbol_year`` 分桶文件（仅当涉及年份 / 版本 / 覆盖全部有效时返回）。"""
         selection = self._symbol_layout_selection(mic, symbol, start, end)
         return selection[0] if selection is not None else []
-
-    def _known_minute_months(self) -> set[str]:
-        """已知应存在于主布局的月份：``_meta/month=*.json`` 与布局状态记录。"""
-        known: set[str] = set()
-        meta_dir = self._root / "_meta"
-        if meta_dir.is_dir():
-            for path in meta_dir.glob("month=*.json"):
-                known.add(path.name[len("month=") : -len(".json")])
-        state = load_symbol_layout_state(self._root)
-        if state is not None:
-            for entry in state["years"].values():
-                if not isinstance(entry, dict):
-                    continue
-                months = entry.get("months")
-                if isinstance(months, list):
-                    known.update(month for month in months if isinstance(month, str))
-        return known
 
     def _merge_target(self, month: str) -> tuple[Interval, Path]:
         """``month`` → (周期, 目标文件)。"""
@@ -1404,8 +1280,8 @@ class MarketStore:
             return BarOverview(
                 month="d",
                 rows=int(rows),
-                first_ts=_parse_meta_ts(first),
-                last_ts=_parse_meta_ts(last),
+                first_ts=parquet.parse_meta_ts(first),
+                last_ts=parquet.parse_meta_ts(last),
             )
 
         # 统计值缺失（旧文件 / 写盘时禁用了统计）时退回实扫，宁可慢也不返回错数
@@ -1417,8 +1293,8 @@ class MarketStore:
         return BarOverview(
             month="d",
             rows=int(fallback[0]),
-            first_ts=_parse_meta_ts(fallback[1]),
-            last_ts=_parse_meta_ts(fallback[2]),
+            first_ts=parquet.parse_meta_ts(fallback[1]),
+            last_ts=parquet.parse_meta_ts(fallback[2]),
         )
 
     # ------------------------------------------------------------------ 内部：查询
@@ -1480,120 +1356,6 @@ async def _load_instruments(session: AsyncSession) -> list[InstrumentRecord]:
     return list(result.scalars().all())
 
 
-def _delta_value_tiebreak(interval: Interval) -> str:
-    """同源重复键的确定性择优顺序（与文件名 / 扫描顺序无关）。"""
-    values = "open, high, low, close, volume, amount"
-    if interval is Interval.DAILY:
-        values += ", bar_count"
-    return values + ", ingest_batch_id"
-
-
-def _merge_select(
-    interval: Interval,
-    base_source: str | None,
-    delta_sources: Sequence[str],
-) -> str:
-    """生成「delta 覆盖 base」的去重查询（不含 ORDER BY）。
-
-    去重键是 ``(mic, symbol, ts)``；同一根 K 线同时出现在 base 与 delta 时取 delta
-    （``_src`` 大的赢），并按同一行携带其 ``ingest_batch_id``。同源重复键按行情值做
-    确定性择优，避免结果随文件顺序变化。``base_source`` / ``delta_sources`` 是已按
-    v3 列投影好的来源子查询（缺列时由调用方补 NULL），字面量路径来自本模块自己的
-    目录遍历（非用户输入），转义后内联是安全的。
-    """
-    columns = ", ".join(_DAILY_COLUMNS if interval is Interval.DAILY else _MINUTE_COLUMNS)
-    tiebreak = _delta_value_tiebreak(interval)
-    sources: list[str] = []
-    if base_source is not None:
-        sources.append(f"SELECT {columns}, 0 AS _src FROM ({base_source})")
-    for source in delta_sources:
-        sources.append(f"SELECT {columns}, 1 AS _src FROM ({source})")
-
-    union = " UNION ALL ".join(sources)
-    return (
-        f"SELECT {columns} FROM ("
-        f"  SELECT {columns},"
-        "    row_number() OVER ("
-        f"      PARTITION BY mic, symbol, ts ORDER BY _src DESC, {tiebreak}"
-        "    ) AS _rn"
-        f"  FROM ({union})"
-        ") WHERE _rn = 1"
-    )
-
-
-def _parquet_list(files: Sequence[Path]) -> str:
-    """``read_parquet(['a', 'b'])``：显式给文件列表，不依赖目录 glob。"""
-    if not files:
-        raise ValueError("read_parquet 至少要有一个文件")
-    return "read_parquet([" + ", ".join(f"'{_sql_path(path)}'" for path in files) + "])"
-
-
-def _layout_state_path(market_root: Path) -> Path:
-    return market_root / "_meta" / SYMBOL_LAYOUT_STATE_FILE
-
-
-def load_symbol_layout_state(
-    market_root: Path,
-    *,
-    strict: bool = False,
-) -> dict[str, Any] | None:
-    """读取 ``_meta/symbol_layout.json``。
-
-    文件不存在返回 ``None``（旧库一律先走 ``ts_major``）。``strict=True`` 时把损坏 / 版本
-    未知的状态视为错误，避免写入方覆盖无法识别的状态；读取查询用宽松模式回退主布局。
-    """
-    path = _layout_state_path(market_root)
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        if strict:
-            raise ValueError(f"分桶布局状态无法读取：{path}（{exc}）") from exc
-        return None
-    if (
-        not isinstance(payload, dict)
-        or payload.get("state_version") != SYMBOL_LAYOUT_STATE_VERSION
-        or not isinstance(payload.get("years"), dict)
-    ):
-        if strict:
-            raise ValueError(f"分桶布局状态格式或版本无法识别：{path}")
-        return None
-    return payload
-
-
-def save_symbol_layout_state(market_root: Path, state: dict[str, Any]) -> None:
-    """原子写入 ``_meta/symbol_layout.json``（同目录临时文件 + ``os.replace``）。"""
-    meta_dir = market_root / "_meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    path = _layout_state_path(market_root)
-    tmp = path.with_name(path.name + ".tmp")
-    payload = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    try:
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
-
-def layout_year_main_version(state: dict[str, Any] | None, year: str) -> int:
-    """某年份当前的主布局版本；没有记录（旧库 / 新库）时为 0。"""
-    if state is None:
-        return 0
-    years = state.get("years")
-    if not isinstance(years, dict):
-        return 0
-    entry = years.get(year)
-    if not isinstance(entry, dict):
-        return 0
-    version = entry.get("main_version")
-    return version if type(version) is int and version >= 0 else 0
-
-
 def _invalidate_minute_layout_year(market_root: Path, month: str) -> None:
     """分钟线合并前持久化失效：递增年份主布局版本并清除 ``valid``。"""
     year, _ = _parse_month(month)
@@ -1651,7 +1413,7 @@ def _row_to_attributed_bar(
             amount,
             batch_id,
         ) = row
-        moment = _parse_meta_ts(ts)
+        moment = parquet.parse_meta_ts(ts)
     else:
         (
             open_price,
@@ -1682,61 +1444,6 @@ def _row_to_attributed_bar(
     )
 
 
-def _row_to_bar(
-    row: Sequence[Any],
-    symbol: str,
-    exchange: Exchange,
-    interval: Interval,
-    *,
-    moment: datetime | None = None,
-) -> BarData:
-    """``(ts, open, high, low, close, volume, amount)`` → :class:`BarData`。
-
-    ``moment`` 用于横截面查询（那一行没有回读 ``ts``，时间是查询参数本身）。
-    Parquet 里没有网关名与持仓量：前者不是行情的属性（数据来自文件而非网关），
-    后者只对期货有意义，这里按空 / 0 返回。
-    """
-    if moment is None:
-        ts, open_price, high_price, low_price, close_price, volume, amount = row
-        moment = _parse_meta_ts(ts)
-    else:
-        open_price, high_price, low_price, close_price, volume, amount = row
-
-    return BarData(
-        gateway_name="",
-        symbol=symbol,
-        exchange=exchange,
-        datetime=moment,
-        interval=interval,
-        volume=float(volume),
-        turnover=float(amount),
-        open_interest=0.0,
-        open_price=float(open_price),
-        high_price=float(high_price),
-        low_price=float(low_price),
-        close_price=float(close_price),
-    )
-
-
-def _to_record(bar: BarData) -> tuple[Any, ...]:
-    """``BarData`` → delta 行的列值（顺序见 ``_MINUTE_COLUMNS`` / ``_DAILY_COLUMNS``）。
-
-    ``volume`` 收敛成整数（股 / 份没有小数，Parquet 列是 BIGINT）；日线的
-    ``bar_count``（当日 1m 根数）领域对象里没有，写 NULL——不知道就留空，不编。
-    """
-    return (
-        bar.exchange.value,
-        bar.symbol,
-        _naive_utc(to_utc(bar.datetime)),
-        float(bar.open_price),
-        float(bar.high_price),
-        float(bar.low_price),
-        float(bar.close_price),
-        int(bar.volume),
-        float(bar.turnover),
-    )
-
-
 def _parse_month(month: str) -> tuple[str, str]:
     """``"YYYY-MM"`` → ``("YYYY", "MM")``；格式不对直接拒绝。"""
     year, separator, mm = month.partition("-")
@@ -1750,19 +1457,3 @@ def _parse_month(month: str) -> tuple[str, str]:
     ):
         raise ValueError(f"month 必须是 YYYY-MM 或 'd'：{month!r}")
     return year, mm
-
-
-def _parse_meta_ts(value: Any) -> datetime:
-    """把 Parquet / JSON 里的时间戳统一成 UTC aware。"""
-    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
-    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-
-
-def _naive_utc(value: datetime) -> datetime:
-    """aware UTC → naive UTC（Parquet 的 ``ts`` 是 naive TIMESTAMP，比较必须同型）。"""
-    return value.astimezone(UTC).replace(tzinfo=None)
-
-
-def _sql_path(path: Path) -> str:
-    """路径拼进 SQL 字面量前转义（COPY 的目标路径不支持参数绑定）。"""
-    return path.as_posix().replace("'", "''")
