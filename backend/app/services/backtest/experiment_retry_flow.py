@@ -20,7 +20,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -70,6 +71,7 @@ from app.services.backtest.experiment_run import (
     parse_experiment_run_payload,
 )
 from app.services.backtest.experiment_store import (
+    EXPERIMENT_RUN_FILENAME,
     discover_experiment_retry_records,
     find_experiment_freeze,
     find_experiment_out_of_sample_run,
@@ -77,6 +79,7 @@ from app.services.backtest.experiment_store import (
     find_experiment_run,
 )
 from app.services.market_store import MarketStore
+from app.utils.file_lock import try_lock_file, unlock_file
 
 __all__ = [
     "InSampleRetryPlan",
@@ -88,6 +91,7 @@ __all__ = [
     "execute_out_of_sample_retry",
     "load_in_sample_results",
     "load_retry_history",
+    "locked_retry_target",
     "prepare_in_sample_retry",
     "prepare_out_of_sample_retry",
     "require_retryable_target",
@@ -1011,6 +1015,48 @@ def require_retryable_target(target: ResolvedRetryTarget) -> None:
         raise ValueError(
             f"失败尝试 {target.target_node_key[2]} 缺少可读失败原因"
         )
+
+
+@contextmanager
+def locked_retry_target(
+    experiment_root: Path | str,
+    *,
+    stage: str,
+    attempt_id: str,
+    combination_ordinal: int | None = None,
+) -> Iterator[ResolvedRetryTarget]:
+    """按原实验运行互斥，持锁到结果包和后继记录均已发布。"""
+    def resolve() -> ResolvedRetryTarget:
+        target = resolve_retry_target(
+            experiment_root,
+            stage=stage,
+            attempt_id=attempt_id,
+            combination_ordinal=combination_ordinal,
+        )
+        require_retryable_target(target)
+        return target
+
+    # 同次样本内运行的不同组合还共享快照基准，不能各自并发选出首份快照。
+    initial = resolve()
+    run_id = initial.experiment_run_id
+    directory, _ = find_experiment_run(initial.experiment_root, run_id)
+    path = directory / EXPERIMENT_RUN_FILENAME
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("实验运行记录不是普通文件")
+    # 以不可变原记录为锁，拒绝重试也不创建文件。Windows 的字节锁会阻止重叠读取，
+    # 把锁放到数据和缓冲预读范围之外，不扩展文件。POSIX 的 flock 是整文件协作锁。
+    lock_offset = 1 << 40
+    with path.open("rb") as handle:
+        if not try_lock_file(handle, offset=lock_offset):
+            raise ValueError("同一实验运行正在重试，请稍后查询重试历史")
+        try:
+            # 首次定位与取得锁之间，其他进程可能已发布后继。
+            current = resolve()
+            if current.experiment_run_id != run_id or current.root_key != initial.root_key:
+                raise ValueError("实验重试来源已变化，拒绝执行")
+            yield current
+        finally:
+            unlock_file(handle, offset=lock_offset)
 
 
 @dataclass(frozen=True, slots=True)

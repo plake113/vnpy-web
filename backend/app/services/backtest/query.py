@@ -103,6 +103,8 @@ from app.services.backtest.compare import (
 )
 from app.services.backtest.metrics import (
     DRAWDOWN_DETAILS_KEY,
+    METRIC_UNITS,
+    MONTHLY_RETURN_UNITS,
     MONTHLY_RETURN_UNITS_KEY,
     MONTHLY_RETURNS_KEY,
     SHORT_SAMPLE_KEY,
@@ -130,6 +132,7 @@ __all__ = [
     "BACKTEST_RESULT_ROOT_UNAVAILABLE",
     "BACKTEST_RESULT_SCHEMA_UNSUPPORTED",
     "BacktestResultQueryService",
+    "validate_result_for_publication",
 ]
 
 BACKTEST_RESULT_ROOT_NOT_CONFIGURED = "BACKTEST_RESULT_ROOT_NOT_CONFIGURED"
@@ -766,6 +769,23 @@ def _build_short_sample(
     )
 
 
+def _validate_metric_values(
+    values: Mapping[str, Any], units: Mapping[str, str], *, name: str
+) -> None:
+    """按写入端的指标定义核对已记录的原值，不信任包内可修改的单位表。"""
+    for key, value in values.items():
+        unit = units.get(key)
+        if value is None or unit is None:
+            # 无定义原因已由 load_result_view 核对。保留未识别的扩展指标。
+            continue
+        if unit in {"count", "sessions_count", "sigma"}:
+            _require_int(values, key, name=name, minimum=0)
+        elif unit == "session":
+            _parse_utc_datetime(_require_str(values, key, name=name), name=f"{name}.{key}")
+        else:
+            _require_decimal(values, key, name=name)
+
+
 def _build_metrics(
     view: ResultView,
     *,
@@ -788,6 +808,17 @@ def _build_metrics(
     inapplicable = metrics.get("inapplicable")
     if not isinstance(inapplicable, list):
         raise ValueError("metrics.json 缺少列表字段 'inapplicable'")
+    metric_units = _optional_str_mapping(metrics, "metric_units", name=name)
+    if view.manifest["schema_version"] >= 3:
+        if metric_units:
+            missing = metric_units.keys() - values.keys() - unavailable.keys()
+            if missing:
+                raise ValueError(f"metrics.json 缺少已声明的指标 {sorted(missing)}")
+        _validate_metric_values(values, METRIC_UNITS, name="metrics.json.metrics")
+        for index, month in enumerate(metrics.get(MONTHLY_RETURNS_KEY) or []):
+            _validate_metric_values(
+                month, MONTHLY_RETURN_UNITS, name=f"metrics.json.monthly_returns[{index}]"
+            )
 
     return BacktestMetricsRead(
         formula_version=formula_version,
@@ -800,9 +831,7 @@ def _build_metrics(
         unavailable=dict(unavailable),
         inapplicable=list(inapplicable),
         units=_optional_str_mapping(metrics, "units", name=name),
-        metric_units=_optional_str_mapping(
-            metrics, "metric_units", name=name
-        ),
+        metric_units=metric_units,
         notes=_optional_str_mapping(metrics, "notes", name=name),
         rounding=_build_rounding(metrics),
         short_sample=_build_short_sample(metrics),
@@ -1011,6 +1040,12 @@ def _build_daily_record(
     name: str,
 ) -> BacktestDailyRecordRead:
     """把一行已校验的 ``daily.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    for key in ("daily_return", "nav_drawdown_pct", "realized_equity_drawdown_pct"):
+        reason = f"{key}_unavailable_reason"
+        if key not in row or reason not in row:
+            raise ValueError(f"{name} 缺少 {key} 或 {reason} 字段")
+        if (row[key] is None) == (row[reason] is None):
+            raise ValueError(f"{name} 的 {key} 与无定义原因必须恰有一项为 null")
     return BacktestDailyRecordRead(
         as_of=_parse_utc_datetime(
             _require_str(row, "as_of", name=name),
@@ -1158,6 +1193,8 @@ def _build_position_records(
     for index, row in enumerate(view.positions, start=1):
         label = f"{POSITION_FILENAME} 第 {index} 条记录"
         record = _build_position_record(row, name=label)
+        if record.instrument_key != view.manifest["instrument_key"]:
+            raise ValueError(f"{label} 的标的与清单不一致")
         if previous_as_of is not None and record.as_of < previous_as_of:
             raise ValueError(
                 f"{label} 的 as_of 必须按会话时间升序："
@@ -1174,9 +1211,19 @@ def _build_execution_record(
     name: str,
 ) -> BacktestExecutionRecordRead:
     """把一行已校验的 ``executions.jsonl`` 记录投影为只读响应行（原样保留精度）。"""
+    # 账本与响应字段一一对应，非成交事件也必须显式记录不适用字段为 null。
+    missing = BacktestExecutionRecordRead.model_fields.keys() - row.keys()
+    if missing:
+        raise ValueError(f"{name} 缺少执行事件字段 {sorted(missing)}")
     kind = _require_str(row, "kind", name=name)
     if kind not in _EXECUTION_KINDS:
         raise ValueError(f"{name}.kind 不是受支持的执行事件类型：{kind!r}")
+    if kind in _FILL_KINDS:
+        for key in ("instrument_key", "lot_id", "price", "qty", "fee"):
+            if row[key] is None:
+                raise ValueError(f"{name} 成交事件的 {key} 不能为 null")
+        if kind != "open" and row["realized_pnl"] is None:
+            raise ValueError(f"{name} 平仓事件的 realized_pnl 不能为 null")
     return BacktestExecutionRecordRead(
         seq=_require_int(row, "seq", name=name, minimum=1),
         session_ts=_parse_utc_datetime(
@@ -1203,16 +1250,17 @@ def _build_execution_records(
     十进制精度；非成交事件缺失的成交字段保持 ``None``。
     """
     records: list[BacktestExecutionRecordRead] = []
-    previous_seq: int | None = None
     previous_session_ts: datetime | None = None
     for index, row in enumerate(view.executions, start=1):
         label = f"{EXECUTION_FILENAME} 第 {index} 条记录"
         record = _build_execution_record(row, name=label)
-        if previous_seq is not None and record.seq <= previous_seq:
-            raise ValueError(
-                f"{label} 的 seq 必须严格递增："
-                f"{record.seq} <= {previous_seq}"
-            )
+        if record.seq != index:
+            raise ValueError(f"{label} 的 seq 必须从 1 连续递增")
+        if (
+            record.kind in _FILL_KINDS
+            and record.instrument_key != view.manifest["instrument_key"]
+        ):
+            raise ValueError(f"{label} 的成交标的与清单不一致")
         if (
             previous_session_ts is not None
             and record.session_ts < previous_session_ts
@@ -1222,7 +1270,6 @@ def _build_execution_records(
                 f"{record.session_ts.isoformat()} < "
                 f"{previous_session_ts.isoformat()}"
             )
-        previous_seq = record.seq
         previous_session_ts = record.session_ts
         records.append(record)
     return records
@@ -1289,6 +1336,8 @@ def _build_trade_records(
     for index, row in enumerate(view.trades, start=1):
         label = f"{TRADE_FILENAME} 第 {index} 条记录"
         record = _build_trade_record(row, name=label)
+        if record.instrument_key != view.manifest["instrument_key"]:
+            raise ValueError(f"{label} 的标的与清单不一致")
         if previous_exit is not None and record.exit_time < previous_exit:
             raise ValueError(
                 f"{label} 的 exit_time 必须按平仓顺序非递减："
@@ -1298,6 +1347,19 @@ def _build_trade_records(
         previous_exit = record.exit_time
         records.append(record)
     return records
+
+
+def validate_result_for_publication(view: ResultView, *, expected_run_id: str) -> None:
+    """确认同一次加载的结果能通过详情与四类账本的完整查询校验。"""
+    detail = _build_detail(view, expected_run_id=expected_run_id)
+    # 确认本次发布还须跨文件核对计数，离线查询仍可独立查看历史账本。
+    for key, rows in (("trade_count", view.trades), ("total_sessions", view.daily)):
+        if detail.metrics.values.get(key) != len(rows):
+            raise ValueError(f"metrics.json 的 {key} 与账本记录数不一致")
+    _build_daily_records(view)
+    _build_position_records(view)
+    _build_execution_records(view)
+    _build_trade_records(view)
 
 
 def _comparison_field(

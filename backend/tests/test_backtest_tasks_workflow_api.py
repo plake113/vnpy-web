@@ -24,7 +24,7 @@ import json
 import shutil
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -88,9 +88,10 @@ async def _workflow_app(
     monkeypatch: pytest.MonkeyPatch,
     *,
     seed_metadata: bool = True,
+    seed_market: Callable[[Path], None] = write_parent_spec_market,
 ) -> AsyncIterator[tuple[Any, Path, Path]]:
     market_root = tmp_path / "market"
-    write_parent_spec_market(market_root)
+    seed_market(market_root)
     database_url = await asyncio.to_thread(
         seed_database, tmp_path, insert=seed_metadata
     )

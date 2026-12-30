@@ -31,6 +31,12 @@ from app.domain.strategy_registry import (
     StrategyParameterType,
     StrategyRegistry,
 )
+from app.services.market_ledger import (
+    MarketLedger,
+    PendingTarget,
+    PendingTransaction,
+    write_pending_transaction,
+)
 from tests.market_seed import write_daily_attributed
 from tests.test_cli_backtest import (
     KEY,
@@ -171,15 +177,10 @@ def _only_experiment_record(experiment_root: Path) -> tuple[Path, dict[str, Any]
     return directory, payload
 
 
-def _snapshot_tree(root: Path) -> dict[str, dict[str, bytes]]:
+def _snapshot_tree(root: Path) -> dict[Path, bytes | None]:
     return {
-        directory.name: {
-            item.name: item.read_bytes()
-            for item in sorted(directory.iterdir())
-            if item.is_file()
-        }
-        for directory in sorted(root.iterdir())
-        if directory.is_dir()
+        item.relative_to(root): item.read_bytes() if item.is_file() else None
+        for item in root.rglob("*")
     }
 
 
@@ -345,6 +346,10 @@ def test_preview_reads_only_reference_calendar_and_preserves_published_results(
     # 真实已发布结果包：使用带候选日线的另一行情库跑一次冒烟回测。
     full_market = tmp_path / "full-market"
     write_preview_fixture(full_market)
+    backups = full_market / "_meta" / "ingest_txn" / "backups"
+    backups.mkdir(parents=True)
+    (backups / "previous.parquet").write_bytes(b"previous partition")
+    before_run = _snapshot_tree(full_market)
     result_root = tmp_path / "results"
     assert (
         cli.main(
@@ -359,6 +364,7 @@ def test_preview_reads_only_reference_calendar_and_preserves_published_results(
         == 0
     )
     capsys.readouterr()
+    assert _snapshot_tree(full_market) == before_run
     result_before = _snapshot_tree(result_root)
     result_directories = list(result_root.iterdir())
     assert len(result_directories) == 1
@@ -366,14 +372,37 @@ def test_preview_reads_only_reference_calendar_and_preserves_published_results(
     # 预览行情库只有参考指数，没有任何候选日线（因此也读不到样本外价格）。
     ref_only_market = tmp_path / "reference-only-market"
     write_preview_fixture(ref_only_market, candidate_days=set())
+    backups = ref_only_market / "_meta" / "ingest_txn" / "backups"
+    backups.mkdir(parents=True)
+    (backups / "previous.parquet").write_bytes(b"previous partition")
+    before_preview = _snapshot_tree(ref_only_market)
 
     assert (
         cli.main(_preview_args(ref_only_market, experiment_root)) == 0
     )
     capsys.readouterr()
     _only_experiment_record(experiment_root)
+    assert _snapshot_tree(ref_only_market) == before_preview
     assert _snapshot_tree(result_root) == result_before
     assert list(result_root.iterdir()) == result_directories
+
+
+def test_preview_rejects_pending_ingest_without_recovering_it(
+    preview_context: tuple[Path, Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    market, experiments, _ = preview_context
+    # 已记账但清理中断，预览必须保留临时文件和事务日志。
+    target = PendingTarget("d/ts_major/data.parquet", "d/pending.tmp", False, None)
+    (market / target.temp).write_bytes(b"pending")
+    write_pending_transaction(
+        market, PendingTransaction(MarketLedger(market).iter_records()[0], (target,))
+    )
+    before = _snapshot_tree(market)
+    assert cli.main(_preview_args(market, experiments)) == 1
+    assert "未决事务" in capsys.readouterr().err
+    assert _snapshot_tree(market) == before
+    assert not experiments.exists()
 
 
 def test_preview_parameterless_strategy_has_single_empty_combination(

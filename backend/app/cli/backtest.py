@@ -211,7 +211,8 @@ import asyncio
 import json
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -335,6 +336,7 @@ from app.services.backtest import (
     load_result_view,
     load_retry_history,
     load_validation_interval_history,
+    locked_retry_target,
     parse_experiment_freeze_payload,
     parse_experiment_preview_payload,
     prepare_in_sample_retry,
@@ -347,8 +349,6 @@ from app.services.backtest import (
     publish_experiment_run_record,
     publish_prepared_single_backtest,
     rank_experiment_run,
-    require_retryable_target,
-    resolve_retry_target,
     serialize_parameter_value,
     validate_backtest_configuration,
     validate_experiment_freeze_descriptor,
@@ -1426,6 +1426,18 @@ def _print_experiment_preview(record: ExperimentRecord, directory: Path) -> None
     print(f"实验记录：{directory / EXPERIMENT_FILENAME}")
 
 
+@contextmanager
+def _read_market(
+    root: Path, market_store: MarketStore | None
+) -> Iterator[MarketStore]:
+    """回测命令只读行情，仅关闭自己打开的实例。"""
+    if market_store is not None:
+        yield market_store
+    else:
+        with closing(MarketStore(root, recover=False)) as store:
+            yield store
+
+
 async def experiment_preview_command(
     args: argparse.Namespace,
     *,
@@ -1483,9 +1495,7 @@ async def experiment_preview_command(
         spec_preset=preset,
         metadata=metadata,
     )
-    owns_store = market_store is None
-    store = market_store or MarketStore(market_root)
-    try:
+    with _read_market(market_root, market_store) as store:
         in_sample, out_of_sample = validate_experiment_intervals(
             store,
             args.in_sample_start,
@@ -1493,9 +1503,6 @@ async def experiment_preview_command(
             args.out_of_sample_start,
             args.out_of_sample_end,
         )
-    finally:
-        if owns_store:
-            store.close()
     record = build_experiment_record(
         strategy_id=selection.strategy_id,
         strategy_version=selection.version,
@@ -1668,15 +1675,10 @@ async def experiment_run_command(
     )
     if not market_root.is_dir():
         raise ValueError(f"行情库目录不存在：{market_root}")
-    owns_store = market_store is None
-    store = market_store or MarketStore(market_root)
-    try:
+    with _read_market(market_root, market_store) as store:
         combinations = execute_in_sample_combinations(
             store, selection, preview, args.output_root
         )
-    finally:
-        if owns_store:
-            store.close()
     record = build_experiment_run_record(
         preview=preview, combinations=combinations
     )
@@ -2111,15 +2113,10 @@ def experiment_run_out_of_sample_command(
     )
     if not market_root.is_dir():
         raise ValueError(f"行情库目录不存在：{market_root}")
-    owns_store = market_store is None
-    store = market_store or MarketStore(market_root)
-    try:
+    with _read_market(market_root, market_store) as store:
         record = execute_out_of_sample_run(
             store, selection, freeze, args.output_root
         )
-    finally:
-        if owns_store:
-            store.close()
     directory = publish_experiment_out_of_sample_run_record(
         record, args.experiment_root
     )
@@ -2361,17 +2358,12 @@ async def run_backtest_command(
         config.instrument_key,
         database_url=database_url or settings.database_url,
     )
-    owns_store = market_store is None
-    store = market_store or MarketStore(market_root)
-    try:
+    with _read_market(market_root, market_store) as store:
         prepared = prepare_single_backtest(
             store,
             validated,
             metadata=metadata,
         )
-    finally:
-        if owns_store:
-            store.close()
 
     directory = publish_prepared_single_backtest(prepared, args.output_root)
     _print_summary(directory)
@@ -3149,61 +3141,55 @@ def experiment_retry_command(
     registry: StrategyRegistry | None = None,
 ) -> int:
     """执行 ``experiment retry``：定位最新失败尝试 → 复核 → 执行 → 追加记录。"""
-    target = resolve_retry_target(
+    with locked_retry_target(
         args.experiment_root,
         stage=args.stage,
         attempt_id=args.attempt_id,
         combination_ordinal=args.combination_ordinal,
-    )
-    require_retryable_target(target)
-    active_registry = (
-        builtin_strategy_registry() if registry is None else registry
-    )
-    selection = active_registry.select(
-        target.strategy_id, target.strategy_version
-    )
-    if selection.descriptor.interval is not Interval.DAILY:
-        raise ValueError(
-            f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
-            f"{selection.descriptor.interval.value}，实验重试仅支持 "
-            f"{Interval.DAILY.value}"
+    ) as target:
+        active_registry = (
+            builtin_strategy_registry() if registry is None else registry
         )
-    if target.stage == STAGE_IN_SAMPLE:
-        plan_in_sample = prepare_in_sample_retry(
-            target, selection, args.output_root
+        selection = active_registry.select(
+            target.strategy_id, target.strategy_version
         )
-        plan_out_of_sample = None
-    else:
-        plan_out_of_sample = prepare_out_of_sample_retry(
-            target, selection, args.output_root
-        )
-        plan_in_sample = None
-    settings = get_settings()
-    market_root = (
-        Path(args.market_root)
-        if args.market_root is not None
-        else settings.market_root
-    )
-    if not market_root.is_dir():
-        raise ValueError(f"行情库目录不存在：{market_root}")
-    owns_store = market_store is None
-    store = market_store or MarketStore(market_root)
-    try:
-        if plan_in_sample is not None:
-            record = execute_in_sample_retry(
-                store, selection, plan_in_sample
+        if selection.descriptor.interval is not Interval.DAILY:
+            raise ValueError(
+                f"策略 {selection.strategy_id} 版本 {selection.version} 的适用周期是 "
+                f"{selection.descriptor.interval.value}，实验重试仅支持 "
+                f"{Interval.DAILY.value}"
             )
+        if target.stage == STAGE_IN_SAMPLE:
+            plan_in_sample = prepare_in_sample_retry(
+                target, selection, args.output_root
+            )
+            plan_out_of_sample = None
         else:
-            assert plan_out_of_sample is not None
-            record = execute_out_of_sample_retry(
-                store, selection, plan_out_of_sample
+            plan_out_of_sample = prepare_out_of_sample_retry(
+                target, selection, args.output_root
             )
-    finally:
-        if owns_store:
-            store.close()
-    directory = publish_experiment_retry_record(
-        record, args.experiment_root
-    )
+            plan_in_sample = None
+        settings = get_settings()
+        market_root = (
+            Path(args.market_root)
+            if args.market_root is not None
+            else settings.market_root
+        )
+        if not market_root.is_dir():
+            raise ValueError(f"行情库目录不存在：{market_root}")
+        with _read_market(market_root, market_store) as store:
+            if plan_in_sample is not None:
+                record = execute_in_sample_retry(
+                    store, selection, plan_in_sample
+                )
+            else:
+                assert plan_out_of_sample is not None
+                record = execute_out_of_sample_retry(
+                    store, selection, plan_out_of_sample
+                )
+        directory = publish_experiment_retry_record(
+            record, args.experiment_root
+        )
     _print_experiment_retry(record, directory)
     if record.status == RUN_STATUS_FAILED:
         return 1

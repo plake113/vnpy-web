@@ -372,6 +372,23 @@ def _apply_evidence_fault(
         original = daily_path.read_bytes()
         daily_path.write_bytes(b"{not-valid-json\n")
         return {"daily.jsonl": original}
+    if scenario == "mismatched_trade_count":
+        path = package_dir / "metrics.json"
+        original = path.read_bytes()
+        metrics = json.loads(original)
+        metrics["metrics"]["trade_count"] += 1
+        path.write_text(json.dumps(metrics), encoding="utf-8")
+        return {path.name: original}
+    if scenario in ("invalid_execution", "missing_execution_qty", "shifted_seq"):
+        path = package_dir / "executions.jsonl"
+        original = path.read_bytes()
+        event = json.loads(original)
+        if scenario == "missing_execution_qty":
+            del event["qty"]
+        else:
+            event["seq"] = 2 if scenario == "shifted_seq" else 0
+        path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        return {path.name: original}
     if scenario == "identity_conflict":
         manifest_path = package_dir / "manifest.json"
         original = manifest_path.read_bytes()
@@ -402,6 +419,7 @@ def _restore_evidence_fault(
         (package_dir / filename).write_bytes(content)
     if scenario not in (
         "storage_unreadable", "corrupt_package", "digest_mismatch", "identity_conflict",
+        "invalid_execution", "missing_execution_qty", "shifted_seq", "mismatched_trade_count",
     ):
         raise AssertionError(f"未知场景：{scenario!r}")
 
@@ -471,6 +489,10 @@ def _assert_succeeded_view(
     [
         ("duplicate_run_id", "restart", False),
         ("corrupt_package", "next_submit", False),
+        ("invalid_execution", "restart", False),
+        ("missing_execution_qty", "restart", False),
+        ("shifted_seq", "restart", False),
+        ("mismatched_trade_count", "restart", False),
         ("digest_mismatch", "restart", False),
         ("identity_conflict", "next_submit", False),
         ("storage_unreadable", "next_submit", True),

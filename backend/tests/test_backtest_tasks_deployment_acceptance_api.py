@@ -362,6 +362,10 @@ async def test_explicit_write_deployment_completes_task_stops_and_releases_resou
     tracker = _ResourceTracker()
     tracker.install(monkeypatch)
 
+    # 导入进程在写 pending 前退出，回测读者也不能清理它的备份。
+    backups = market_root / "_meta" / "ingest_txn" / "backups"
+    backups.mkdir(parents=True)
+    (backups / "previous.parquet").write_bytes(b"previous partition")
     market_root.chmod(0o555)
     try:
         before_market = _tree_snapshot(market_root)

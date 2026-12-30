@@ -28,6 +28,7 @@ from app.services.backtest.task_service import (
 from app.services.backtest.task_store import TASK_STATE_FILENAME
 from tests.test_backtest_tasks_workflow_api import (
     HEADER,
+    RESULTS_URL,
     SUBMIT_URL,
     _client,
     _poll_terminal,
@@ -36,8 +37,10 @@ from tests.test_backtest_tasks_workflow_api import (
     _visible_entries,
     _workflow_app,
 )
+from tests.test_cli_backtest_dual_ma import write_cycle_fixture
 
 SECRET_CREDENTIAL = "bt15-super-secret-credential"
+_MISSING = object()
 
 
 def _snapshot_packages(root: Path) -> dict[str, dict[str, bytes]]:
@@ -143,16 +146,62 @@ async def test_explicit_publish_failure_records_stage_reason_and_preserves_old_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifact", "field", "invalid"),
+    [
+        ("manifest.json", None, None),
+        ("metrics.json", "nav_total_return", "not-a-decimal"),
+        ("metrics.json", "nav_total_return", _MISSING),
+        ("metrics.json", "trade_count", -5),
+        ("metrics.json", "month_return", "NaN"),
+        ("daily.jsonl", "initial_capital", "invalid"),
+        ("daily.jsonl", "daily_return", _MISSING),
+        ("daily.jsonl", "daily_return", None),
+        ("positions.jsonl", "remaining_qty", 0),
+        ("positions.jsonl", "instrument_key", "600001.XSHG"),
+        ("executions.jsonl", "seq", 0),
+        ("executions.jsonl", "qty", _MISSING),
+        ("executions.jsonl", "qty", None),
+        ("executions.jsonl", "instrument_key", "600001.XSHG"),
+        ("trades.jsonl", "qty", 0),
+        ("trades.jsonl", "instrument_key", "600001.XSHG"),
+    ],
+)
 async def test_unconfirmed_publish_keeps_recovery_and_blocks_new_submission_with_503(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    artifact: str,
+    field: str | None,
+    invalid: object,
 ) -> None:
     real_publish = task_execution_module.publish_prepared_single_backtest
 
+    def corrupt(row: dict[str, Any]) -> None:
+        assert field is not None and field in row
+        if invalid is _MISSING:
+            del row[field]
+        else:
+            row[field] = invalid
+
     def publish_and_tamper(prepared: Any, output_root: Path) -> Path:
         directory = real_publish(prepared, output_root)
-        manifest = directory / "manifest.json"
-        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        path = directory / artifact
+        if field is None:
+            path.write_bytes(path.read_bytes() + b"\n")
+        elif artifact == "metrics.json":
+            metrics = json.loads(path.read_bytes())
+            if field == "month_return":
+                corrupt(metrics["monthly_returns"][0])
+            else:
+                corrupt(metrics["metrics"])
+            path.write_text(json.dumps(metrics), encoding="utf-8")
+        else:
+            # 清单、行数和 JSON 结构不变，仅破坏首行的一个业务字段。
+            lines = path.read_text(encoding="utf-8").splitlines()
+            first = json.loads(lines[0])
+            corrupt(first)
+            lines[0] = json.dumps(first)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return directory
 
     monkeypatch.setattr(
@@ -161,14 +210,19 @@ async def test_unconfirmed_publish_keeps_recovery_and_blocks_new_submission_with
         publish_and_tamper,
     )
 
-    async with _workflow_app(tmp_path, monkeypatch) as (
+    payload = _sample_a(
+        end_date="2024-01-22",
+        strategy_parameters={"fast_period": 2, "slow_period": 3},
+        lookback_bars=4,
+    )
+    async with _workflow_app(tmp_path, monkeypatch, seed_market=write_cycle_fixture) as (
         application,
         _market_root,
         result_root,
     ), _client(application) as client:
         response = await client.post(
             SUBMIT_URL,
-            json=_sample_a(),
+            json=payload,
             headers={HEADER: "bt15-unconfirmed"},
         )
         assert response.status_code == 202
@@ -183,7 +237,7 @@ async def test_unconfirmed_publish_keeps_recovery_and_blocks_new_submission_with
             current = await client.get(f"{SUBMIT_URL}/{task_id}")
             assert current.status_code == 200
             body = current.json()
-            if body["recovery_required"]:
+            if body["recovery_required"] or body["finished_at"]:
                 break
             await asyncio.sleep(0.02)
         else:
@@ -204,11 +258,17 @@ async def test_unconfirmed_publish_keeps_recovery_and_blocks_new_submission_with
         assert record["run_id"] is None
         snapshot_before = _snapshot_packages(result_root)
         assert len(snapshot_before) == 1
+        if field is not None:
+            run_id = record["publish_intent"]["run_id"]
+            suffix = "" if artifact == "metrics.json" else f"/{Path(artifact).stem}"
+            result = await client.get(f"{RESULTS_URL}/{run_id}{suffix}")
+            assert result.status_code == 409
+            assert result.json()["error"]["code"] == "BACKTEST_RESULT_CORRUPT"
 
         # 待核对期间新提交返回 503，不写状态、不落任务、不产生新包。
         blocked = await client.post(
             SUBMIT_URL,
-            json=_sample_a(),
+            json=payload,
             headers={HEADER: "bt15-while-unconfirmed"},
         )
         assert blocked.status_code == 503
@@ -227,7 +287,7 @@ async def test_unconfirmed_publish_keeps_recovery_and_blocks_new_submission_with
         # 同键重放优先于待核对拒绝，仍返回原任务。
         replay = await client.post(
             SUBMIT_URL,
-            json=_sample_a(),
+            json=payload,
             headers={HEADER: "bt15-unconfirmed"},
         )
         assert replay.status_code == 200

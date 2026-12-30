@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import json
 import os
 import re
@@ -39,6 +38,7 @@ from typing import Any
 from app.core.exceptions import ValidationFailedError
 from app.services.backtest.encoding import format_utc_datetime
 from app.services.backtest.preflight import canonicalize_backtest_request_shape
+from app.utils.file_lock import try_lock_file, unlock_file
 
 __all__ = [
     "ACTIVE_TASK_STATUSES",
@@ -835,39 +835,6 @@ def _lock_file_blocking(handle: Any, *, read_only: bool) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
 
 
-def _try_lock_file(handle: Any) -> bool:
-    try:
-        if sys.platform == "win32":  # pragma: no cover - Windows 分支
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        if (
-            isinstance(exc, BlockingIOError)
-            or exc.errno in (errno.EACCES, errno.EAGAIN)
-        ):
-            return False
-        raise
-    return True
-
-
-def _unlock_file(handle: Any) -> None:
-    if sys.platform == "win32":  # pragma: no cover - Windows 分支
-        import msvcrt
-
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 @contextmanager
 def state_lock(root: Path, *, read_only: bool = False) -> Iterator[None]:
     """阻塞获取状态锁：跨进程文件锁 + 进程内线程锁，保护短暂读改写。"""
@@ -895,7 +862,7 @@ def state_lock(root: Path, *, read_only: bool = False) -> Iterator[None]:
         finally:
             if locked:
                 with contextlib.suppress(OSError):
-                    _unlock_file(handle)
+                    unlock_file(handle)
             with contextlib.suppress(OSError):
                 handle.close()
 
@@ -938,7 +905,7 @@ class TaskExecutionSlot:
             self._released = True
         try:
             with contextlib.suppress(OSError):
-                _unlock_file(self._handle)
+                unlock_file(self._handle)
         finally:
             with contextlib.suppress(OSError):
                 self._handle.close()
@@ -958,7 +925,7 @@ def try_acquire_execution_slot(root: Path, generation: int) -> TaskExecutionSlot
         except OSError as exc:
             raise TaskStoreError("无法打开执行名额锁") from exc
         try:
-            acquired = _try_lock_file(handle)
+            acquired = try_lock_file(handle)
         except OSError as exc:
             raise TaskStoreError("无法获取执行名额锁") from exc
         if not acquired:

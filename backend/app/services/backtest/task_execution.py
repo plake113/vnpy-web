@@ -75,6 +75,7 @@ from app.services.backtest.package import (
     MANIFEST_SCHEMA,
     RESULT_SCHEMA_VERSION,
 )
+from app.services.backtest.query import validate_result_for_publication
 from app.services.backtest.rejections import BacktestInputRejection
 from app.services.backtest.single_run import (
     PreparedSingleBacktest,
@@ -452,15 +453,11 @@ def _validate_published_candidate(
 
     try:
         view = load_result_view(resolved)
+        validate_result_for_publication(view, expected_run_id=intent.run_id)
     except Exception:  # noqa: BLE001 - 任何契约校验失败都按发布未确认处理
         return "结果包损坏或契约校验失败"
-    if view.manifest.get("run_id") != intent.run_id:
-        return "结果清单运行标识与发布意图不一致"
-    if view.manifest.get("schema_version") != RESULT_SCHEMA_VERSION:
-        return "结果清单版本与 v3 约定不一致"
-    view_spec = view.manifest.get("instrument_spec")
-    if not isinstance(view_spec, Mapping) or dict(view_spec) != expected_spec:
-        return "结果清单实际交易规格与发布意图不一致"
+    if view.manifest != payload:
+        return "核对期间结果清单发生变化"
     return None
 
 
@@ -946,7 +943,8 @@ class BacktestTaskBackgroundExecutor:
 
                 run_id = uuid.uuid4().hex
                 created_at = datetime.now(UTC)
-                market_store = MarketStore(self._market_root)
+                # 任务只能写结果卷。行情导入留下的事务和备份由维护入口处理。
+                market_store = MarketStore(self._market_root, recover=False)
                 try:
                     prepared = prepare_single_backtest(
                         market_store,

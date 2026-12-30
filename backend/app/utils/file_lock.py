@@ -1,5 +1,6 @@
 """同一路径的跨进程写入互斥。"""
 
+import errno
 import hashlib
 import os
 import sys
@@ -7,6 +8,42 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
+
+
+def try_lock_file(handle: BinaryIO, *, offset: int = 0) -> bool:
+    """非阻塞独占锁。只在其他持有者占用时返回 False，文件系统错误向上传播。"""
+    try:
+        if sys.platform == "win32":  # pragma: no cover - Windows 分支
+            import msvcrt
+
+            handle.seek(offset)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if (
+            isinstance(exc, BlockingIOError)
+            or exc.errno in (errno.EACCES, errno.EAGAIN)
+        ):
+            return False
+        raise
+    return True
+
+
+def unlock_file(handle: BinaryIO, *, offset: int = 0) -> None:
+    """释放同一句柄持有的文件锁。"""
+    if sys.platform == "win32":  # pragma: no cover - Windows 分支
+        import msvcrt
+
+        handle.seek(offset)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager

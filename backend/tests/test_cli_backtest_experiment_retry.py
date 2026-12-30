@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import copy
 import json
+import multiprocessing
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -865,6 +868,103 @@ def _prepare_oos_failure(
     return preview_payload, run_payload, oos_entries[0][1]
 
 
+def _paused_retry(args: list[str], entered: Any, release: Any) -> None:
+    """在策略构建时暂停首个重试，让另一个调用竞争同一个失败尝试。"""
+    from tests.test_cli_backtest_experiment_rank import PROBE_ID, PROBE_VERSION, _rank_registry
+
+    parsed = cli.build_parser().parse_args(args)
+    if parsed.stage == "in_sample":
+        selection = _retry_registry(_RetryState(set())).select(RETRY_ID, RETRY_VERSION)
+    else:
+        selection = _rank_registry().select(PROBE_ID, PROBE_VERSION)
+
+    def factory(context: Any) -> Any:
+        entered.set()
+        assert release.wait(30)
+        return selection.factory(context)
+
+    registry = StrategyRegistry()
+    registry.register(selection.descriptor, factory=factory)
+    assert cli.experiment_retry_command(parsed, registry=registry) == 0
+
+
+@pytest.mark.parametrize(
+    ("stage", "cross_process"),
+    [("in_sample", False), ("in_sample", True), ("out_of_sample", True)],
+)
+def test_concurrent_retry_only_executes_once_and_preserves_linear_history(
+    retry_context: tuple[Path, Path, Path, _RetryState],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    cross_process: bool,
+) -> None:
+    from tests.test_cli_backtest_experiment_rank import _rank_registry
+
+    market, experiments, results, state = retry_context
+    if stage == "in_sample":
+        _, run = _prepare_in_sample_failure(market, experiments, results, state)
+        state.failing_modes.clear()
+        parent = run["experiment_run_id"]
+        ordinal = 2
+    else:
+        monkeypatch.setattr(cli, "builtin_strategy_registry", _rank_registry)
+        _, _, run = _prepare_oos_failure(market, experiments, results)
+        write_preview_fixture(market)
+        parent = run["out_of_sample_run_id"]
+        ordinal = None
+    args = _retry_args(
+        experiments, results, stage=stage, attempt_id=parent,
+        combination_ordinal=ordinal, market_root=market,
+    )
+    history = _retry_history_args(
+        experiments, stage=stage, attempt_id=parent, combination_ordinal=ordinal,
+    )
+    before = _tree_snapshot(results)
+    capsys.readouterr()
+    ctx = multiprocessing.get_context("spawn")
+    entered = ctx.Event() if cross_process else threading.Event()
+    release = ctx.Event() if cross_process else threading.Event()
+
+    def contend() -> None:
+        try:
+            assert entered.wait(30)
+            assert cli.main(history) == 0
+            assert cli.main(args) == 1
+            assert "正在重试" in capsys.readouterr().err
+            assert not _retry_directories(experiments)
+            assert _tree_snapshot(results) == before
+        finally:
+            release.set()
+
+    if cross_process:
+        worker = ctx.Process(target=_paused_retry, args=(args, entered, release))
+        worker.start()
+        try:
+            contend()
+        finally:
+            worker.join(30)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(10)
+        assert worker.exitcode == 0
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(_paused_retry, args, entered, release)
+            contend()
+            future.result(timeout=30)
+
+    assert cli.main(args) == 1
+    assert "已有后续重试记录" in capsys.readouterr().err
+    assert cli.main(history) == 0
+    [(_, record)] = _retry_directories(experiments)
+    assert record["previous_attempt_id"] == parent
+    assert record["status"] == "completed"
+    after = _tree_snapshot(results)
+    assert len(after) == len(before) + 1
+    assert all(after[name] == files for name, files in before.items())
+
+
 def test_oos_retry_reuses_frozen_candidate_and_keeps_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1283,6 +1383,7 @@ def test_oos_retry_rejects_missing_or_tampered_freeze_and_config_changes(
         assert excinfo.value.code == 2
 
     # 冻结参数被篡改：拒绝作为同一次验证重试，不自动切换候选。
+    before_entries = set(experiment_root.iterdir())
     tampered = copy.deepcopy(_freeze_directories(experiment_root)[0][1])
     tampered["parameters"]["mode"] = 1
     freeze_path.write_text(
@@ -1304,6 +1405,7 @@ def test_oos_retry_rejects_missing_or_tampered_freeze_and_config_changes(
         == 1
     )
     assert _tree_snapshot(experiment_root) == tampered_tree
+    assert set(experiment_root.iterdir()) == before_entries
     assert _tree_snapshot(output_root) == before_output
     freeze_path.write_bytes(freeze_bytes)
 
