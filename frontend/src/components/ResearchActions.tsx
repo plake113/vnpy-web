@@ -3,7 +3,8 @@ import { useLayoutEffect, useRef, type ReactNode, type Ref } from 'react'
 import { useOpenEditor, useSubmit } from '@/hooks/useWorkflow'
 import { useAppStore } from '@/stores/appStore'
 import { draftEditor, submissionMessage, useWorkflow } from '@/stores/workflowStore'
-import type { Configuration, Draft, Editor, Intent } from '@/types/workflow'
+import type { Configuration, Draft, Intent, Recovery } from '@/types/workflow'
+import { timestamp } from '@/utils/backtests'
 import type { ApiError } from '@/utils/errors'
 import { clearRecovery, localId, saveDraft } from '@/utils/researchStorage'
 
@@ -43,29 +44,35 @@ export function OpenConfig({ trigger, origin, values, draft, note, children, cla
   trigger?: Ref<HTMLButtonElement>; origin: string; values?: Partial<Configuration>; draft?: Draft; note?: string; children: ReactNode; className?: string
 }) {
   const { start, open, choice, setChoice } = useOpenEditor()
-  const recovery = useWorkflow(s => s.recovery)
   const pending = useWorkflow(s => s.pending)
   const push = useAppStore(s => s.pushToast)
-  function continueWith(next: Editor, old: Editor, keep: boolean) {
+  function continueWith(keep: boolean) {
+    if (!choice || pending) return
+    const { next, copy: old } = choice
     try {
       if (keep) saveDraft({ ...old, name: (old.name || old.origin) + ' · 恢复副本', id: localId(), savedAt: undefined })
-      clearRecovery(old.id)
+      clearRecovery(old)
       useWorkflow.getState().sync()
-      open(next)
-    } catch { push('无法保存恢复副本，请继续编辑原配置。', 'error') }
+      open(next, 'continue')
+    } catch {
+      setChoice(undefined)
+      useWorkflow.getState().sync()
+      push('副本已变化或存储不可用，未清除最新编辑。请重新核对。', 'error')
+    }
   }
   return <>
     <button ref={trigger} type="button" className={className} disabled={!!pending}
       onClick={() => draft ? open(draftEditor(draft)) : start(origin, values, note)}>{children}</button>
-    {choice && recovery && (
+    {choice && (
       <Modal title="处理恢复副本" close={() => setChoice(undefined)}>
         <h2>发现未保存的编辑</h2>
-        <p>{recovery.name || recovery.origin} · {recovery.config.instrument_key || '待选标的'}</p>
-        <p>已保存的草稿将保留。继续打开新配置前，请选择如何处理这份副本。</p>
+        <p>{copyLabel(choice.copy)}</p>
+        <p>这份副本可能仍在其他标签页编辑。已保存的草稿不受影响。</p>
         <div className="bt-actions">
-          <button className="bt-button primary" onClick={() => open(recovery, true)}>恢复编辑</button>
-          <button className="bt-button" onClick={() => continueWith(choice, recovery, true)}>另存副本并继续</button>
-          <button className="bt-link" onClick={() => continueWith(choice, recovery, false)}>放弃副本并继续</button>
+          <button className="bt-button primary" disabled={!!pending} onClick={() => open(choice.copy, 'restore')}>恢复编辑</button>
+          <button className="bt-button" disabled={!!pending} onClick={() => open(choice.next, 'continue')}>保留副本并继续</button>
+          <button className="bt-button" disabled={!!pending} onClick={() => continueWith(true)}>另存副本并继续</button>
+          <button className="bt-link" disabled={!!pending} onClick={() => continueWith(false)}>放弃副本并继续</button>
           <button className="bt-link" onClick={() => setChoice(undefined)}>取消</button>
         </div>
       </Modal>
@@ -110,14 +117,21 @@ export function PendingNotice({ pending, sending, submissionError, replay }: {
   </div>
 }
 
+function copyLabel(copy: Recovery) {
+  const time = copy.editedAt ? timestamp(copy.editedAt) : '旧版副本'
+  return [copy.name || copy.origin, copy.config.instrument_key || '待选标的', time].join(' · ')
+}
+
 export function ResearchStatus() {
-  const { recovery, pending, editor, storageError } = useWorkflow()
+  const { recoveries, pending, editor, storageError } = useWorkflow()
   const { open } = useOpenEditor()
   return (
     <div className="bt research-status">
       <div className="bt-actions">
-        {!editor && !pending && recovery &&
-          <button className="bt-button" onClick={() => open(recovery, true)}>恢复编辑 · {recovery.name || recovery.origin}</button>}
+        {!editor && !pending && recoveries.map(copy =>
+          <button key={copy.editId} className="bt-button" onClick={() => open(copy, 'restore')}>
+            恢复编辑 · {copyLabel(copy)}
+          </button>)}
       </div>
       {!editor && <PendingSubmission />}
       {!editor && storageError && <p role="alert">{storageError}</p>}

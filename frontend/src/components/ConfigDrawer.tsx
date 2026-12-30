@@ -4,8 +4,8 @@ import { useBlocker, useNavigate } from 'react-router-dom'
 import { getStrategies } from '@/api/workflow'
 import { useBacktestQuery } from '@/hooks/useBacktestQuery'
 import { usePreflight, useSubmit } from '@/hooks/useWorkflow'
-import { activeTaskId, submissionMessage, useWorkflow } from '@/stores/workflowStore'
-import type { Configuration, Editor } from '@/types/workflow'
+import { activeTaskId, ownsIntent, submissionMessage, useWorkflow } from '@/stores/workflowStore'
+import type { ActiveEditor, Configuration } from '@/types/workflow'
 import { selectVersion, serverIssues, strategyKey } from '@/utils/configuration'
 import { updateFields } from '@/utils/submissionMemory'
 import { CopyDiagnostic, QueryState } from './BacktestShared'
@@ -24,9 +24,11 @@ const checks: Record<string, string> = {
   market_data_integrity: '行情完整性', batch_attribution: '批次归属',
 }
 
-export default function ConfigDrawer({ editor }: { editor: Editor }) {
+export default function ConfigDrawer({ editor }: { editor: ActiveEditor }) {
   const { config: f } = editor
   const { dirty, storageError, change, save, finish, pending, sending, submissionError } = useWorkflow()
+  const ownPending = ownsIntent(editor, pending)
+  const locked = ownPending || sending
   const unconfirmed = useWorkflow(s => s.unconfirmedTask)
   const active = activeTaskId(submissionError)
   const [inspectingTask, setInspectingTask] = useState('')
@@ -43,7 +45,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
   }, [pending, submissionError, storageError])
   const { data: catalog, ...query } = useBacktestQuery(getStrategies, 'catalog')
   const strategy = catalog?.find(item => strategyKey(item) === strategyKey(f))
-  const check = usePreflight(f, strategy, inspecting || !!pending)
+  const check = usePreflight(f, strategy, inspecting || locked)
   const verified = check.result?.data
   const issues = { ...check.issues, ...serverIssues(submissionError) }
   const coverage = coverageQuery({ ...f, interval: 'd' })
@@ -55,11 +57,12 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
   useEffect(() => {
     if (blocker.state !== 'blocked') return
     if (sending) blocker.reset()
-    else if (!dirty || pending) {
+    else if (!dirty || ownPending) {
       finish()
       blocker.proceed()
     }
-  }, [blocker, dirty, pending, sending, finish])
+  }, [blocker, dirty, ownPending, sending, finish])
+  useEffect(() => { if (pending) setReview(false) }, [pending])
   function cancelLeave() {
     setLeaving(false)
     if (blocked) blocker.reset()
@@ -71,7 +74,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
   }
   function close() {
     if (sending) return
-    if (dirty && !pending) setLeaving(true)
+    if (dirty && !ownPending) setLeaving(true)
     else leave()
   }
   function update(fields: Partial<Configuration>) {
@@ -112,9 +115,12 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
         {(f.source_task_id || f.source_run_id) && <p className="bt-notice">
           直接来源 · {f.source_task_id ? '任务 ' + f.source_task_id : '运行 ' + f.source_run_id}
         </p>}
+        {pending && !ownPending && <p className="bt-notice">
+          另一份配置正在等待确认。可以继续编辑或保存本页草稿，核对完成前暂停新提交。
+        </p>}
         <PendingSubmission />
         {inspecting && <DataCheck request={f} back="返回配置" close={() => { check.refresh(); inspect(false) }} />}
-          <fieldset disabled={!!pending}>
+          <fieldset disabled={locked}>
             <legend>01　回测对象</legend>
             {!catalog && <QueryState name="策略目录" {...query} />}
             <div className="research-fields">
@@ -134,7 +140,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
               {field('instrument_key')}
             </div>
           </fieldset>
-          <fieldset disabled={!!pending}>
+          <fieldset disabled={locked}>
             <legend>02　区间与数据</legend>
             <div className="research-fields">{field('start_date')}{field('end_date')}{field('lookback_bars')}</div>
             <div className="bt-heading">
@@ -147,7 +153,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
               </div>
             </div>
           </fieldset>
-          <fieldset disabled={!!pending}>
+          <fieldset disabled={locked}>
             <legend>03　策略参数</legend>
             {Object.keys(f.strategy_parameters).length > 0 && <small className="field-origin">{origin('strategy_parameters')}</small>}
             {strategy ? <StrategyInputs strategy={strategy} values={f.strategy_parameters}
@@ -157,11 +163,11 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
                 <pre>{Object.keys(f.strategy_parameters).length ? JSON.stringify(f.strategy_parameters, null, 2) : '无可带入的参数'}</pre>
               </div> : <p>选择版本后填写参数。</p>}
           </fieldset>
-          <fieldset disabled={!!pending}>
+          <fieldset disabled={locked}>
             <legend>04　账户设置</legend>
             <div className="research-fields">{field('initial_capital')}{field('risk_free_rate_annual')}</div>
           </fieldset>
-          <fieldset disabled={!!pending}>
+          <fieldset disabled={locked}>
             <legend>05　交易设置</legend>
             <div className="research-fields">{field('min_trade_unit')}{field('fee_per_unit')}{field('slippage')}</div>
             <button className="bt-link" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
@@ -194,23 +200,24 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
             <CopyDiagnostic code={submissionError.code} queryId={submissionError.requestId} />
           </div>}
       </div>
-      {!pending && <footer>
+      {!locked && <footer>
         {unconfirmed && <p role="alert">任务 {unconfirmed} 发布待核对。可保存草稿，服务端确认终态前暂停新提交。
           <button className="bt-link" onClick={() => setInspectingTask(unconfirmed)}>查看待核对任务</button></p>}
         <div className="bt-actions">
           <input aria-label="草稿名称" placeholder="草稿名称（可选）" value={editor.name} maxLength={128}
             onChange={e => change({ name: e.target.value })} />
-          <button className="bt-button" onClick={save}>保存草稿</button>
+          <button className="bt-button" onClick={() => save()}>保存草稿</button>
+          {editor.savedAt && dirty && <button className="bt-link" onClick={() => save('copy')}>另存为新草稿</button>}
         </div>
         <div className="bt-actions">
           <button className="bt-button" onClick={() => { setShowAll(true); check.refresh() }}>预检配置</button>
-          <button className="bt-button primary" disabled={!verified || !!unconfirmed}
+          <button className="bt-button primary" disabled={!verified || !!unconfirmed || !!pending}
             onClick={() => setReview(true)}>核对并运行</button>
         </div>
         <small role="status">{verified ? '已通过预检，请核对上方规范化配置后确认。'
           : check.result?.error ? '预检未通过' : check.request ? '正在预检…' : '配置完整后自动预检'}</small>
       </footer>}
-      {review && verified && !blocked && <Modal title="提交前核对" close={() => setReview(false)}>
+      {review && verified && !blocked && !pending && <Modal title="提交前核对" close={() => setReview(false)}>
         <h2>提交前核对 · 单标的日线</h2>
         {unconfirmed && <p role="alert">发布待核对，请先返回修改，等待服务端确认。</p>}
         <p>已通过预检 · 最小观察窗口 {verified.required_lookback_bars} 根</p>
@@ -225,7 +232,7 @@ export default function ConfigDrawer({ editor }: { editor: Editor }) {
           }}>确认运行</button>
         </div>
       </Modal>}
-      {(leaving || blocked) && !pending && <Modal title="离开配置" close={cancelLeave}>
+      {(leaving || blocked) && !locked && <Modal title="离开配置" close={cancelLeave}>
         <h2>保留这次修改吗？</h2>
         <p>放弃只清除本次修改和对应恢复副本，之前保存的草稿将保留。</p>
         <div className="bt-actions">

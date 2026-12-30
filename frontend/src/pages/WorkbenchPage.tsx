@@ -108,7 +108,7 @@ export default function WorkbenchPage() {
   const { reports, tasks } = useHistorySources()
   const [filter, setFilter] = useState<Filter>('全部')
   const { recent, favorites, temporary } = useWorkbench()
-  const { pending, recovery, storageError, draftVersion } = useWorkflow()
+  const { pending, recoveries, storageError, draftVersion } = useWorkflow()
   const drafts = useMemo(() => {
     try { return readDrafts() } catch { return undefined }
   }, [draftVersion])
@@ -120,7 +120,7 @@ export default function WorkbenchPage() {
   const context: Context | null = recent ?? (drafts?.length ? { kind: 'draft', id: drafts[0].id }
     : !complete || !newest ? null : newest.run ? { kind: 'report', id: newest.run }
     : { kind: 'task', id: newest.task!.task_id })
-  const first = complete && !context && !pending && !recovery && !storageError && !temporary
+  const first = complete && !context && !pending && !recoveries.length && !storageError && !temporary
     && !favorites.length && drafts?.length === 0
   return <div className="bt workbench">
     <title>工作台 · newone</title>

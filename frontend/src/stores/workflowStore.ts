@@ -3,18 +3,18 @@ import { create } from 'zustand'
 import { submitIntent } from '@/api/workflow'
 import { rememberSubmission } from '@/utils/submissionMemory'
 import type { TaskDetail } from '@/types/backtest'
-import type { Draft, Editor, Intent, RunRequest } from '@/types/workflow'
+import type { ActiveEditor, Draft, Editor, Intent, Recovery, RunRequest } from '@/types/workflow'
 import { toApiError, type ApiError } from '@/utils/errors'
 import {
-  clearRecovery, forgetIntent, lastTaskKey, localId, persistIntent, readIntent,
-  readRecovery, saveDraft, saveRecovery,
+  clearRecovery, forgetIntent, lastTaskKey, localId, persistIntent, previousEdit, readIntent,
+  readRecoveries, rememberOnExit, saveDraft, saveRecovery,
 } from '@/utils/researchStorage'
 import { useWorkbench } from './workbenchStore'
 import { useAppStore } from './appStore'
 
 interface Workflow {
-  editor: Editor | null
-  recovery: Editor | null
+  editor: ActiveEditor | null
+  recoveries: Recovery[]
   dirty: boolean
   draftVersion: number
   storageError: string
@@ -26,9 +26,10 @@ interface Workflow {
   unconfirmedTask: string | null
   observePublication: (task: TaskDetail) => void
   sync: () => void
-  begin: (editor: Editor, restored?: boolean) => void
+  pageHide: (persisted: boolean) => void
+  begin: (editor: Editor | Recovery, restored?: boolean) => void
   change: (update: Partial<Pick<Editor, 'name' | 'config' | 'origins'>>) => void
-  save: () => boolean
+  save: (mode?: 'copy') => boolean
   finish: () => void
   submit: (request?: RunRequest) => Promise<string | undefined>
 }
@@ -63,8 +64,19 @@ export function draftEditor(draft: Draft): Editor {
     note: draft.note, name: draft.name, config: draft.config }
 }
 
+export function ownsIntent(editor: ActiveEditor | null, intent: Intent | null) {
+  return !!editor && editor.id === intent?.editorId && editor.editId === intent.editId
+}
+
+function loadCopies() {
+  try {
+    const { copies, damaged } = readRecoveries()
+    return { recoveries: copies, storageError: damaged ? storageWarning : '' }
+  } catch { return { recoveries: [], storageError: storageWarning } }
+}
+
 export const useWorkflow = create<Workflow>((set, get) => ({
-  editor: null, recovery: null, dirty: false, draftVersion: 0, storageError: '',
+  editor: null, recoveries: [], dirty: false, draftVersion: 0, storageError: '',
   pending: null, sending: false, lastTask: null,
   unconfirmedTask: null,
   observePublication(task) {
@@ -91,47 +103,64 @@ export const useWorkflow = create<Workflow>((set, get) => ({
       set({ lastTask: localStorage.getItem(lastTaskKey) })
       if (!get().unconfirmedTask) set({ unconfirmedTask: localStorage.getItem(publicationKey) || null })
     } catch { storageError = storageWarning }
-    try { set({ recovery: readRecovery() }) } catch { storageError = storageWarning }
-    set({ storageError, draftVersion: get().draftVersion + 1 })
+    const copies = loadCopies()
+    set({ ...copies, storageError: storageError || copies.storageError, draftVersion: get().draftVersion + 1 })
   },
-  begin(editor, restored = false) {
+  pageHide(persisted) {
+    const { editor, dirty } = get()
+    // 浏览器可能把页面存进前进后退缓存，此时编辑器仍可恢复运行。
+    if (!persisted && editor && dirty) rememberOnExit(editor)
+  },
+  begin(editor, restored) {
     if (editor.savedAt) useWorkbench.getState().visit({ kind: 'draft', id: editor.id })
-    set({ editor, dirty: restored, submissionError: undefined })
+    const active = { ...editor, editId: localId() }
+    set({ editor: active, dirty: !!restored, submissionError: undefined })
+    if (restored && 'editedAt' in editor) {
+      try {
+        // 先写入新副本。跨标签恢复只复制，原标签仍可独立继续编辑。
+        const replace = editor.editId === previousEdit() || editor.editId === 'legacy'
+        saveRecovery(active)
+        if (replace) clearRecovery(editor)
+        set(loadCopies())
+      } catch { set({ storageError: storageWarning }) }
+    }
   },
   change(update) {
     const current = get().editor
-    if (!current || get().sending || get().pending) return
+    if (!current || get().sending || ownsIntent(current, get().pending)) return
     const editor = { ...current, ...update }
     set({ editor, dirty: true, submissionError: undefined })
     try {
-      saveRecovery(editor)
-      set({ recovery: editor, storageError: '' })
+      const copy = saveRecovery(editor)
+      set({ recoveries: [copy, ...get().recoveries.filter(item => item.editId !== copy.editId)], storageError: '' })
     } catch { set({ storageError: storageWarning }) }
   },
-  save() {
+  save(mode) {
     const editor = get().editor
-    if (!editor || get().pending) return false
+    if (!editor || get().sending || ownsIntent(editor, get().pending)) return false
     try {
-      const draft = saveDraft(editor)
+      const draft = saveDraft(mode === 'copy' ? { ...editor, id: localId(), savedAt: undefined } : editor)
       useWorkbench.getState().visit({ kind: 'draft', id: draft.id })
-      set({ editor: draftEditor(draft), dirty: false, draftVersion: get().draftVersion + 1 })
+      set({ editor: { ...draftEditor(draft), editId: localId() }, dirty: false, draftVersion: get().draftVersion + 1 })
       try {
-        clearRecovery(editor.id)
-        set({ recovery: null, storageError: '' })
+        clearRecovery({ id: editor.id, editId: editor.editId })
+        set(loadCopies())
       } catch { set({ storageError: storageWarning }) }
       toast('草稿已保存在本机')
       return true
     } catch {
-      toast('保存失败，请检查存储权限、剩余空间或其他标签页的改动。', true)
+      toast(editor.savedAt && !mode
+        ? '保存失败。若其他标签已更新草稿，请另存为新草稿。'
+        : '保存失败，请检查存储权限和剩余空间。', true)
       return false
     }
   },
   finish() {
     const editor = get().editor
-    if (editor) {
+    if (editor && !ownsIntent(editor, get().pending)) {
       try {
-        clearRecovery(editor.id)
-        set({ recovery: readRecovery() })
+        clearRecovery({ id: editor.id, editId: editor.editId })
+        set(loadCopies())
       } catch { set({ storageError: storageWarning }) }
     }
     set({ editor: null, dirty: false, submissionError: undefined })
@@ -142,7 +171,7 @@ export const useWorkflow = create<Workflow>((set, get) => ({
     let intent: Intent
     try {
       if (request && editor) {
-        intent = { request: structuredClone(request), editorId: editor.id, key: localId() }
+        intent = { request: structuredClone(request), editorId: editor.id, editId: editor.editId, key: localId() }
         persistIntent(intent)
       } else {
         if (!pending || JSON.stringify(readIntent()) !== JSON.stringify(pending)) {
@@ -162,15 +191,22 @@ export const useWorkflow = create<Workflow>((set, get) => ({
       try { rememberSubmission(intent.request) } catch {
         set({ storageError: '任务已受理，上次提交条件的本机记忆未更新。' })
       }
+      // 多页都可主动核对。先到的回执已解除待确认时，原标签可能已继续编辑。
       try {
-        localStorage.setItem(lastTaskKey, task.task_id)
-        clearRecovery(intent.editorId)
+        if (readIntent()?.key === intent.key) {
+          localStorage.setItem(lastTaskKey, task.task_id)
+          clearRecovery({ id: intent.editorId, editId: intent.editId })
+          set({ recoveries: get().recoveries.filter(item => item.editId !== intent.editId) })
+        }
       } catch { set({ storageError: storageWarning }) }
       try { forgetIntent(intent) } catch { set({ storageError: storageWarning }) }
-      set({ lastTask: task.task_id, sending: false, pending: null, dirty: false, editor: null,
+      let nextPending: Intent | null = null
+      try { nextPending = readIntent() } catch { set({ storageError: storageWarning }) }
+      set({ lastTask: task.task_id, sending: false, pending: nextPending,
+        ...(ownsIntent(get().editor, intent) ? { dirty: false, editor: null } : {}),
         lastAdmission: { at: new Date().toISOString(),
           message: replayed ? '同键重放，新增写入条件未确认' : '上次提交已受理' },
-        recovery: get().recovery?.id === intent.editorId ? null : get().recovery })
+      })
       return task.task_id
     } catch (cause) {
       const error = toApiError(cause)

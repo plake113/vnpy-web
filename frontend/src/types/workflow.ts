@@ -64,4 +64,7 @@ export type Editor = {
   note?: string
 }
 
-export type Intent = { key: string; request: RunRequest; editorId: string }
+// 同一草稿可由多个标签同时打开。编辑身份只用于本机恢复和核对，不进入 API 请求。
+export type ActiveEditor = Editor & { editId: string }
+export type Recovery = ActiveEditor & { editedAt: string }
+export type Intent = { key: string; request: RunRequest; editorId: string; editId?: string }

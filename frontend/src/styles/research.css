@@ -40,6 +40,7 @@
 .research-editor footer input { max-width: 165px; }
 .research-status:not(:empty) { font-size: 13px; }
 .research-status > .bt-actions:not(:empty) { margin-bottom: 12px; }
+.research-status .bt-actions .bt-button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .research-status pre { white-space: pre-wrap; }
 .research-dialog {
   color: var(--text-primary); background: var(--surface-raised);
@@ -47,7 +48,7 @@
   box-shadow: var(--elev-sheet); padding: 24px; width: min(470px, 95%);
 }
 .research-dialog::backdrop { background: var(--surface-scrim); }
-.research-dialog p { margin: 16px 0; color: var(--text-secondary); }
+.research-dialog p { margin: 16px 0; color: var(--text-secondary); overflow-wrap: anywhere; }
 .strategy-layout { display: flex; align-items: flex-start; gap: 0; }
 .strategy-list { display: grid; gap: 12px; padding: 16px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .strategy-option { padding: 14px; display: grid; gap: 4px; text-align: left; border-radius: var(--r-control); }

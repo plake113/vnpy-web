@@ -63,8 +63,15 @@ export default function App() {
       }
       if (!event.key?.startsWith('newone.layout.')) sync()
     }
+    function onPageHide(event: PageTransitionEvent) {
+      useWorkflow.getState().pageHide(event.persisted)
+    }
     window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('pagehide', onPageHide)
+    }
   }, [sync])
   return (
     <div className={'workspace' + (!narrow && railCollapsed ? ' compact' : '')}>

@@ -1,8 +1,10 @@
-import type { Configuration, Draft, Editor, Intent } from '@/types/workflow'
+import type { ActiveEditor, Configuration, Draft, Editor, Intent, Recovery } from '@/types/workflow'
 import { emptyConfig } from './configuration'
 
 const draftsKey = 'newone.backtest-drafts.v1'
 const recoveryKey = 'newone.backtest-recovery.v1'
+const recoveryPrefix = 'newone.backtest-recovery.v2.'
+const previousEditKey = 'newone.previous-edit.v1'
 const intentKey = 'newone.backtest-intent.v1'
 export const lastTaskKey = 'newone.last-task.v1'
 
@@ -44,8 +46,10 @@ export function saveDraft(editor: Editor) {
   const existing = current.find(item => item.id === editor.id)
   // 删除过的草稿仍可从恢复副本另存，绝不覆盖其他标签页保存的新版本。
   requireValid(!existing || existing.updated_at === editor.savedAt)
+  // updated_at 也是保存时的版本检查依据，同一毫秒内连续保存也必须变化。
+  const updated = existing ? Math.max(Date.now(), Date.parse(existing.updated_at) + 1) : Date.now()
   const draft: Draft = {
-    id: !existing && editor.savedAt ? localId() : editor.id, updated_at: new Date().toISOString(),
+    id: !existing && editor.savedAt ? localId() : editor.id, updated_at: new Date(updated).toISOString(),
     name: editor.name.trim() || editor.config.instrument_key || editor.config.strategy_id || '未命名草稿',
     config: editor.config, origin: editor.origin, note: editor.note,
   }
@@ -59,24 +63,66 @@ export function deleteDraft(draft: Draft) {
   localStorage.setItem(draftsKey, JSON.stringify(current.filter(d => d.id !== draft.id)))
 }
 
-export function readRecovery(): Editor | null {
-  const raw = localStorage.getItem(recoveryKey)
+function recoveryPath(editId: string) {
+  return editId === 'legacy' ? recoveryKey : recoveryPrefix + editId
+}
+
+function readCopy(editId: string): Recovery | null {
+  const raw = localStorage.getItem(recoveryPath(editId))
   if (raw === null) return null
   const editor = JSON.parse(raw)
   requireValid(editor && typeof editor.id === 'string' && typeof editor.name === 'string'
     && typeof editor.origin === 'string' && (editor.note == null || typeof editor.note === 'string')
     && validConfig(editor.config))
+  if (editId === 'legacy') return { ...editor, editId, editedAt: '' }
+  requireValid(editor.editId === editId && typeof editor.editedAt === 'string' && Number.isFinite(Date.parse(editor.editedAt)))
   return editor
 }
 
-export function saveRecovery(editor: Editor) {
-  const old = readRecovery()
-  requireValid(!old || old.id === editor.id)
-  localStorage.setItem(recoveryKey, JSON.stringify(editor))
+// 新标签会复制打开者的会话存储。只在原页面退出时交接，避免把活跃编辑交给新标签。
+export function rememberOnExit(editor: ActiveEditor) {
+  try { sessionStorage.setItem(previousEditKey, editor.editId) } catch { /* 仍可从本机列表找回。 */ }
 }
 
-export function clearRecovery(id: string) {
-  if (readRecovery()?.id === id) localStorage.removeItem(recoveryKey)
+export function previousEdit() {
+  try { return sessionStorage.getItem(previousEditKey) } catch { return null }
+}
+
+export function readRecoveries() {
+  const ids = new Set(['legacy'])
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (key?.startsWith(recoveryPrefix)) ids.add(key.slice(recoveryPrefix.length))
+  }
+  const current = previousEdit()
+  const copies: Recovery[] = []
+  let damaged = false
+  for (const id of ids) {
+    try {
+      const copy = readCopy(id)
+      if (copy) copies.push(copy)
+    } catch { damaged = true }
+  }
+  copies.sort((a, b) => Number(b.editId === current) - Number(a.editId === current)
+    || b.editedAt.localeCompare(a.editedAt))
+  return { copies, damaged }
+}
+
+export function saveRecovery(editor: ActiveEditor): Recovery {
+  const copy = { ...editor, editedAt: new Date().toISOString() }
+  localStorage.setItem(recoveryPath(editor.editId), JSON.stringify(copy))
+  return copy
+}
+
+export function clearRecovery(owner: { id: string; editId?: string; editedAt?: string }) {
+  // 旧提交意图没有编辑身份，不能凭草稿标识认领任何副本。
+  if (!owner.editId) return
+  const copy = readCopy(owner.editId)
+  if (!copy) return
+  requireValid(copy.id === owner.id)
+  // 弹窗打开后其他标签可能继续输入，不能清除用户尚未见过的版本。
+  if (owner.editedAt !== undefined) requireValid(JSON.stringify(copy) === JSON.stringify(owner))
+  localStorage.removeItem(recoveryPath(owner.editId))
 }
 
 export function readIntent(): Intent | null {
@@ -84,6 +130,7 @@ export function readIntent(): Intent | null {
   if (raw === null) return null
   const intent = JSON.parse(raw)
   requireValid(intent && typeof intent.editorId === 'string' && typeof intent.key === 'string'
+    && (intent.editId === undefined || (typeof intent.editId === 'string' && /^[\d-]{7,64}$/.test(intent.editId)))
     && /^[\d-]{7,64}$/.test(intent.key) && typeof intent.request?.strategy_id === 'string')
   return intent
 }

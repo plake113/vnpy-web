@@ -15,7 +15,8 @@ const { http } = await load('api/client.ts')
 const { ApiError } = await load('utils/errors.ts')
 const { buildRequest, configIssues, emptyConfig, fromTask, fromReport, parameterIssues, selectVersion, serverIssues } =
   await load('utils/configuration.ts')
-const { readDrafts, saveDraft, deleteDraft, readIntent, readRecovery } = await load('utils/researchStorage.ts')
+const { readDrafts, saveDraft, deleteDraft, readIntent, readRecoveries, clearRecovery } = await load('utils/researchStorage.ts')
+const readRecovery = () => readRecoveries().copies[0] ?? null
 const { useWorkflow, draftEditor } = await load('stores/workflowStore.ts')
 const { useAppStore } = await load('stores/appStore.ts')
 const { validateRun, getStrategies } = await load('api/workflow.ts')
@@ -48,6 +49,7 @@ const storage = new Map()
 beforeEach(() => {
   storage.clear()
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    get length() { return storage.size }, key: i => [...storage.keys()][i] ?? null,
     getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k),
   } })
   useWorkflow.setState(useWorkflow.getInitialState(), true)
@@ -375,6 +377,180 @@ test('草稿、恢复副本独立保存，丢弃、删除、恢复另存不影�
   const restored = saveDraft(copy)
   assert.notEqual(restored.id, saved.id)
   assert.deepEqual(readDrafts(), [restored, other])
+})
+
+test('跨标签核对另一份提交后保留本页未保存的配置和恢复副本', async () => {
+  const other = (await load('stores/workflowStore.ts?tab=submit')).useWorkflow.getState
+  other().begin({ ...editor, id: 'second' })
+  store().begin(editor)
+  const config = { ...form, initial_capital: '12345.678900', end_date: '' }
+  store().change({ config })
+  http.defaults.adapter = async () => { throw new Error('断开') }
+  await other().submit(request())
+  store().sync()
+  assert.equal(store().pending.editorId, 'second')
+  assert.deepEqual(store().editor.config, config)
+  assert.deepEqual(readRecovery().config, config)
+  http.defaults.adapter = async c => response(c, { task_id: 'original' })
+  assert.equal(await store().submit(), 'original')
+  assert.deepEqual(store().editor?.config, config)
+  assert.equal(store().dirty, true)
+  assert.deepEqual(readRecovery().config, config)
+  assert.equal(readIntent(), null)
+})
+
+test('跨标签编辑同一草稿，一页保存后另一页刷新仍能恢复自己的修改', async () => {
+  const other = (await load('stores/workflowStore.ts?tab=draft')).useWorkflow.getState
+  const draft = saveDraft(editor)
+  store().begin(draftEditor(draft))
+  other().begin(draftEditor(draft))
+  store().change({ name: '甲', config: { ...form, initial_capital: '123.4500' } })
+  other().change({ name: '乙', config: { ...form, initial_capital: '987.6500' } })
+  store().sync()
+  assert.equal(store().save(), true)
+  assert.equal(readDrafts()[0].config.initial_capital, '123.4500')
+  const refreshed = (await load('stores/workflowStore.ts?tab=refreshed')).useWorkflow.getState
+  refreshed().sync()
+  assert.equal(refreshed().recoveries[0]?.config.initial_capital, '987.6500')
+  refreshed().begin(refreshed().recoveries[0], true)
+  assert.equal(refreshed().save(), false)
+  assert.equal(refreshed().dirty, true)
+  assert.equal(refreshed().save('copy'), true)
+  assert.deepEqual(readDrafts().map(item => item.config.initial_capital), ['987.6500', '123.4500'])
+})
+
+test('跨标签待确认时当前配置仍能编辑和保存，禁止提交另一份配置', async () => {
+  const other = (await load('stores/workflowStore.ts?tab=drawer')).useWorkflow.getState
+  const draft = saveDraft(editor)
+  store().begin(draftEditor(draft))
+  other().begin(draftEditor(draft))
+  store().change({ name: '不可丢失' })
+  other().change({ name: '另一页' })
+  let sends = 0
+  http.defaults.adapter = async () => { sends++; throw new Error('断开') }
+  await other().submit(request())
+  store().sync()
+  assert.match(render(PendingNotice, store()), /按原意图核对/)
+  store().change({ name: '保留本页' })
+  await store().submit(request())
+  assert.equal(sends, 1)
+  assert.equal(store().save(), true)
+  assert.equal(readDrafts()[0].name, '保留本页')
+  assert.equal(readRecovery().name, '另一页')
+})
+
+test('跨标签核对同一草稿的不同编辑，只清除原提交对应的副本', async () => {
+  const other = (await load('stores/workflowStore.ts?tab=same-draft')).useWorkflow.getState
+  const draft = saveDraft(editor)
+  store().begin(draftEditor(draft))
+  other().begin(draftEditor(draft))
+  store().change({ name: '甲' })
+  other().change({ name: '乙' })
+  http.defaults.adapter = async () => { throw new Error('断开') }
+  await other().submit(request())
+  other().finish()
+  store().sync()
+  assert.equal(store().recoveries.length, 2)
+  http.defaults.adapter = async c => response(c, { task_id: 'accepted' })
+  await store().submit()
+  assert.equal(store().editor.name, '甲')
+  assert.equal(store().dirty, true)
+  assert.deepEqual(readRecoveries().copies.map(copy => copy.name), ['甲'])
+  store().finish()
+  assert.equal(readRecovery(), null)
+  assert.deepEqual(readDrafts(), [draft])
+})
+
+test('跨标签重复核对的迟到回执不能清掉原页继续填写的新内容', async () => {
+  const slow = (await load('stores/workflowStore.ts?tab=late')).useWorkflow.getState
+  const fast = (await load('stores/workflowStore.ts?tab=fast')).useWorkflow.getState
+  store().begin(editor)
+  store().change({ name: '首次提交' })
+  http.defaults.adapter = async () => { throw new Error('断开') }
+  await store().submit(request())
+  slow().sync()
+  fast().sync()
+  const reply = Promise.withResolvers()
+  http.defaults.adapter = async c => {
+    await reply.promise
+    return response(c, { task_id: 'original' })
+  }
+  const late = slow().submit()
+  http.defaults.adapter = async c => response(c, { task_id: 'original' })
+  assert.equal(await fast().submit(), 'original')
+  store().sync()
+  store().change({ name: '回执后修改' })
+  reply.resolve()
+  await late
+  assert.equal(readRecovery().name, '回执后修改')
+})
+
+test('跨标签旧弹窗不能放弃更新过的副本，恢复为独立编辑后放弃也不影响来源', () => {
+  store().begin(editor)
+  store().change({ name: '旧名' })
+  const snapshot = readRecovery()
+  store().change({ name: '新名' })
+  assert.throws(() => clearRecovery(snapshot))
+  useWorkflow.setState(useWorkflow.getInitialState(), true)
+  store().sync()
+  store().begin(store().recoveries[0], true)
+  store().change({ name: '恢复后继续改' })
+  store().finish()
+  assert.equal(readRecovery().name, '新名')
+})
+
+test('跨标签复制会话存储不转移原页的恢复副本，本页刷新可接续上一次编辑', async () => {
+  const other = (await load('stores/workflowStore.ts?tab=clone')).useWorkflow.getState
+  const session = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: k => session.get(k) ?? null, setItem: (k, v) => session.set(k, v),
+  } })
+  try {
+    store().begin(editor)
+    store().change({ name: '原标签' })
+    const snapshot = new Map(session)
+    other().sync()
+    other().begin(other().recoveries[0], true)
+    other().finish()
+    assert.equal(readRecovery()?.name, '原标签')
+    session.clear()
+    for (const [key, value] of snapshot) session.set(key, value)
+    store().pageHide(false)
+    useWorkflow.setState(useWorkflow.getInitialState(), true)
+    store().sync()
+    store().begin(store().recoveries[0], true)
+    assert.equal(store().editor.name, '原标签')
+    assert.equal(readRecoveries().copies.length, 1)
+    store().finish()
+    assert.equal(readRecovery(), null)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original)
+    else delete globalThis.sessionStorage
+  }
+})
+
+test('旧版恢复副本兼容，损坏项隔离，旧意图按原键核对不清除同编号的其他编辑', async () => {
+  storage.set('newone.backtest-recovery.v1', JSON.stringify(editor))
+  storage.set('newone.backtest-recovery.v2.bad', '{')
+  store().sync()
+  assert.match(store().storageError, /损坏/)
+  assert.equal(store().recoveries.length, 1)
+  store().begin(store().recoveries[0], true)
+  assert.equal(store().dirty, true)
+  assert.deepEqual(store().editor.config, form)
+  assert.equal(storage.has('newone.backtest-recovery.v1'), false)
+  storage.set('newone.backtest-intent.v1', JSON.stringify({ editorId: editor.id, key: '123-456-789', request: request() }))
+  store().sync()
+  http.defaults.adapter = async c => {
+    assert.equal(c.headers.get('Idempotency-Key'), '123-456-789')
+    return response(c, { task_id: 'previous' })
+  }
+  assert.equal(await store().submit(), 'previous')
+  assert.equal(readIntent(), null)
+  assert.deepEqual(store().editor.config, form)
+  assert.deepEqual(readRecovery().config, form)
+  assert.equal(storage.get('newone.backtest-recovery.v2.bad'), '{')
 })
 
 test('存储失败不能假报保存成功或发送不持久的提交', async () => {

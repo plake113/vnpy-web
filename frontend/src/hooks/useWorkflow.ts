@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 
 import { validateRun } from '@/api/workflow'
+import { useAppStore } from '@/stores/appStore'
 import { useWorkflow } from '@/stores/workflowStore'
-import type { Configuration, Editor, Preflight, Strategy } from '@/types/workflow'
+import type { Configuration, Editor, Preflight, Recovery, Strategy } from '@/types/workflow'
 import { buildRequest, configIssues, serverIssues } from '@/utils/configuration'
 import { toApiError, type ApiError } from '@/utils/errors'
 import { freshEditor } from '@/utils/submissionMemory'
@@ -11,12 +12,13 @@ import { freshEditor } from '@/utils/submissionMemory'
 export function useOpenEditor() {
   const navigate = useNavigate()
   const { pathname, search, hash, state } = useLocation()
-  const [choice, setChoice] = useState<Editor>()
-  function open(editor: Editor, restore = false) {
+  const [choice, setChoice] = useState<{ next: Editor; copy: Recovery }>()
+  function open(editor: Editor, mode: 'new' | 'restore' | 'continue' = 'new') {
     const workflow = useWorkflow.getState()
     if (workflow.pending || workflow.editor) return
-    if (!restore && workflow.recovery) return setChoice(editor)
-    workflow.begin(editor, restore)
+    const copy = workflow.recoveries[0]
+    if (mode === 'new' && copy) return setChoice({ next: editor, copy })
+    workflow.begin(editor, mode === 'restore')
     // 增加一个返回点。配置、提交键及预检结论均不进入浏览器地址或历史记录。
     navigate({ pathname, search, hash }, { state })
     setChoice(undefined)
@@ -32,7 +34,12 @@ export function useSubmit() {
   const send = useWorkflow(state => state.submit)
   return async (request?: Parameters<typeof send>[0]) => {
     const task = await send(request)
-    if (task) navigate('/backtests?tab=tasks&task_id=' + encodeURIComponent(task), { replace: !!request })
+    if (!task) return
+    if (useWorkflow.getState().editor) {
+      useAppStore.getState().pushToast('原提交已核对，可在回测中心查看任务。当前配置已保留。', 'success')
+    } else {
+      navigate('/backtests?tab=tasks&task_id=' + encodeURIComponent(task), { replace: !!request })
+    }
   }
 }
 
