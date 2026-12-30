@@ -65,8 +65,9 @@
   验收见 `docs/design/2026-12-30-newone-reports.md`。
   #160 已接入六类本机设置、启动恢复、通知与局部重试。恢复默认仅重置偏好。
   系统状态按存活、数据库、实际行情查询、提交反馈与任务分列。禁止试提交探测写权限或重连补交。
-  验收见 `docs/design/2026-12-30-newone-settings.md`。首版范围以
-  `docs/design/newone-v1-tickets.md` 的十二轮设计为准；
+  验收见 `docs/design/2026-12-30-newone-settings.md`。#148 / #149 首版验收覆盖只读写入门禁、
+  从策略发起回测、跨标签找回原任务、单参数复跑和有序对比，见
+  `docs/design/2026-12-30-newone-v1-acceptance.md`。范围追溯见 `docs/design/newone-v1-tickets.md`；
 - 回测 V2 已落地：唯一引擎在领域层原地升级（OHLCVA bar、环境持有交易日历 / 合约交易规格 /
   可交易性、逐日快照 / 执行账本 / 平仓交易），服务层完成真实日线适配、报告层盯市与双曲线回撤、
   版本化六文件结果包（原子发布、不覆盖，schema v3，记录生效策略参数；旧 v1 / v2 只读兼容）
